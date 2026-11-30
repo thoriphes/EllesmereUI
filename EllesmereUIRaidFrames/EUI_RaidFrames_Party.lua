@@ -82,6 +82,8 @@ do
         healthBar = {
             "healthBarTexture", "healthBarOpacity", "healthColorMode",
             "customFillColor", "dynamicColor100", "dynamicColor50", "dynamicColor0", "dynamicLow", "dynamicHigh",
+            "healthGradientEnabled", "healthGradientDir", "healthGradientColor", "healthGradientEndMode",
+            "bgGradientEnabled", "bgGradientDir", "bgGradientColor", "bgGradientEndMode",
             "customBgColor", "bgClassColored", "bgDarkness", "smoothBars",
             "healPrediction", "healPredOpacity", "healPredColor",
             "healthVerticalFill", "healthInvertFill",
@@ -105,6 +107,7 @@ do
             "powerBorderStyle", "powerBorderMatchFrame", "powerBorderMatchColor", "powerBorderSize", "powerBorderColor", "powerBorderAlpha",
             "powerShowForHealer", "powerShowForTank", "powerShowForDPS", "smoothPowerBars",
             "powerUniformAnchors", "extendHealthBehindPower",
+            "powerGradientEnabled", "powerGradientDir", "powerGradientColor",
         },
         textDisplay = {
             "nameSize", "nameMaxLength", "nameFormat", "nameColorMode", "nameCustomColor",
@@ -146,10 +149,10 @@ do
         -- The frame border (style, size, color, offsets, hover/target highlight). Its own
         -- section so a party layout can carry a different border without unsyncing every
         -- indicator with it; was filed under indicators before, see
-        -- _NormalizePartySyncSections for the carry-over.
+        -- _NormalizePartySyncSections for the carry-over. The color mode and gradient
+        -- stay the raid's (not listed: they fall through to Raid, as upstream).
         border = {
-            "borderSize", "borderColor", "borderAlpha", "borderClassColored", "borderTexture",
-            "borderGradientEnabled", "borderGradientDir", "borderGradientColor",
+            "borderSize", "borderColor", "borderAlpha", "borderTexture",
             "borderBehind", "borderTextureOffset", "borderTextureOffsetY",
             "borderTextureShiftX", "borderTextureShiftY", "cornerRadius", "cornerMask",
             "hoverBorderEnabled", "hoverBorderSize", "hoverBorderColor", "hoverBorderAlpha",
@@ -285,7 +288,7 @@ ns._partyProxy = setmetatable({}, {
             local pv = rawget(db.profile, "party_" .. key)
             if pv ~= nil then return pv end
         end
-        -- Border color mode and gradient settings are in the Border section: Raid while it is synced.
+        -- Raid-only border color mode and gradient settings always fall through to Raid.
         return db and db.profile and db.profile[key]
     end,
 })
@@ -421,6 +424,22 @@ ns._scaledPartyProxy = setmetatable({}, { __index = function(_, key)
     return val
 end })
 
+-- Settings with no default that a paint path reads, materialized as false while
+-- unset (no profile and no party value), so the read is a plain table hit and
+-- never the proxies' __index: the Gradients' End modes (EllesmereUI.GradientEndColor;
+-- the border's is the raid's alone and falls through on the party view) and the
+-- Gradients' on switches, which the paints test for truth only (the background's
+-- on every health tick).
+local UNSET_FALSE_KEYS = { "borderGradientEndMode", "healthGradientEndMode", "bgGradientEndMode",
+    "healthGradientEnabled", "bgGradientEnabled", "powerGradientEnabled",
+    "statusDeadGradientEnabled", "statusOfflineGradientEnabled" }
+local function FillUnsetFalse(t)
+    for i = 1, #UNSET_FALSE_KEYS do
+        local k = UNSET_FALSE_KEYS[i]
+        if rawget(t, k) == nil then rawset(t, k, false) end
+    end
+end
+
 -- MATERIALIZED effective settings: every render-path read goes through the four proxies,
 -- whose __index closures (section checks, overlay checks, scale multiplies) were
 -- per-read Lua dispatch on the hottest path in group combat. Since the transforms'
@@ -460,6 +479,7 @@ function ns._RefreshProxyModes()
             end
         end
     end
+    FillUnsetFalse(pp)
 
     -- _scaledProfile: raid tier dimensions + indicator scale.
     local sp = ns._scaledProfile
@@ -474,6 +494,7 @@ function ns._RefreshProxyModes()
     end
     if ns._activeSizeW then rawset(sp, "frameWidth", ns._activeSizeW) end
     if ns._activeSizeH then rawset(sp, "frameHeight", ns._activeSizeH) end
+    FillUnsetFalse(sp)
 
     -- _scaledPartyProxy: party view + party dimensions + party scale.
     -- Overlay active = stay empty (full-chain fallthrough serves the panel).
