@@ -31,5 +31,6 @@ EllesmereUINameplatesFriendly.lua
 EllesmereUINameplates_Faction.lua
 EllesmereUINameplates_CastOverlay.lua
 EllesmereUINameplates_MarkerOverlay.lua
+EUI_Nameplates_TargetForce.lua
 
 # Options
