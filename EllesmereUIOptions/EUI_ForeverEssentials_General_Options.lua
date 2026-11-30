@@ -250,11 +250,13 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
 
     local rewardRow
     rewardRow, h = W:DualRow(parent, y,
-        { type = "toggle", text = "Most Valuable Quest Reward",
-          tooltip = "Among a quest's reward choices, a money bag marks the one that sells for most, its count included.",
-          getValue = function() return QR.Get("enabled") end,
+        { type = "dropdown", text = "Most Valuable Quest Reward",
+          tooltip = "Marks the quest reward choice with the highest total vendor price.",
+          values = { none = "None", text = "Text", icon = "Icon" },
+          order = { "none", "text", "icon" },
+          getValue = QR.GetMode,
           setValue = function(v)
-              QR.Cfg().enabled = v
+              QR.Cfg().mode = v
               QR.Apply()
           end },
         { type = "toggle", text = "Gathering Skill in Tooltips",
@@ -884,13 +886,13 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
         if not EllesmereUI._prebuilding then
         local refresh
         kbBtn, refresh = EllesmereUI.BuildKeybindButton(rgn, {
-            w = 140, h = 30, font = 13,
+            w = 140, h = 30, font = 13, wheel = true,
             get = function() return FI.Get("key") end,
             set = function(v)
                 SetFish("key", v)
                 EllesmereUI:RefreshPage()  -- the cog's disabled state
             end,
-            tooltip = "Left-click to set a keybind.\nRight-click to unbind.",
+            tooltip = "Left-click, then press a key or scroll.\nRight-click to unbind.",
         })
         EllesmereUI.PanelPP.Point(kbBtn, "RIGHT", rgn, "RIGHT", -20, 0)
         EllesmereUI.RegisterWidgetRefresh(refresh)

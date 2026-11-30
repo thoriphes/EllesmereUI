@@ -99,6 +99,8 @@ local function BuildDisplayBars(parent, y, ctx)
                 ns.LayoutCastIcon(plate, v)
                 plate.castSpark:SetHeight(v)
             end
+            -- The click area reaches the cast bar's bottom edge.
+            if ns.ApplyNamePlateClickArea then ns.ApplyNamePlateClickArea() end
             UpdatePreview()
           end },
         { type="toggle", text="Spell Icon",
@@ -326,6 +328,7 @@ local function BuildDisplayBars(parent, y, ctx)
           setValue=function(v)
             DB().castBarOffsetY = v
             ns.NP_RelayoutCastBars()
+            if ns.ApplyNamePlateClickArea then ns.ApplyNamePlateClickArea() end
             UpdatePreview()
           end });  y = y - h
     do
@@ -413,7 +416,14 @@ local function BuildDisplayBars(parent, y, ctx)
               setValue = function(r, g, b)
                 DB().interruptReady = { r = r, g = g, b = b }
                 RefreshAllPlates()
-              end },
+              end,
+              disabled = function()
+                local db = DB()
+                local on = db and db.interruptReadyColorEnabled
+                if on == nil then on = defaults.interruptReadyColorEnabled end
+                return not on
+              end,
+              disabledTooltip = "Interrupt on CD Color" },
             ns.NP_BlizzOnlyGate({ tooltip = "Uninterruptible Cast",
               getValue = function() return DBColor("castBarUninterruptible") end,
               setValue = function(r, g, b)
@@ -532,6 +542,18 @@ local function BuildDisplayBars(parent, y, ctx)
                         if plate.castSpark then plate.castSpark:SetShown(v ~= false) end
                     end
                     UpdatePreview()
+                  end },
+                { type = "toggle", label = "Interrupt on CD Color",
+                  tooltip = "Tint the cast bar with the Interrupt on CD color while your interrupt is on cooldown.",
+                  get = function()
+                    local db = DB()
+                    if db and db.interruptReadyColorEnabled ~= nil then return db.interruptReadyColorEnabled end
+                    return defaults.interruptReadyColorEnabled
+                  end,
+                  set = function(v)
+                    DB().interruptReadyColorEnabled = v
+                    RefreshAllPlates()
+                    EllesmereUI:RefreshPage()
                   end },
                 { type = "toggle", label = "Important Cast Color",
                   tooltip = "Tint the cast bar with the Important color when the enemy casts a spell the game flags as important.",

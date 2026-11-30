@@ -10,11 +10,64 @@ if not ns then return end  -- module disabled: no options page
 local abs = math.abs
 
 local PAGE_DISPLAY   = "Class, Power and Health Bars"
+
 local PAGE_CASTBAR   = "Cast Bar"
 local PAGE_GCD       = "GCD Bar"
 local PAGE_SWING     = "Swing Timer"   -- WoW Forever only (C_SwingTimer)
 local PAGE_TOTEM     = "Totem Bar"
 local PAGE_UNLOCK    = "Unlock Mode"
+
+-- Health/Power Text: the template's Spec Overrides accessor, on a Custom text or one
+-- holding a template an override may switch back to; once per region.
+local function HasFormatAccessor(rgn, text)
+    local cc = rgn._captureCfg
+    if not cc then return false end
+    if cc.text == text and not cc.accessors then return true end
+    for _, a in ipairs(cc.accessors or {}) do
+        if a.text == text then return true end
+    end
+    return false
+end
+function ns.ERB_AddCustomFormatAccessor(rgn, label, cfg, apply)
+    local c = cfg()
+    if not (c and rgn) or EllesmereUI._prebuilding then return end
+    if c.textFormat ~= "custom" and type(c.textCustomFormat) ~= "string" then return end
+    if HasFormatAccessor(rgn, label .. " Custom Format") then return end
+    EllesmereUI.TextTags.AddFormatAccessor(rgn, label,
+        function() local t = cfg(); return t and t.textCustomFormat end,
+        function(v) local t = cfg(); if t then t.textCustomFormat = v; apply() end end)
+end
+-- Health/Power Text values with a Custom entry: it opens the template popup (preview
+-- in color(c), help examples o.examples), then setValue("custom"). The save gives the
+-- row (o.region(), once built) the accessor and reports the write to Spec Overrides,
+-- as the factory reports its own.
+function ns.ERB_CustomTextValues(values, cat, cfg, color, setValue, o)
+    local TT = EllesmereUI.TextTags
+    return TT.MenuValues(values, function()
+        local c = cfg(); if not c then return end
+        TT.EditPopup({
+            cat = cat, color = color(c), examples = o.examples,
+            get = function() return c.textCustomFormat end,
+            set = function(txt) c.textCustomFormat = txt end,
+            onSave = function()
+                setValue("custom")
+                local rgn = o.region()
+                if rgn then
+                    ns.ERB_AddCustomFormatAccessor(rgn, o.label, cfg, o.apply)
+                    EllesmereUI._NotifySettingWrite(rgn, EllesmereUI._SOAttribution(rgn))
+                end
+            end,
+        })
+    end, { selected = function() local c = cfg(); return c and c.textFormat == "custom" end })
+end
+-- The menu reads Custom's pencil alpha when it is built: after a pick, built again
+-- once the list has closed.
+function ns.ERB_RefreshTextMenu(rgn)
+    C_Timer.After(0, function()
+        local dd = rgn and rgn._control
+        if dd and dd._invalidateMenu then dd._invalidateMenu() end
+    end)
+end
 
 -- WoW Forever shows the first tab as "Main Resources" and the totem tab as
 -- "Totem Bars" (it holds the Call Totem Bar too). Display only: the page
@@ -260,7 +313,7 @@ initFrame:SetScript("OnEvent", function(self)
     end
 
     local FONT_PATH = (EllesmereUI.GetFontPath("resourceBars"))
-        or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\Expressway.TTF"
+        or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\EUI Highway.ttf"
     local SetPVFont = EllesmereUI.ApplyModuleFont
     local CONTENT_PAD = 45
     local SIDE_PAD = 20
@@ -583,6 +636,8 @@ initFrame:SetScript("OnEvent", function(self)
             elseif fmt == "curmaxhp" then txt = curStr .. " / " .. ns.AbbreviateValue(mx, "maxHealth")
             elseif fmt == "perhpnosign" then txt = pctStr
             elseif fmt == "perhpnum" then txt = pctStr .. "% | " .. curStr
+            elseif fmt == "custom" then
+                txt = ns.ERB_CustomText(ns.ERB_HealthTags, c.textCustomFormat, math.floor(mx * pct / 100), mx, pct)
             else txt = pctStr .. "%" end
         else
             local percentText = tostring(pct) .. ((c.showPercent == false) and "" or "%")
@@ -594,6 +649,8 @@ initFrame:SetScript("OnEvent", function(self)
             elseif fmt == "curpp" then txt = curStr
             elseif fmt == "curmaxpp" then txt = curStr .. " / " .. ns.AbbreviateValue(mx, "power")
             elseif fmt == "perpp" then txt = percentText
+            elseif fmt == "custom" then
+                txt = ns.ERB_CustomText(ns.ERB_PowerTags, c.textCustomFormat, math.floor(mx * pct / 100), mx, pct)
             else txt = curStr end
         end
         SetPVFont(text, FONT_PATH, c.textSize or 11)
@@ -2717,6 +2774,7 @@ initFrame:SetScript("OnEvent", function(self)
     --    disabledFn      -- fn() returns true while the bar is off; disabledTip names the bar for its tooltip
     --    pageParent / pageTopY / pageBotY -- (required) the section's page frame and its Y range (pageBotY is
     --                       a fn, read when the editor first opens); the editor covers that range
+    --    pageHdr         -- (required) the section header; the editor hangs below it
     --    pageBotExtra    -- px the editor also covers below pageBotY (a row the page appends after the section)
     --    defaultR/G/B/A  -- default threshold color (new entries, the swatch and the band editor)
     --    roleShortcuts   -- bool: the spec picker offers All Healers / All Tanks / All DPS
@@ -2735,6 +2793,7 @@ initFrame:SetScript("OnEvent", function(self)
     --                       the entries whose rules set barInput
     --    entryRules      -- fn(ent, rules, barData) adjusts the selected entry's rules (see RefreshDetail)
     -- Returns settingsBtn (the button frame).
+    local _openThrPage  -- the one editor page shown, across all sections
     local function BuildThresholdSettingsButton(cfg)
         local parentRgn = cfg.parentRgn
         local THR_FIELD = cfg.thresholdField or "thresholdPct"
@@ -2917,9 +2976,12 @@ initFrame:SetScript("OnEvent", function(self)
             local botY     = cfg.pageBotY() - (cfg.pageBotExtra or 0)
 
             thrPage = CreateFrame("Frame", nil, parent)
-            PP.Point(thrPage, "TOPLEFT", parent, "TOPLEFT", CONTENT_PAD, cfg.pageTopY)
-            PP.Point(thrPage, "TOPRIGHT", parent, "TOPRIGHT", -CONTENT_PAD, cfg.pageTopY)
-            PP.Point(thrPage, "BOTTOMLEFT", parent, "TOPLEFT", CONTENT_PAD, botY)
+            -- Hung off the section header so a module search reflow carries it along
+            PP.Point(thrPage, "TOPLEFT", cfg.pageHdr, "BOTTOMLEFT", 0, 0)
+            PP.Point(thrPage, "TOPRIGHT", cfg.pageHdr, "BOTTOMRIGHT", 0, 0)
+            PP.Height(thrPage, cfg.pageTopY - botY)
+            -- Search re-anchors and re-shows page children; this opens only from its button
+            thrPage._searchIgnore = true
             -- The unlock-mode cycle can leave this lazily-built frame with an undefined rect, so capture the resolved anchors: ToggleFrame re-asserts them before every Show to force a rect recompute.
             local _thrPts = {}
             for p = 1, thrPage:GetNumPoints() do _thrPts[p] = { thrPage:GetPoint(p) } end
@@ -2939,6 +3001,29 @@ initFrame:SetScript("OnEvent", function(self)
             end, repaint = RepaintRows, gen = PoolGen(thrPage) }
             thrPage:SetScript("OnShow", function(self) ThrEditorShown(self, ed) end)
             thrPage:SetScript("OnHide", ThrEditorHidden)
+            local content = parent:GetParent()
+            thrPage:HookScript("OnShow", function(self)
+                -- One editor at a time, so the other section's rows come back
+                if _openThrPage and _openThrPage ~= self then _openThrPage:Hide() end
+                _openThrPage = self
+                -- A search-shortened page can end above the editor: stretch it while open
+                local top, hb = content:GetTop(), cfg.pageHdr:GetBottom()
+                if not (top and hb) then return end
+                local need = top - hb + self:GetHeight() + 30
+                if need > content:GetHeight() then
+                    self._grewFrom = content:GetHeight()
+                    content:SetHeight(need)
+                    self._grewTo = content:GetHeight()
+                end
+            end)
+            thrPage:HookScript("OnHide", function(self)
+                if _openThrPage == self then _openThrPage = nil end
+                -- Undo the stretch unless a search pass has resized the page since
+                if self._grewTo and math.abs(content:GetHeight() - self._grewTo) < 0.5 then
+                    content:SetHeight(self._grewFrom)
+                end
+                self._grewFrom, self._grewTo = nil, nil
+            end)
             local obg = thrPage:CreateTexture(nil, "BACKGROUND"); obg:SetAllPoints()
             obg:SetColorTexture(13 / 255, 17 / 255, 25 / 255, 1)
             -- 1px center divider in the global BORDER style
