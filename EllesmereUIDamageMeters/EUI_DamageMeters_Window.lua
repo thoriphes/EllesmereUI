@@ -48,6 +48,55 @@ I.ttFrameSetters[#I.ttFrameSetters + 1] = function(v) _ttFrame = v end
 local _playerGUID
 I.playerGUIDSetters[#I.playerGUIDSetters + 1] = function(v) _playerGUID = v end
 
+-------------------------------------------------------------------------------
+--  Relaxed Animations (EllesmereUI_Motion.lua): the engine's table on
+--  ns._motion, nil while the feature is off (CreateDMWindow sits at Lua's
+--  upvalue cap, so its closures read it from ns). While it is on, a row's
+--  fill eases, its range with its value (so a growing top row stays full),
+--  only on a repaint of the list the row showed on the window's last paint.
+--  A new list (another type or segment, the Test Bars), a full row pass (a
+--  combat start, a reset, a zone-in, a profile swap), the first paint after
+--  the window shows, a row that was hidden or scrolled out, and every Threat
+--  list land at once.
+-------------------------------------------------------------------------------
+EllesmereUI.Motion.setters[#EllesmereUI.Motion.setters + 1] = function(v) ns._motion = v end
+
+-- Once per paint of a window's rows while the feature is on: numbers the
+-- paint (W._mPaint) and opens a new list (W._mList) when what the rows show
+-- changed since the last one. A bust of the row memo (W._barCacheKey nil)
+-- is one: every full row pass starts from it. Returns the paint's number.
+function ns.DMMotionPaint(W, fresh)
+    local prev = ns._dmPreview or false
+    if fresh or W._mFresh or W._barCacheKey == nil
+       or W._mType ~= W.curDMType or W._mSess ~= W.curSession
+       or W._mSessID ~= W.curSessionID or W._mPrev ~= prev then
+        W._mFresh = nil
+        W._mType, W._mSess, W._mSessID, W._mPrev = W.curDMType, W.curSession, W.curSessionID, prev
+        W._mList = (W._mList or 0) + 1
+    end
+    local n = (W._mPaint or 0) + 1
+    W._mPaint = n
+    return n
+end
+
+-- A row's fill from 0..hi to v: eased when the row showed this list on this
+-- paint or the one before, else at once. The values go to the bar as they
+-- come (secret in combat; nothing here reads them).
+function ns.DMMotionFill(W, bar, hi, v)
+    local M = ns._motion
+    local e = M and M.ease
+    local n = W._mPaint
+    local fill = bar.fill
+    if e and n and bar._mList == W._mList and bar._mPaint and bar._mPaint >= n - 1 then
+        fill:SetMinMaxValues(0, hi, e)
+        fill:SetValue(v, e)
+    else
+        fill:SetMinMaxValues(0, hi)
+        fill:SetValue(v)
+    end
+    bar._mList, bar._mPaint = W._mList, n
+end
+
 -- EDM Context Menu (shared)
 local _edmMenu, _edmSub
 local CTX_ITEM_H   = 22
@@ -125,6 +174,7 @@ local function LayoutMenu(menu, items, onDismiss, isChild)
         local row = EnsureMenuRow(menu, idx)
         row._sep:Hide(); row._arrow:Hide(); row._hl:SetColorTexture(1, 1, 1, 0)
         if row._timer then row._timer:SetText("") end
+        if row._editBox then row._editBox:Hide() end
         if item == "---" then
             row:SetSize(menuW, CTX_SEP_H); row:ClearAllPoints(); row:SetPoint("TOPLEFT", menu, "TOPLEFT", 0, y)
             row._lbl:SetText(""); row._sep:Show(); row:EnableMouse(false)
@@ -168,6 +218,9 @@ local function LayoutMenu(menu, items, onDismiss, isChild)
                     local boxBg = box:CreateTexture(nil, "BACKGROUND")
                     boxBg:SetAllPoints(); boxBg:SetColorTexture(0, 0, 0, 0.4)
                     box:SetAutoFocus(false)
+                    -- A hidden box keeps the keyboard: release it whenever the box hides,
+                    -- the menu closing for combat while the player types included.
+                    box:SetScript("OnHide", box.ClearFocus)
                     box:SetNumeric(true)
                     box:SetMaxLetters(5)
                     row._editBox = box
@@ -225,7 +278,6 @@ local function LayoutMenu(menu, items, onDismiss, isChild)
                     if onDismiss then onDismiss() end
                 end)
             end
-            if row._editBox then row._editBox:Hide() end
             row:Show(); y = y - rowH
             end -- close isInput else
         end
@@ -331,9 +383,11 @@ local function CreateDMWindow(winIdx)
             local sz = c.borderSize or 0
             -- Stock-style rows carry no EUI border: Blizzard Style draws the
             -- stock shadow edge, Classic WoW UI a plain bar.
-            if sz <= 0 or ns.DMBlizz() then
+            if sz <= 0 or ns.DMBlizz() or (c.barSeparators and ns.DMUseBarSeparators(c)) then
                 if bar._borderFrame then bar._borderFrame:Hide() end
                 if bar._fillBorder then bar._fillBorder:Hide() end
+                -- Corner Radius (EUI_DamageMeters_Appearance.lua): after the border, every path.
+                ns.DMRowCorners(bar, c)
                 return
             end
             -- Follow-fill mode: fill extent is SECRET geometry, so nothing may measure it
@@ -377,6 +431,7 @@ local function CreateDMWindow(winIdx)
                 fb.right:SetPoint("BOTTOMRIGHT", ft, "BOTTOMRIGHT", 0, sz)
                 fb.right:SetWidth(sz)
                 fb:Show()
+                ns.DMRowCorners(bar, c)
                 return
             end
             if bar._fillBorder then bar._fillBorder:Hide() end
@@ -393,6 +448,7 @@ local function CreateDMWindow(winIdx)
                 c.borderR or 0, c.borderG or 0, c.borderB or 0, c.borderA or 1,
                 tex, c.borderTextureOffset, c.borderTextureOffsetY,
                 c.borderTextureShiftX, c.borderTextureShiftY, "damagemeters", sz, nil, px)
+            ns.DMRowCorners(bar, c)
         end
         bar.ApplyBorder()
         function bar.ApplyIconBorder()
@@ -461,6 +517,8 @@ local function CreateDMWindow(winIdx)
         bar.ApplyTextOffsets()
         bar.row:SetScript("OnClick", function(_, button)
             if button == "LeftButton" then
+                -- Test Bars rows have no breakdown.
+                if ns._dmPreview then return end
                 -- In combat, rows open when a PLAIN guid exists for them:
                 -- death recaps (NeverSecret plain ID), the local player's
                 -- own breakdown (own GUID plain), and group members via the
@@ -505,8 +563,8 @@ local function CreateDMWindow(winIdx)
         bar._hl:SetAllPoints(bar.row); bar._hl:SetColorTexture(1, 1, 1, 0.08); bar._hl:Hide()
         bar.row:SetScript("OnEnter", function()
             bar._hl:Show()
-            -- Threat rows (WoW Forever) have no breakdown to show.
-            if W.curDMType == "threat" then return end
+            -- Threat rows (WoW Forever) and Test Bars rows have no breakdown to show.
+            if W.curDMType == "threat" or ns._dmPreview then return end
             -- Deaths without recap: show "no recap available" tooltip
             if W.curDMType == Enum.DamageMeterType.Deaths and bar._src then
                 local rid = bar._src.deathRecapID
@@ -537,14 +595,16 @@ local function CreateDMWindow(winIdx)
                 end
             end
             -- The combat message only for rows the API keeps unreadable:
-            -- own breakdown, death recaps, and group rows resolvable through
-            -- the identity-exempt token channel all fall through to the
-            -- normal hover path, whose builders are secret-safe.
+            -- own breakdown, death recaps, enemies inside this season's
+            -- dungeons (matched against their listed NPC IDs), and group rows
+            -- resolvable through the identity-exempt token channel all fall
+            -- through to the normal hover path, whose builders are secret-safe.
             -- Gated on Show Breakdown on Hover like ShowBarTooltip: with the option off
             -- this branch still showed the disclaimer for ally rows.
             if InCombatLockdown() and DB().showHoverTooltip ~= false
                and not IsOwnRow(bar._src)
                and W.curDMType ~= Enum.DamageMeterType.Deaths
+               and not (W.curDMType == Enum.DamageMeterType.EnemyDamageTaken and ns.DMSeasonMobsHere())
                and not ns._ResolveGroupGUID(bar._src) then
                 EnsureTooltipFrame()
                 -- Show header with player name + type
@@ -633,7 +693,7 @@ local function CreateDMWindow(winIdx)
     frame._bg = frame:CreateTexture(nil, "BACKGROUND")
     frame._bg:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, -GetHeaderH())
     frame._bg:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", 0, 0)
-    ns.DMPaintWindowBg(frame._bg, cfg.bgR or 0, cfg.bgG or 0, cfg.bgB or 0, cfg.bgAlpha or 0.75, true)
+    ns.DMPaintWindowBg(frame._bg, cfg.bgR or 0, cfg.bgG or 0, cfg.bgB or 0, cfg.bgAlpha or 0.75, true, cfg.bgTexture)
 
     -- Header (inside the classic box's line; flush on every other look)
     local ci = ns.DMClassicInset()
@@ -645,8 +705,8 @@ local function CreateDMWindow(winIdx)
     -- Independent overlay target so the frame border can start at the window top or below the header without affecting window layout
     local windowBorderTarget = CreateFrame("Frame", nil, frame)
     windowBorderTarget:EnableMouse(false)
-    windowBorderTarget:SetFrameLevel(header:GetFrameLevel() + 4)
     W.windowBorderTarget = windowBorderTarget
+    ns.DMSetWindowBorderLayer(W, cfg)
 
     do local hc = cfg.hdrBgColor; local hR = hc and hc.r or 0x1B/255; local hG = hc and hc.g or 0x1B/255; local hB = hc and hc.b or 0x1B/255
     header._hdrBg = header:CreateTexture(nil, "BACKGROUND"); header._hdrBg:SetAllPoints(); ns.DMPaintHeaderBg(header._hdrBg, hR, hG, hB, cfg.hdrBgAlpha or 1) end
@@ -1239,9 +1299,11 @@ local function CreateDMWindow(winIdx)
         -- Tracked through guarded pin/unpin resizes too, so "grew" compares against the real last height.
         local grew = h and h > (W._vpH or 0)
         W._vpH = h
-        if W.stickyGuard then return end
+        -- Before the guard: a profile swap's resize can land inside a sticky pass.
         if w and w > 0 then content:SetWidth(w) end
+        if W.stickyGuard then return end
         W.UpdateSticky(nil, W.visibleCount)
+        if W._decorSync then ns.DMSyncRowDecor(W) end
         -- A taller viewport reveals rows the last pass skipped; the grip drag queues once on release.
         -- In combat the running ticker fills them (a pin/unpin resize would otherwise double its pass).
         -- (A Threat window, WoW Forever, has no ticker: it fills them in combat too.)
@@ -1264,11 +1326,14 @@ local function CreateDMWindow(winIdx)
     end
     viewport:EnableMouseWheel(true)
     viewport:SetScript("OnMouseWheel", function(_, delta)
-        local c = DB(); local _, _, step = ns._RowMetrics(c.barHeight or 18, c.barSpacing or 2, frame:GetEffectiveScale()); step = step * 2
+        local c = DB(); local _, _, stride = ns._RowMetrics(c.barHeight or 18, c.barSpacing or 2, frame:GetEffectiveScale())
         local cur = viewport:GetVerticalScroll() or 0
-        local newVal = math.max(0, math.min(_scrollMax, cur - delta * step))
+        -- Return to the row grid after the bottom clamp splits a row.
+        local target = (math.floor(cur / stride + 0.5) - delta * 2) * stride
+        local newVal = math.max(0, math.min(_scrollMax, target))
         viewport:SetVerticalScroll(newVal)
         W.UpdateSticky(nil, W.visibleCount)
+        if W._decorSync then ns.DMSyncRowDecor(W) end
         W.QueueRepopulate()
     end)
 
@@ -1293,7 +1358,7 @@ local function CreateDMWindow(winIdx)
     W.sourceFrame:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -ci, ci)
     W.sourceFrame:SetFrameLevel(frame:GetFrameLevel() + 20); W.sourceFrame:EnableMouse(true); W.sourceFrame:Hide()
     W.sourceFrame._bg = W.sourceFrame:CreateTexture(nil, "BACKGROUND"); W.sourceFrame._bg:SetAllPoints()
-    ns.DMPaintWindowBg(W.sourceFrame._bg, cfg.bgR or 0, cfg.bgG or 0, cfg.bgB or 0, cfg.bgAlpha or 0.75)
+    ns.DMPaintWindowBg(W.sourceFrame._bg, cfg.bgR or 0, cfg.bgG or 0, cfg.bgB or 0, cfg.bgAlpha or 0.75, nil, cfg.bgTexture)
 
     W.srcViewport = CreateFrame("ScrollFrame", nil, W.sourceFrame); W.srcViewport:SetAllPoints()
     W.srcContent = CreateFrame("Frame", nil, W.srcViewport); W.srcContent:SetSize(1, 1); W.srcViewport:SetScrollChild(W.srcContent)
@@ -1315,6 +1380,8 @@ local function CreateDMWindow(winIdx)
         if W.spellPool then return end
         W.spellPool = {}
         for i = 1, BAR_POOL_SIZE do W.spellPool[i] = MakeSpellRow(W.srcContent) end
+        -- A rounded window masks the new rows (its Corner Radius).
+        if W._dmWinRound then ns.DMWindowCorners(W) end
     end
 
     -- Resize grip
@@ -1455,12 +1522,18 @@ local function CreateDMWindow(winIdx)
         W.resizing = false; resizeFrame:Hide()
         wdb.width = math.floor(frame:GetWidth() + 0.5); wdb.height = math.floor(frame:GetHeight() + 0.5)
         -- Resize pins the TOPLEFT corner, so a point-based position from unlock mode (e.g.
-        -- CENTER-anchored) no longer describes this spot; re-save in TOPLEFT drag format to match
-        if wdb.position and wdb.position.point then
+        -- CENTER-anchored) no longer describes this spot; re-save in TOPLEFT drag format to match.
+        -- A window with no saved spot sits at ApplyWinPosition's default, which is worked out from
+        -- its size: it saves the pinned TOPLEFT too, or the next apply (a /reload) would move it.
+        -- An unlock-anchored window keeps its anchor.
+        local pos = wdb.position
+        if (pos and pos.point)
+            or (not pos and not (EUI.IsUnlockAnchored and EUI.IsUnlockAnchored("EDM_Win" .. W.idx))) then
             local left, top = frame:GetLeft(), frame:GetTop()
             if left and top then wdb.position = { x = left, y = top } end
         end
         W.UpdateSticky(nil, W.visibleCount)
+        if W._decorSync then ns.DMSyncRowDecor(W) end
         W.QueueRepopulate()
         -- Refresh home screen card widths one frame after resize
         if homeFrame and homeFrame:IsShown() then
@@ -1619,15 +1692,17 @@ local function CreateDMWindow(winIdx)
         local texPath, texKey = GetBarTexturePath()
         -- Layout cache: only rebuild on settings change (iconStyle, as the row key: a style switch re-resolves the icon)
         local stickyCacheKey = leftFS .. "|" .. rightFS .. "|" .. texPath .. "|" .. iconStyle .. "|" .. tostring(showClassColor) .. "|" .. barH .. "|" .. tostring(c.classIconZoom) .. "|" .. tostring(c.barFillAlpha)
+        if (c.spriteIconZoom or 0) ~= 0 then stickyCacheKey = stickyCacheKey .. "|" .. c.spriteIconZoom end
         if stickyCacheKey ~= W._stickyCacheKey then
             W._stickyCacheKey = stickyCacheKey
             bar.row:SetHeight(barH)
             bar.fill:ClearAllPoints(); bar.fill:SetHeight(barH)
             ApplyBarTexture(bar.fill, texPath, texKey)
             bar.fill:SetAlpha(c.barFillAlpha or 1)
+            if c.barCornerRadius or bar._dmRound then ns.DMRowCorners(bar, c, barH) end
             SetDMFont(bar.pos, leftFS); SetDMFont(bar.label, leftFS); SetDMFont(bar.amount, rightFS)
             bar.label:SetWidth(math.max(20, (frame:GetWidth() or 200) * 0.60))
-            W._stickyClassCache = false; W._stickySpecCache = nil  -- false: never a classFilename, forces the icon/colour pass
+            W._stickyClassCache = false; W._stickySpecCache = nil  -- false: never a classFilename, forces the icon/color pass
         end
         bar.row:Show()
         -- Icon + color: only when class changes
@@ -1635,6 +1710,7 @@ local function CreateDMWindow(winIdx)
         -- re-pointed at whatever source holds the player's rank.
         local classFile = src.classFilename
         local specIcon = src.specIconID
+        if issecretvalue(specIcon) then specIcon = nil end  -- WoW Forever 1.60.1: always secret
         if classFile ~= W._stickyClassCache or specIcon ~= W._stickySpecCache then
             W._stickyClassCache = classFile
             W._stickySpecCache = specIcon
@@ -1662,6 +1738,8 @@ local function CreateDMWindow(winIdx)
         -- Per-tick: value + text only
         if isDeaths then
             bar.fill:SetMinMaxValues(0, 1); bar.fill:SetValue(1)
+        elseif ns._motion then
+            ns.DMMotionFill(W, bar, maxAmt, src.totalAmount or 0)
         else
             bar.fill:SetMinMaxValues(0, maxAmt); bar.fill:SetValue(src.totalAmount or 0)
         end
@@ -1692,12 +1770,33 @@ local function CreateDMWindow(winIdx)
         else
             bar.amount:SetText(FormatBarValue(src.totalAmount, src.amountPerSecond, c.numberFormat or 2))
         end
+        if c.rightTextUseThreatGradient then
+            if not W._valueGradientRange then ns.DMPrepareValueGradient(W, sources, #sources) end
+            ns.DMPaintValueGradient(bar, W, src, playerIdx)
+            bar._valueGradientActive = true
+        elseif bar._valueGradientActive then
+            bar._valueGradientActive, bar._gradT = nil, nil
+            local color = c.rightTextUseClassColor and classFile and EUI.GetClassColor(classFile) or c.rightTextColor
+            bar.amount:SetTextColor(color and color.r or 1, color and color.g or 1, color and color.b or 1)
+        end
         bar._src = src; bar._srcGUID = src.sourceGUID; bar._class = classFile
         W.stickySep:Show()
+        if c.barSeparators or c.iconSeparator or c.showPlayerMarker or W._decorSync then
+            ns.DMApplyRowDecor(bar, W, src, pinTop and 0 or -1)
+        end
 
     end
 
-    RefreshUI = function(session)
+    -- A death row that is shown: a real recap, and no Feign Death in the cache.
+    -- _feignDeathGUIDs[secret] throws ("cannot be indexed with secret keys"), so only a
+    -- plain-string GUID consults the cache; a secret-GUID row falls back to the recap test.
+    local function IsDisplayableDeath(source)
+        local rid, guid = source.deathRecapID, source.sourceGUID
+        return not IsSecret(rid) and rid and rid > 0
+            and not (guid and not IsSecret(guid) and _feignDeathGUIDs[guid])
+    end
+
+    RefreshUI = function(session, feignCacheCleaned)
 
         if not frame then return end
         -- Hidden (a deferred or repopulate pass landing after a hide): no paint. The
@@ -1711,6 +1810,7 @@ local function CreateDMWindow(winIdx)
 
             local sources = session.combatSources
             local c = DB(); local barH, barSp, stride = ns._RowMetrics(c.barHeight or 18, c.barSpacing or 2, frame:GetEffectiveScale())
+            local rowDecor = c.barSeparators or c.iconSeparator or c.showPlayerMarker or W._decorSync
             local leftFS = c.leftFontSize or c.fontSize or 11; local rightFS = c.rightFontSize or c.fontSize or 11
             local fontSize = leftFS -- compat for cacheKey
             local showIcon = (c.iconStyle or "spec") ~= "none"
@@ -1719,22 +1819,18 @@ local function CreateDMWindow(winIdx)
             local labelMaxW = math.max(20, rowWidth * 0.60)
             local isDeaths = (W.curDMType == Enum.DamageMeterType.Deaths)
             local isCount = (W.curDMType == Enum.DamageMeterType.Interrupts or W.curDMType == Enum.DamageMeterType.Dispels)
-            -- WoW Forever's Threat rows carry their rank, value text and highlight colour.
+            -- WoW Forever's Threat rows carry their rank, value text and highlight color.
             local isThreat = (W.curDMType == "threat")
+            -- Relaxed Animations (ns._motion): this paint's number, nil while off.
+            local mPaint = ns._motion and ns.DMMotionPaint(W, isThreat)
             -- Deaths: reverse to chronological (API returns most recent first) and filter feign
             -- deaths; CleanupFeignCache runs first so real deaths after Feign Death aren't hidden by the cached spell 5384 GUID
             if isDeaths then
-                CleanupFeignCache()
+                if not feignCacheCleaned then CleanupFeignCache() end
                 local rev = {}
                 for ri = #sources, 1, -1 do
                     local s = sources[ri]
-                    local rid = s.deathRecapID
-                    local sg = s.sourceGUID
-                    -- _feignDeathGUIDs[secret] throws ("cannot be indexed with secret keys"), so only
-                    -- consult the cache for a plain-string GUID; secret-GUID rows fall back to the deathRecapID-only filter
-                    local sgOk = sg and (not issecretvalue or not issecretvalue(sg))
-                    if not (issecretvalue and issecretvalue(rid)) and rid and rid > 0
-                       and not (sgOk and _feignDeathGUIDs[sg]) then
+                    if IsDisplayableDeath(s) then
                         rev[#rev + 1] = s
                     end
                 end
@@ -1742,12 +1838,16 @@ local function CreateDMWindow(winIdx)
             end
             local maxAmt = isDeaths and 1 or (sources[1] and sources[1].totalAmount or 1)
             count = math.min(#sources, BAR_POOL_SIZE)
+            if c.rightTextUseThreatGradient then ns.DMPrepareValueGradient(W, sources, #sources) end
             -- Before the visible range below: it must read this segment's clamped scroll and pinned viewport.
             RecalcViewport(count)
             W.UpdateSticky(sources, count)
             -- Cache key: detects settings changes that require full bar rebuild
             local iconStyle = c.iconStyle or "spec"
             local cacheKey = leftFS .. "|" .. rightFS .. "|" .. texPath .. "|" .. iconStyle .. "|" .. tostring(showClassColor) .. "|" .. tostring(c.barColorUseAccent) .. "|" .. barH .. "|" .. barSp .. "|" .. tostring(c.hideNumbers) .. "|" .. tostring(c.leftTextUseClassColor) .. "|" .. tostring(c.rightTextUseClassColor) .. "|" .. tostring(c.barFillAlpha) .. "|" .. tostring(c.classIconZoom)
+            if (c.spriteIconZoom or 0) ~= 0 or c.rightTextUseThreatGradient then
+                cacheKey = cacheKey .. "|" .. tostring(c.spriteIconZoom) .. "|" .. tostring(c.rightTextUseThreatGradient)
+            end
             local fullRebuild = (cacheKey ~= W._barCacheKey)
             if fullRebuild then W._barCacheKey = cacheKey end
 
@@ -1780,6 +1880,8 @@ local function CreateDMWindow(winIdx)
                         bar.fill:ClearAllPoints(); bar.fill:SetHeight(barH)
                         ApplyBarTexture(bar.fill, texPath, texKey)
                         bar.fill:SetAlpha(c.barFillAlpha or 1)
+                        -- Corner Radius at the row's height (a row shown again re-applies it).
+                        if c.barCornerRadius or bar._dmRound then ns.DMRowCorners(bar, c, barH) end
                         SetDMFont(bar.pos, leftFS); SetDMFont(bar.label, leftFS); SetDMFont(bar.amount, rightFS)
                         bar.label:SetWidth(labelMaxW)
                         if c.hideNumbers then
@@ -1789,7 +1891,7 @@ local function CreateDMWindow(winIdx)
                         end
                         -- false: never a classFilename, so the next visible pass always re-seats the fill cleared above
                         bar._cachedClass = false; bar._cachedSpecIcon = nil; bar._cachedColorClass = false
-                        bar._cachedRank = nil; bar._cachedThreatColor = nil
+                        bar._cachedRank = nil; bar._cachedThreatColor = nil; bar._gradT = nil
                     end
 
                     -- Per-tick content: only for visible bars
@@ -1802,6 +1904,7 @@ local function CreateDMWindow(winIdx)
                         -- and the row kept the previous player's spec icon.
                         local classFile = src.classFilename
                         local specIcon = src.specIconID
+                        if issecretvalue(specIcon) then specIcon = nil end  -- WoW Forever 1.60.1: always secret
                         if classFile ~= bar._cachedClass or specIcon ~= bar._cachedSpecIcon then
                             bar._cachedClass = classFile
                             bar._cachedSpecIcon = specIcon
@@ -1820,6 +1923,8 @@ local function CreateDMWindow(winIdx)
                         if isDeaths then
                             bar.fill:SetMinMaxValues(0, 1)
                             bar.fill:SetValue(1)
+                        elseif mPaint then
+                            ns.DMMotionFill(W, bar, maxAmt, src.totalAmount or 0)
                         else
                             bar.fill:SetMinMaxValues(0, maxAmt)
                             bar.fill:SetValue(src.totalAmount or 0)
@@ -1832,7 +1937,7 @@ local function CreateDMWindow(winIdx)
                         end
 
                         -- Color (a Threat row's highlight wins; false makes the
-                        -- next plain row repaint its own colour, which drops the
+                        -- next plain row repaint its own color, which drops the
                         -- highlight memo)
                         local threatColor = isThreat and src.threatColor
                         if threatColor then
@@ -1870,7 +1975,9 @@ local function CreateDMWindow(winIdx)
                             bar.pos:SetTextColor(lr, lg, lb)
                         end
                         -- Right text color (amount)
-                        if c.rightTextUseClassColor then
+                        if c.rightTextUseThreatGradient then
+                            ns.DMPaintValueGradient(bar, W, src, i)
+                        elseif c.rightTextUseClassColor then
                             local cc = classFile and RAID_CLASS_COLORS[classFile] and EUI.GetClassColor(classFile)
                             local rr, rg, rb = cc and cc.r or 1, cc and cc.g or 1, cc and cc.b or 1
                             bar.amount:SetTextColor(rr, rg, rb)
@@ -1912,6 +2019,7 @@ local function CreateDMWindow(winIdx)
                             bar.amount:SetText(fmtVal)
                         end
                         bar._src = src; bar._srcGUID = src.sourceGUID; bar._class = classFile
+                        if rowDecor then ns.DMApplyRowDecor(bar, W, src, i) end
                     end
                 else
                     if bar.row:IsShown() then bar.row:Hide() end
@@ -1929,6 +2037,9 @@ local function CreateDMWindow(winIdx)
             W.UpdateSticky(nil, 0)
         end
         W.visibleCount = count
+        if W._decorSync then ns.DMSyncRowDecor(W) end
+        -- Parts built inside a rounded window since its last pass take its mask.
+        if ns._dmRoundStale then ns.DMRoundSettle() end
 
         W.UpdateTimerText()
         local isOverall = (not W.curSessionID and W.curSession == Enum.DamageMeterSessionType.Overall)
@@ -1952,8 +2063,8 @@ local function CreateDMWindow(winIdx)
         -- read. The second-memo repaints on the first tick after it shows again, and a
         -- window's OnShow catch-up refresh runs this at once.
         if not W.timerText or not W.timerText:IsVisible() then return end
-        -- A Threat list (WoW Forever) has no fight clock.
-        if W.curDMType == "threat" then
+        -- A Threat list (WoW Forever) and the Test Bars have no fight clock.
+        if W.curDMType == "threat" or ns._dmPreview then
             if W._timerSec ~= -1 then W._timerSec = -1; W.timerText:SetText("") end
             return
         end
@@ -1987,13 +2098,42 @@ local function CreateDMWindow(winIdx)
         end
     end
 
+    local function RefreshEmptyState(session)
+        local sources = session and session.combatSources
+        local empty = not sources or #sources == 0
+        local feignCacheCleaned = not empty and W.curDMType == Enum.DamageMeterType.Deaths
+        if feignCacheCleaned then
+            CleanupFeignCache()
+            empty = true
+            for i = 1, #sources do
+                if IsDisplayableDeath(sources[i]) then empty = false; break end
+            end
+        end
+        if W._isEmpty ~= empty then
+            W._isEmpty = empty
+            W._showingFromRefresh = true
+            W.UpdateVisibility()
+            W._showingFromRefresh = nil
+        end
+        if frame:IsVisible() then return true, feignCacheCleaned end
+        W._refreshPending = true
+        if winIdx == 1 then UpdateSATimerText() end
+        ns._DMHiddenDeathsPass(W, session or false, feignCacheCleaned)
+        return false
+    end
+
     -- sync: paint in this call even past PEAK_BUDGET (the OnShow catch-up, which must
     -- never leave the pre-hide rows up for a frame).
-    function W.Refresh(sync)
+    function W.Refresh(sync, fromTicker)
         if not frame then return end
+        W._pendingPaint = nil
         -- Hidden by any rule (instance rule, the hotkey, a failing global rule, between
-        -- hovers, Alt-Z): no fetch, no paint. The frame's OnShow runs one catch-up.
-        if not frame:IsVisible() then
+        -- hovers, Alt-Z): no fetch, no paint. The frame's OnShow runs one catch-up. A
+        -- window that waits on Has Data still probes its session: on a direct refresh, and
+        -- on a tick only after a session event marked it dirty.
+        local probeHidden = W._watchEmpty and (not fromTicker or W._visibilitySessionDirty)
+        if W._visibilitySessionDirty then W._visibilitySessionDirty = nil end
+        if not probeHidden and not frame:IsVisible() then
             W._refreshPending = true
             -- The standalone timer rides window 1's refresh and has its own visibility
             if winIdx == 1 then UpdateSATimerText() end
@@ -2001,9 +2141,15 @@ local function CreateDMWindow(winIdx)
             ns._DMHiddenDeathsPass(W)
             return
         end
+        -- Test Bars (options button): the sample rows stand in for the session.
+        if ns._dmPreview and ns.DMPreviewSession then
+            RefreshUI(ns.DMPreviewSession(W.curDMType))
+            return
+        end
         -- WoW Forever's Threat type: Forever Essentials' list, no session fetch.
         if W.curDMType == "threat" then
-            RefreshUI(ns.DMThreatSession and ns.DMThreatSession())
+            local session = ns.DMThreatSession and ns.DMThreatSession()
+            if not W._watchEmpty or RefreshEmptyState(session) then RefreshUI(session) end
             return
         end
 
@@ -2017,13 +2163,27 @@ local function CreateDMWindow(winIdx)
         end
         local apiMs = debugprofilestop() - apiStart
 
+        local feignCacheCleaned
+        if W._watchEmpty then
+            -- Resolve visibility and paint together when data first appears.
+            local wasVisible = frame:IsVisible()
+            local visible
+            visible, feignCacheCleaned = RefreshEmptyState(session)
+            if not visible then return end
+            sync = sync or not wasVisible
+        end
+
         -- If API spiked, defer UI work to next frame so peaks don't stack
         if apiMs > PEAK_BUDGET and not sync then
-            C_Timer.After(0, function()
+            local function Paint()
+                if W._pendingPaint ~= Paint then return end
+                W._pendingPaint = nil
                 RefreshUI(session)
-            end)
+            end
+            W._pendingPaint = Paint
+            C_Timer.After(0, Paint)
         else
-            RefreshUI(session)
+            RefreshUI(session, feignCacheCleaned)
         end
 
     end
@@ -2103,6 +2263,8 @@ local function CreateDMWindow(winIdx)
                         hpPct = math.min(1, math.max(0, hpPct))
                     end
                     ApplyBarTexture(bar.fill, texPath, texKey)
+                    -- The breakdown row rounds as a meter row does (its fill may be new).
+                    if c.barCornerRadius or bar._dmRound then ns.DMRowCorners(bar, c, barH) end
                     if hpPct then bar.fill:SetMinMaxValues(0, 1); bar.fill:SetValue(hpPct)
                     else bar.fill:SetMinMaxValues(0, maxHPSecret or maxHP); bar.fill:SetValue(curHP) end
                     local evType = ev.event or ""
@@ -2146,7 +2308,7 @@ local function CreateDMWindow(winIdx)
                         end
                         local overkill = ev.overkill
                         if isFatal and overkill and not IsSecret(overkill) and type(overkill) == "number" and overkill > 0 then
-                            bar.amount:SetText(amtStr .. " |cffff3333(" .. AbbrevNumber(overkill) .. " overkill)|r" .. pctStr)
+                            bar.amount:SetText(amtStr .. " |cffff3333(" .. EllesmereUI.Lf("%1$s overkill", AbbrevNumber(overkill)) .. ")|r" .. pctStr)
                         else
                             bar.amount:SetText(amtStr .. pctStr)
                         end
@@ -2174,7 +2336,10 @@ local function CreateDMWindow(winIdx)
                 if ok then srcData = sd end
             end
             local c = DB(); local barH, _, stride = ns._RowMetrics(c.barHeight or 18, c.barSpacing or 2, frame:GetEffectiveScale())
-            local players = AggregateEnemyPlayers(srcData, GetBreakdownDuration(W.curSession, W.curSessionID))
+            -- Rows and the icon lookup's source are kept on the window: this
+            -- runs on every meter refresh while the breakdown is open.
+            W._enemyRows = W._enemyRows or {}
+            local players, playerCount = AggregateEnemyPlayers(srcData, GetBreakdownDuration(W.curSession, W.curSessionID), W._enemyRows)
             if not players then
                 if W.spellPool then for i = 1, BAR_POOL_SIZE do W.spellPool[i].row:Hide() end end
                 return
@@ -2182,7 +2347,9 @@ local function CreateDMWindow(winIdx)
             local leftFS = c.leftFontSize or c.fontSize or 11; local rightFS = c.rightFontSize or c.fontSize or 11
             local texPath, texKey = GetBarTexturePath()
             local maxAmt = players[1].total
-            local pCount = math.min(#players, BAR_POOL_SIZE)
+            local pCount = math.min(playerCount, BAR_POOL_SIZE)
+            local iconSrc = W._enemyIconSrc or {}
+            W._enemyIconSrc = iconSrc
             for i = 1, BAR_POOL_SIZE do
                 local bar = W.spellPool[i]
                 if i <= pCount then
@@ -2192,11 +2359,13 @@ local function CreateDMWindow(winIdx)
                     bar.row:SetPoint("TOPRIGHT", W.srcContent, "TOPRIGHT", 0, -((i-1) * stride))
                     bar.row:SetHeight(barH)
                     -- Class/spec icon via ResolveIcon (consistent with main bars)
-                    local fakeSrc = { classFilename = p.class, specIconID = p.specIcon }
-                    local iconOffset = ResolveIcon(fakeSrc, bar.classIcon, barH)
+                    iconSrc.classFilename, iconSrc.specIconID = p.class, p.specIcon
+                    local iconOffset = ResolveIcon(iconSrc, bar.classIcon, barH)
                     bar.fill:ClearAllPoints(); bar.fill:SetPoint("TOPLEFT", bar.row, "TOPLEFT", iconOffset, 0)
                     bar.fill:SetPoint("TOPRIGHT", bar.row, "TOPRIGHT", 0, 0); bar.fill:SetHeight(barH)
                     ApplyBarTexture(bar.fill, texPath, texKey); bar.fill:SetMinMaxValues(0, maxAmt); bar.fill:SetValue(p.total)
+                    -- The breakdown row rounds as a meter row does (its fill may be new).
+                    if c.barCornerRadius or bar._dmRound then ns.DMRowCorners(bar, c, barH) end
                     local cc = p.class and RAID_CLASS_COLORS[p.class] and EUI.GetClassColor(p.class)
                     if cc then bar.fill:SetStatusBarColor(cc.r, cc.g, cc.b)
                     else local ar2, ag2, ab2 = GetAccentRGB(); bar.fill:SetStatusBarColor(ar2, ag2, ab2) end
@@ -2271,13 +2440,15 @@ local function CreateDMWindow(winIdx)
                 bar.fill:ClearAllPoints(); bar.fill:SetPoint("TOPLEFT", bar.row, "TOPLEFT", iconOffset, 0)
                 bar.fill:SetPoint("TOPRIGHT", bar.row, "TOPRIGHT", 0, 0); bar.fill:SetHeight(barH)
                 ApplyBarTexture(bar.fill, texPath, texKey); bar.fill:SetMinMaxValues(0, maxAmt); bar.fill:SetValue(entry.amount)
+                -- The breakdown row rounds as a meter row does (its fill may be new).
+                if c.barCornerRadius or bar._dmRound then ns.DMRowCorners(bar, c, barH) end
                 if W.sourceClass and RAID_CLASS_COLORS[W.sourceClass] then
                     local cc = EUI.GetClassColor(W.sourceClass); bar.fill:SetStatusBarColor(cc.r, cc.g, cc.b)
                 else local ar2, ag2, ab2 = GetAccentRGB(); bar.fill:SetStatusBarColor(ar2, ag2, ab2) end
                 SetDMFont(bar.label, leftFS); SetDMFont(bar.amount, rightFS)
                 local spellName
                 if spell.spellID then local okS, sn = pcall(function() return C_Spell and C_Spell.GetSpellName and C_Spell.GetSpellName(spell.spellID) end); spellName = (okS and sn) or nil end
-                bar.label:SetText(spellName or spell.creatureName or "Unknown")
+                bar.label:SetText(ns._SpellEntryLabel(spellName, spell.creatureName) or L("Unknown"))
                 if canPercent and totalDmg > 0 then
                     bar.amount:SetText(format("%s  %.1f%%", AbbrevNumber(entry.amount), (entry.amount / totalDmg) * 100))
                 else
@@ -2305,6 +2476,8 @@ local function CreateDMWindow(winIdx)
                     W._targetLabel = W.srcContent:CreateFontString(nil, "OVERLAY")
                     SetDMFont(W._targetLabel, leftFS - 1)
                     W._targetLabel:SetTextColor(0.6, 0.6, 0.6, 1); W._targetLabel:SetText(EllesmereUI.L("Targets"))
+                    -- A rounded window masks the new divider at its next refresh.
+                    ns._dmRoundStale = true
                 end
                 W._targetDivider:ClearAllPoints()
                 W._targetDivider:SetPoint("TOPLEFT", W.srcContent, "TOPLEFT", 0, divY)
@@ -2331,6 +2504,8 @@ local function CreateDMWindow(winIdx)
                     bar.fill:ClearAllPoints(); bar.fill:SetPoint("TOPLEFT", bar.row, "TOPLEFT", 0, 0)
                     bar.fill:SetPoint("TOPRIGHT", bar.row, "TOPRIGHT", 0, 0); bar.fill:SetHeight(barH)
                     ApplyBarTexture(bar.fill, texPath, texKey); bar.fill:SetMinMaxValues(0, tMaxAmt); bar.fill:SetValue(t.total)
+                    -- The breakdown row rounds as a meter row does (its fill may be new).
+                    if c.barCornerRadius or bar._dmRound then ns.DMRowCorners(bar, c, barH) end
                     bar.fill:SetStatusBarColor(0xDD/255, 0x31/255, 0x31/255)
                     SetDMFont(bar.label, leftFS); SetDMFont(bar.amount, rightFS)
                     bar.label:SetTextColor(1, 1, 1); bar.amount:SetTextColor(1, 1, 1)
@@ -2366,6 +2541,7 @@ local function CreateDMWindow(winIdx)
         if viewport then viewport:Hide() end
         if W.stickyPlayer then W.stickyPlayer.row:Hide() end
         if W.stickySep then W.stickySep:Hide() end
+        if W._decorSync then ns.DMSyncRowDecor(W) end
         if frame._bg then frame._bg:Hide() end
         W.sourceFrame:Show(); W.RefreshBreakdown()
     end
@@ -2378,6 +2554,7 @@ local function CreateDMWindow(winIdx)
         if viewport then viewport:Show() end
         if frame._bg then frame._bg:Show() end
         W.UpdateSticky(nil, W.visibleCount)
+        if W._decorSync then ns.DMSyncRowDecor(W) end
         -- The last pass skipped the pin state while the source was up: rows it reveals need a fill.
         if wasOpen then W.QueueRepopulate() end
     end
@@ -2399,6 +2576,8 @@ local function CreateDMWindow(winIdx)
         local card = CreateFrame("Button", nil, parent)
         card:SetHeight(CARD_H)
         card:RegisterForClicks("AnyUp")
+        -- A rounded window masks the new card's textures at its next refresh.
+        ns._dmRoundStale = true
 
         card._bg = card:CreateTexture(nil, "BACKGROUND")
         card._bg:SetAllPoints()
@@ -2672,13 +2851,17 @@ local function CreateDMWindow(winIdx)
         if frame._bg then frame._bg:Hide() end
         homeFrame:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -ci, ci)
         homeFrame:Show()
+        if W._decorSync then ns.DMSyncRowDecor(W) end
         RefreshHome()
+        -- A rounded window masks the home page and its cards (its Corner Radius).
+        if W._dmWinRound then ns.DMWindowCorners(W) end
     end
 
     function W.HideHome()
         local wasUp = homeFrame and homeFrame:IsShown()
         if homeFrame then homeFrame:Hide() end
         if viewport then viewport:Show() end
+        if W._decorSync then ns.DMSyncRowDecor(W) end
         if frame._bg then frame._bg:Show() end
         -- ShowHome hid the pinned row on its pinned anchors: re-run the pin pass (OpenSource sets sourceOpen first).
         if wasUp and not W.sourceOpen then W.QueueRepopulate() end
@@ -2696,7 +2879,7 @@ local function CreateDMWindow(winIdx)
         local _, iType = IsInInstance()
         if wdb.hideInDungeon and iType == "party" then return true end
         if wdb.hideInRaid and iType == "raid" then return true end
-        if wdb.hideInDelve and C_PartyInfo and C_PartyInfo.IsDelveInProgress and C_PartyInfo.IsDelveInProgress() then return true end
+        if wdb.hideInDelve and EUI.IsInDelve() then return true end
         if wdb.hideInPvP and (iType == "pvp" or iType == "arena") then return true end
         if wdb.hideOutOfInstance and (iType == "none" or iType == nil) then return true end
         return false
@@ -2706,6 +2889,46 @@ local function CreateDMWindow(winIdx)
     function W.UpdateVisibility()
         if not frame then return end
         local c = DB()
+        local watched = W._watchEmpty
+        local hasDataRule = c and (c.visOnlyHasData or c.visHideHasData)
+        if hasDataRule and c.visibility ~= "never" and not EUI.VisOverrideValue(c) then
+            local forced = EUI._unlockActive or ns._optionsOpen
+            local showHasData = c.visOnlyHasData and not c.visHideHasData
+            local vis = forced and true or false
+            if not forced and not ns._toggleHidden and not InstanceHidden() then
+                -- Evaluate the most permissive data state before fetching a session.
+                vis = EUI.EvalVisibility(c, showHasData and true or nil)
+            end
+            W._watchEmpty = vis and true or nil
+            if W._watchEmpty and not watched and not W._firstPaintPending and not ns._dmPreview then
+                W.Refresh(true)
+                return
+            end
+            if not W._watchEmpty then
+                W._isEmpty, W._visibilitySessionDirty = nil, nil
+                if watched and W.curDMType == "threat" then ns.DMThreatSync(W) end
+            elseif not forced then
+                local hasData = W._isEmpty == false
+                if showHasData and not hasData then
+                    vis = c.visibilityMatch == "any" and EUI.EvalVisibility(c, false) or false
+                elseif hasData and c.visHideHasData and not c.visOnlyHasData then
+                    vis = false
+                end
+            end
+            if vis ~= W._emptyVis then
+                W._emptyVis = vis
+                EUI.InvalidateMouseoverTarget(frame)
+                if vis == "mouseover" then frame:Hide() end
+            end
+            if vis == true then frame:SetAlpha(1); frame:EnableMouse(true); frame:Show()
+            elseif not vis then frame:Hide() end
+            return
+        end
+        if W._emptyVis ~= nil then
+            W._watchEmpty, W._isEmpty, W._emptyVis, W._visibilitySessionDirty = nil, nil, nil, nil
+            EUI.InvalidateMouseoverTarget(frame)
+            if watched and W.curDMType == "threat" then ns.DMThreatSync() end
+        end
         if EUI._unlockActive or ns._optionsOpen then frame:SetAlpha(1); frame:EnableMouse(true); frame:Show(); return end
         -- Hotkey toggle outranks every configured rule but yields to the two modes above
         if ns._toggleHidden then frame:Hide(); return end
@@ -2720,6 +2943,7 @@ local function CreateDMWindow(winIdx)
     -- The mouseover scan's predicate (registered here and again by W.Reapply). Hover-gated
     -- sets only reveal while their conditions pass; a legacy single "mouseover" behaves exactly as before
     local function MouseoverActive()
+        if W._emptyVis ~= nil then return W._emptyVis == "mouseover" end
         -- The mouseover scanner shows the frame without going through UpdateVisibility,
         -- so the toggle and the window's instance rules have to be refused here as well
         if ns._toggleHidden or InstanceHidden() then return false end
@@ -2735,9 +2959,12 @@ local function CreateDMWindow(winIdx)
     -- (a rule, the hotkey, a hover, the options preview, Alt-Z) repaints once, in-call,
     -- before the frame draws; then the ticks a fully hidden meter let lapse come back.
     frame:HookScript("OnShow", function()
-        -- A Threat window (WoW Forever) always repaints: its list stops while
-        -- no Threat window is on screen.
-        if W._refreshPending or W.curDMType == "threat" then
+        -- Relaxed Animations (ns._motion): the first paint after a show lands at once.
+        if ns._motion then W._mFresh = true end
+        -- A Threat window repaints even if its feed stopped while it was hidden.
+        if W._showingFromRefresh then
+            W._refreshPending = nil
+        elseif W._refreshPending or W.curDMType == "threat" then
             W._refreshPending = nil
             W.Refresh(true)
         end
@@ -2758,10 +2985,12 @@ local function CreateDMWindow(winIdx)
     function W.Park()
         if W._parked then return end
         W._parked = true
+        W._pendingPaint = nil
         dragging = false; dragFrame:Hide()
         W.resizing = false; resizeFrame:Hide()
         W._endHover()
         frame:Hide()
+        if W._watchEmpty and W.curDMType == "threat" then ns.DMThreatSync(W) end
         EUI.UnregisterVisibilityUpdater(W.UpdateVisibility)
         EUI.UnregisterMouseoverTarget(frame)
         local parked = ns._dmParked
@@ -2833,6 +3062,7 @@ local function CreateDMWindow(winIdx)
         W.stickyGuard = false
         -- Every paint memo and the cached session: any of their inputs may differ now
         W._barCacheKey, W._stickyCacheKey, W._lastSession, W._refreshPending = nil, nil, nil, nil
+        W._isEmpty, W._pendingPaint, W._visibilitySessionDirty = nil, nil, nil
         W._stickyClassCache, W._stickySpecCache, W._stickyRankCache, W._stickyNameCache = nil, nil, nil, nil
         W._timerSec, W._fitFull, W._fitAvail, W._cachedTargets = nil, nil, nil, nil
         -- A drag or resize in flight ends here
@@ -2855,6 +3085,7 @@ local function CreateDMWindow(winIdx)
         end
         local sp = W.stickyPlayer
         sp.row:Hide(); sp.classIcon:Hide(); W.stickySep:Hide()
+        if W._decorSync then ns.DMSyncRowDecor(W) end
         sp._src = nil; sp._srcGUID = nil; sp._class = nil
         viewport:SetVerticalScroll(0)
         RecalcViewport(0)
@@ -2866,8 +3097,8 @@ local function CreateDMWindow(winIdx)
         frame._bg:ClearAllPoints()
         frame._bg:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, -hdrH)
         frame._bg:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", 0, 0)
-        ns.DMPaintWindowBg(frame._bg, bgR, bgG, bgB, bgA, true)
-        ns.DMPaintWindowBg(W.sourceFrame._bg, bgR, bgG, bgB, bgA)
+        ns.DMPaintWindowBg(frame._bg, bgR, bgG, bgB, bgA, true, c.bgTexture)
+        ns.DMPaintWindowBg(W.sourceFrame._bg, bgR, bgG, bgB, bgA, nil, c.bgTexture)
         header:SetHeight(hdrH)
         local hc = c.hdrBgColor
         ns.DMPaintHeaderBg(header._hdrBg, hc and hc.r or 0x1B/255, hc and hc.g or 0x1B/255, hc and hc.b or 0x1B/255, c.hdrBgAlpha or 1)
@@ -2892,7 +3123,7 @@ local function CreateDMWindow(winIdx)
         SetDMFont(W.timerText, titleFS)
         W.timerText:SetText("(0:00)")
         W.timerText:SetShown(not wdb.hideTimer)
-        -- Header buttons: size, glyph colour, meter type icon, close icon, lock state
+        -- Header buttons: size, glyph color, meter type icon, close icon, lock state
         local sz = ns.DMHdrIconSize(c)
         local ir, ig, ib = GetIconColor()
         for _, btn in ipairs(W.hdrBtns) do btn:SetSize(sz, sz) end
@@ -2918,19 +3149,20 @@ local function CreateDMWindow(winIdx)
             bar.ApplyBorder(); bar.ApplyIconBorder(); bar.ApplyBg(); bar.ApplyTextOffsets()
         end
         sp.ApplyBorder(); sp.ApplyIconBorder(); sp.ApplyBg(); sp.ApplyTextOffsets()
-        W.UpdateVisibility()
         if not W._firstPaintPending then
             W._firstPaintPending = true
             C_Timer.After(0, FirstPaint)
         end
+        W.UpdateVisibility()
     end
 
+    W._firstPaintPending = true
     W.UpdateVisibility()
 
     -- Defer initial refresh off the init frame
-    W._firstPaintPending = true
     C_Timer.After(0, FirstPaint)
 
+    if cfg.hdrBottomSeparator then ns.DMApplyHeaderSeparator(W) end
     return W
 end
 

@@ -35,6 +35,43 @@ function ns.GetXPRepTextDisplay(settings)
     return settings.textDisplay or "percentage"
 end
 
+-- Relaxed Animations (K.CountPaint): the label at the progress in vals[1], as
+-- Refresh writes it: the block's own ProgressLabel (r.label) between the rest
+-- of the label (r.pre, r.post), all set at the paint.
+local function XPRepCountText(r, vals)
+    return r.pre .. (r.label(floor(vals[1]), r.total)) .. r.post
+end
+
+-- A gain on the same bar (its name or level and its range) counts the label
+-- up. Only while the feature is on. Progress and Label are the block's own
+-- GetProgressValues and ProgressLabel.
+local function XPRepCount(inst, fs, state, showText, Progress, Label)
+    local r = K.CountRec(inst, fs)
+    r.n = 0
+    local key
+    if showText then
+        local p, t = Progress(state.curV, state.minV, state.maxV)
+        local core = (Label(p, t))
+        local label = state.label
+        local nc, nl = #core, #label
+        local pre, post
+        -- The progress leads an XP label and ends a reputation one.
+        if nc > 0 and nl >= nc then
+            if state.isXP then
+                if label:sub(1, nc) == core then pre, post = "", label:sub(nc + 1) end
+            elseif label:sub(nl - nc + 1) == core then
+                pre, post = label:sub(1, nl - nc), ""
+            end
+        end
+        if pre then
+            r.pre, r.post, r.label, r.total = pre, post, Label, t
+            r.v[1], r.n = p, 1
+            key = (state.tooltipLabel or "") .. "|" .. t
+        end
+    end
+    K.CountPaint(r, key, showText and state.label or "", XPRepCountText)
+end
+
 ns.BlockFactories.xprep = function(blockCfg, slot, content, barCtx)
     local inst = { cfg = blockCfg, slot = slot, content = content, ctx = barCtx }
     inst.key = InstKey(barCtx, blockCfg)
@@ -46,18 +83,7 @@ ns.BlockFactories.xprep = function(blockCfg, slot, content, barCtx)
     local function D() return blockCfg.settings or {} end
     local function BC() return barCtx.cfg end
 
-    -- Max-level check with layered fallbacks, matching the Action Bars XP bar's:
-    -- the Is* helpers are nil-guarded, so client API churn can silently disable
-    -- them -- a plain numeric compare against the expansion max level backstops
-    -- the check so XP mode can never show for a max-level character.
-    local function XPAtMaxLevel()
-        local level = UnitLevel("player") or 0
-        if IsPlayerAtEffectiveMaxLevel and IsPlayerAtEffectiveMaxLevel() then return true end
-        if IsLevelAtEffectiveMaxLevel and IsLevelAtEffectiveMaxLevel(level) then return true end
-        local maxLevel = (GetMaxLevelForPlayerExpansion and GetMaxLevelForPlayerExpansion())
-            or (GetMaxPlayerLevel and GetMaxPlayerLevel())
-        return (maxLevel and level >= maxLevel) or false
-    end
+    local XPAtMaxLevel = K.AtMaxLevel
 
     local function UpdateMode()
         local d = D()
@@ -147,9 +173,11 @@ ns.BlockFactories.xprep = function(blockCfg, slot, content, barCtx)
             local xpOff = IsXPUserDisabled and IsXPUserDisabled()
             if atMax or xpOff then
                 if D().mode ~= "xp" then return nil end
+                -- Bar text goes straight through SetText, which does not route through
+                -- the locale like the Tip_* helpers do, so translate by hand.
                 return {
-                    label = xpOff and "XP Off (Right-Click: Rep)"
-                                   or "Max Level (Right-Click: Rep)",
+                    label = xpOff and EllesmereUI.L("XP Off (Right-Click: Rep)")
+                                   or EllesmereUI.L("Max Level (Right-Click: Rep)"),
                     minV = 0, maxV = 1, curV = 0,
                     r = 0.5, g = 0.5, b = 0.5, rested = 0,
                 }
@@ -180,7 +208,7 @@ ns.BlockFactories.xprep = function(blockCfg, slot, content, barCtx)
             -- block ate every later click.
             if D().mode ~= "rep" then return nil end
             return {
-                label = "No Rep Tracked",
+                label = EllesmereUI.L("No Rep Tracked"),
                 minV = 0, maxV = 1, curV = 0,
                 r = 0.5, g = 0.5, b = 0.5, rested = 0,
             }
@@ -287,6 +315,11 @@ ns.BlockFactories.xprep = function(blockCfg, slot, content, barCtx)
             MaybeRelayout(inst)
             return
         end
+        -- Relaxed Animations (ns._motion): a gain on the shown bar eases; the first
+        -- paint, a reveal and a new mode, faction, level or range snap.
+        local ease = ns._motion and ns._motion.ease and bar:IsVisible() and bar._mKey == (state.tooltipLabel or state.label)
+            and state.curV >= bar:GetValue() and select(2, bar:GetMinMaxValues()) == state.maxV
+        if ns._motion then bar._mKey = state.tooltipLabel or state.label end
         content:Show()
         local showText = ns.GetXPRepTextDisplay(D()) ~= "off"
         nameText:SetShown(showText)
@@ -302,7 +335,7 @@ ns.BlockFactories.xprep = function(blockCfg, slot, content, barCtx)
         restBar:Hide()
         bar:SetStatusBarColor(state.r, state.g, state.b, 1)
         bar:SetMinMaxValues(state.minV, state.maxV)
-        bar:SetValue(state.curV)
+        if ease then bar:SetValue(state.curV, ns._motion.ease) else bar:SetValue(state.curV) end
         if state.rested > 0 then
             restBar:SetMinMaxValues(state.minV, state.maxV)
             restBar:SetValue(min(state.curV + state.rested, state.maxV))
@@ -310,6 +343,8 @@ ns.BlockFactories.xprep = function(blockCfg, slot, content, barCtx)
         end
 
         if not showText then
+            -- SetText on a never-fonted FontString hard-errors; text Off from load never fonts it.
+            ns.SetFont(nameText, textHeight, barCfg)
             nameText:SetText("")
             inst._xpExtend = 0
             local width = isSide and max(24, VSlotW(inst) - 8) or max(20, min(120, HBudget(inst, 300)))
@@ -388,6 +423,8 @@ ns.BlockFactories.xprep = function(blockCfg, slot, content, barCtx)
             bar:SetPoint("TOPLEFT", content, "TOPLEFT", 0, -(pad + textH + 2))
             restBar:ClearAllPoints(); restBar:SetAllPoints(bar)
         end
+        -- Relaxed Animations (ns._motion): a gain counts the label up to the one above.
+        if ns._motion then XPRepCount(inst, nameText, state, showText, GetProgressValues, ProgressLabel) end
         MaybeRelayout(inst)
     end
 
@@ -403,6 +440,8 @@ ns.BlockFactories.xprep = function(blockCfg, slot, content, barCtx)
     function inst:Disable()
         UnregisterInstEvents(self)
         content:Hide()
+        -- Relaxed Animations: the first paint after a re-enable snaps.
+        if ns._motion then bar._mKey = nil end
     end
 
     function inst:GetAutoLength()
@@ -414,7 +453,8 @@ ns.BlockFactories.xprep = function(blockCfg, slot, content, barCtx)
             return max(content:GetHeight() or 40, 40)
         end
         -- Auto size tracks the live text width (the bar matches it, plus the XP-only 40px extension). No icon term: text + bar only.
-        local tw = nameText:GetStringWidth() or 0
+        -- A count measures the painted label (Relaxed Animations, K.CountPaint).
+        local tw = self._mW or nameText:GetStringWidth() or 0
         if tw < 20 then tw = 120 end
         return tw + (self._xpExtend or 0)
     end

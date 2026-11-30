@@ -4,7 +4,7 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 --  Shared glow rendering engine for the EllesmereUI addon suite.
 --  Provides: Pixel Glow (procedural ants), Action Button Glow, Auto-Cast
 --  Shine, Shape Glow, FlipBook-based glows (GCD, Modern WoW, Classic WoW), and
---  Blackout (solid colour fill with adjustable transparency).
+--  Blackout (solid color fill with adjustable transparency).
 --  Each addon attaches to EllesmereUI.Glows.* instead of duplicating engines.
 -------------------------------------------------------------------------------
 if not EllesmereUI then return end
@@ -841,7 +841,7 @@ end
 
 -------------------------------------------------------------------------------
 --  Solid Fill Engine (Blackout)
---  One colour texture covering the wrapper at a caller-chosen alpha (opaque
+--  One color texture covering the wrapper at a caller-chosen alpha (opaque
 --  by default), so the icon can be fully hidden or only partially obscured.
 --  Static: no driver tick and no AnimationGroup, so it costs nothing per
 --  frame. The texture is created on the first start and PrewarmEngineHost has
@@ -957,7 +957,7 @@ local function StartGlow(wrapper, styleIdx, szOrW, cr, cg, cb, opts, szH)
     opts = opts or {}
     local w = szOrW or 36
     local h = szH or w
-    -- An unspecified colour means black for Blackout (its default look), not
+    -- An unspecified color means black for Blackout (its default look), not
     -- the white every other style falls back to below.
     local noColor = (cr == nil)
     local keepUntinted = opts.untinted and cr == nil
@@ -1415,14 +1415,6 @@ do
         tex:SetVertexColor(cr or 1, cg or 1, cb or 1)
         tex:Show()
     end
-
-    function G.HideStealableBorder(host)
-        local tex = host and host._euiStealTex
-        if tex then tex:Hide() end
-        -- StartSpecGlow's change check must not skip showing it again.
-        local s = host and host._euiSpecSig
-        if s and s.idx == G.STEALABLE_BORDER then s.idx = nil end
-    end
 end
 
 -------------------------------------------------------------------------------
@@ -1460,14 +1452,6 @@ do
         tex:SetPoint("TOPLEFT", host, "TOPLEFT", -out, out)
         tex:SetPoint("BOTTOMRIGHT", host, "BOTTOMRIGHT", out, -out)
         tex:Show()
-    end
-
-    function G.HidePandemicBorder(host)
-        local tex = host and host._euiPanTex
-        if tex then tex:Hide() end
-        -- StartSpecGlow's change check must not skip showing it again.
-        local s = host and host._euiSpecSig
-        if s and s.idx == PANDEMIC_BORDER then s.idx = nil end
     end
 end
 
@@ -1564,7 +1548,7 @@ do
     function G.ResolveColor(mode, r, g, b, defR, defG, defB)
         if mode == "default" then return nil end
         if mode == "class" then
-            -- The palette colour (custom + Class Color Darken); an unknown class is white.
+            -- The palette color (custom + Class Color Darken); an unknown class is white.
             local c = EllesmereUI.GetClassColor(EllesmereUI._playerClass)
             return c.r, c.g, c.b
         end
@@ -1617,7 +1601,49 @@ do
         if t[k.bg] then
             out.bg, out.bgR, out.bgG, out.bgB = true, t[k.bgR] or 0, t[k.bgG] or 0, t[k.bgB] or 0
         else
-            -- out is the caller's reused scratch: clear the colour too.
+            -- out is the caller's reused scratch: clear the color too.
+            out.bg, out.bgR, out.bgG, out.bgB = nil, nil, nil, nil
+        end
+        return out
+    end
+
+    -- The flat key schema most module glows save: <p>Color, <p>Lines,
+    -- <p>Thickness, <p>Speed, <p>Background, <p>BackgroundColor (colors as
+    -- {r,g,b} tables), plus <p>Style and <p>ColorMode where a site keeps them.
+    -- Keys are built once per prefix; the options' FlatGet / FlatSet read them.
+    local _flatKeys = {}
+    function G.FlatKeys(p)
+        local k = _flatKeys[p]
+        if not k then
+            k = { style = p .. "Style", mode = p .. "ColorMode", color = p .. "Color",
+                  lines = p .. "Lines", thickness = p .. "Thickness", speed = p .. "Speed",
+                  bg = p .. "Background", bgColor = p .. "BackgroundColor" }
+            _flatKeys[p] = k
+        end
+        return k
+    end
+
+    -- Spec from a flat-schema settings table, all but the style: sites number
+    -- their styles and store their color modes their own way, so the caller
+    -- passes the mode and sets out.style. k: the prefix's FlatKeys table.
+    -- defs: fallbacks under the same keys (a module's defaults table).
+    local function FlatVal(t, defs, key)
+        local v = t[key]
+        if v == nil and defs then v = defs[key] end
+        return v
+    end
+    function G.SpecFromFlat(out, t, k, mode, defs)
+        local c = FlatVal(t, defs, k.color)
+        out.r, out.g, out.b = G.ResolveColor(mode, c and c.r, c and c.g, c and c.b)
+        out.lines = FlatVal(t, defs, k.lines)
+        out.thickness = FlatVal(t, defs, k.thickness)
+        out.speed = FlatVal(t, defs, k.speed)
+        if FlatVal(t, defs, k.bg) == true then
+            local bc = FlatVal(t, defs, k.bgColor)
+            out.bg = true
+            out.bgR, out.bgG, out.bgB = bc and bc.r or 0, bc and bc.g or 0, bc and bc.b or 0
+        else
+            -- out is the caller's reused scratch: clear the color too.
             out.bg, out.bgR, out.bgG, out.bgB = nil, nil, nil, nil
         end
         return out
@@ -1710,7 +1736,7 @@ do
         local N, th, period = spec.lines or 8, spec.thickness or 2, spec.speed or 4
         if extra and extra.panel then th = G.PanelThickness(th) end
         local bgOn = spec.bg and true or false
-        -- An off background draws nothing, so its colour never counts (a
+        -- An off background draws nothing, so its color never counts (a
         -- reused scratch spec can still carry an old one).
         local bgR, bgG, bgB = 0, 0, 0
         if bgOn then bgR, bgG, bgB = spec.bgR or 0, spec.bgG or 0, spec.bgB or 0 end
@@ -1811,15 +1837,6 @@ do
 
     function G.IsEngineHostBound(wrapper)
         return wrapper ~= nil and BOUND[wrapper] ~= nil
-    end
-
-    -- The groups shared style idx (as ResolveStyle returned it) plays on an
-    -- engine host, in out[1..n] (the rest of out cleared; pass a reused
-    -- table); returns n. A static border, or a family the host has no regions
-    -- for yet, lists none.
-    function G.EngineGroups(wrapper, idx, out)
-        if not (wrapper and out) then return 0 end
-        return EngineGroupsInto(wrapper, idx, out)
     end
 end
 

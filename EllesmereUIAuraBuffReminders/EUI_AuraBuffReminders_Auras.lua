@@ -18,9 +18,6 @@ local AURA_SCAN_LIMIT, EABR, GetSpecID = I.AURA_SCAN_LIMIT, I.EABR, I.GetSpecID
 local InCombat, isSecret, NON_SECRET_SPELL_IDS = I.InCombat, I.isSecret, I.NON_SECRET_SPELL_IDS
 local SpellName = I.SpellName
 
-local db
-I.dbSetters[#I.dbSetters + 1] = function(v) db = v end
-
 -------------------------------------------------------------------------------
 --  Pre-combat aura snapshot
 -------------------------------------------------------------------------------
@@ -42,17 +39,12 @@ if EABR.IsRuntimeNonSecret(20707) then NON_SECRET_SPELL_IDS[20707] = true end
 
 local function SnapshotPlayerAuras()
     wipe(_preCombatAuraCache)
-    if EABR.FOREVER then
-        -- WoW Forever: only the custom spell IDs read this snapshot in combat;
-        -- with none tracked there is nothing to scan, and the retail whitelist
-        -- below is dead there either way.
-        local fo = db and db.profile.forever
-        if not (fo and fo.customIDs and fo.customIDs[1]) then return end
-    else
-        for id in pairs(NON_SECRET_SPELL_IDS) do
-            local result = C_UnitAuras.GetPlayerAuraBySpellID(id)
-            _preCombatAuraCache[id] = (result ~= nil)
-        end
+    -- WoW Forever reads nothing from it: its own section shows nothing in
+    -- combat, and its Raid Buffs read the live auras.
+    if EABR.FOREVER then return end
+    for id in pairs(NON_SECRET_SPELL_IDS) do
+        local result = C_UnitAuras.GetPlayerAuraBySpellID(id)
+        _preCombatAuraCache[id] = (result ~= nil)
     end
     -- Also snapshots non-whitelisted auras (e.g. Devotion Aura) going secret when a
     -- partymate combats first. 12.1: index scan hard-errors under restrictions (M+/raid) even OOC; whitelisted lookups still work, extras skipped.
@@ -361,21 +353,25 @@ local _snapScratch = {}  -- reused for SnapshotOwnOnRaidBuffs
 SnapshotOwnOnRaidBuffs = function()
     wipe(_preCombatOwnOnRaidCache)
     for _, id in ipairs(_ownOnRaidIDs) do
-        local found = false
-        _snapScratch[1] = id
-        if _unitHasBuffFromPlayer("player", _snapScratch) then found = true end
-        if not found then
-            if IsInRaid() then
-                for i = 1, GetNumGroupMembers() do
-                    if _unitHasBuffFromPlayer("raid"..i, _snapScratch) then found = true; break end
-                end
-            elseif IsInGroup() then
-                for i = 1, GetNumSubgroupMembers() do
-                    if _unitHasBuffFromPlayer("party"..i, _snapScratch) then found = true; break end
+        -- Secret right now (Blistering Scales in a key): no lookup can see it,
+        -- so leave the entry nil (unknown, suppressed) instead of a false miss.
+        if EABR.IsRuntimeNonSecret(id) then
+            local found = false
+            _snapScratch[1] = id
+            if _unitHasBuffFromPlayer("player", _snapScratch) then found = true end
+            if not found then
+                if IsInRaid() then
+                    for i = 1, GetNumGroupMembers() do
+                        if _unitHasBuffFromPlayer("raid"..i, _snapScratch) then found = true; break end
+                    end
+                elseif IsInGroup() then
+                    for i = 1, GetNumSubgroupMembers() do
+                        if _unitHasBuffFromPlayer("party"..i, _snapScratch) then found = true; break end
+                    end
                 end
             end
+            _preCombatOwnOnRaidCache[id] = found
         end
-        _preCombatOwnOnRaidCache[id] = found
     end
 end
 
@@ -796,12 +792,13 @@ local BUFF_BENEFICIARIES = {
         PALADIN = true, MONK = true, DRUID = true, DEMONHUNTER = true, SHAMAN = true,
     },
 }
--- WoW Forever: Intellect serves every mana user (hunters included) and Battle
--- Shout raises melee attack power only (a hunter shoots with ranged).
+-- WoW Forever: Intellect and Divine Spirit serve every mana user (hunters
+-- included) and Battle Shout raises melee attack power only (a hunter shoots
+-- with ranged).
 if EABR.FOREVER then
-    BUFF_BENEFICIARIES.intellect = {
-        DRUID = true, HUNTER = true, MAGE = true, PALADIN = true, PRIEST = true, SHAMAN = true, WARLOCK = true,
-    }
+    -- The shared families' lists (the Raid Frames Missing Buffs reads them too).
+    BUFF_BENEFICIARIES.intellect = EllesmereUI.FOREVER_BUFF_FAMILIES.ai.beneficiaries
+    BUFF_BENEFICIARIES.spirit = EllesmereUI.FOREVER_BUFF_FAMILIES.spirit.beneficiaries
     BUFF_BENEFICIARIES.attackPower = {
         DRUID = true, PALADIN = true, ROGUE = true, SHAMAN = true, WARRIOR = true,
     }
@@ -866,6 +863,31 @@ EABR.SPEC_BENEFITS = {
         [263]=true,                               -- Shaman: Enhancement
     },
 }
+-- WoW Forever: LibSpecialization (version 32 on) reports a member's "spec" as
+-- the talent tree holding the most points (its own IDs; Feral covers cat and
+-- bear). Intellect serves every mana user, so every tree of those classes;
+-- Battle Shout serves the melee trees only (never a hunter's). Divine Spirit
+-- has no set: its class list answers the same for every tree.
+if EABR.FOREVER then
+    EABR.SPEC_BENEFITS = {
+        intellect = {
+            [11582]=true, [11594]=true, [11601]=true, -- Mage
+            [11629]=true, [11636]=true, [11637]=true, -- Warlock
+            [11608]=true, [11615]=true, [11622]=true, -- Priest
+            [11328]=true, [11347]=true, [11340]=true, -- Druid
+            [11372]=true, [11371]=true, [11370]=true, -- Hunter
+            [11486]=true, [11541]=true, [11559]=true, -- Paladin
+            [11326]=true, [11363]=true, [11362]=true, -- Shaman
+        },
+        attackPower = {
+            [11650]=true, [11657]=true, [11670]=true, -- Warrior
+            [11580]=true, [11573]=true, [11572]=true, -- Rogue
+            [11347]=true,                             -- Druid: Feral Combat
+            [11541]=true, [11559]=true,               -- Paladin: Protection, Retribution
+            [11363]=true,                             -- Shaman: Enhancement
+        },
+    }
+end
 
 -- Name-keyed spec cache filled by the LibSpecialization group callback
 -- (wired in OnEnable). Entries self-heal: a rejoining player rebroadcasts
@@ -893,8 +915,9 @@ end
 -- counted (coverage skips the unit).
 function EABR.UnitBenefits(u, benefit)
     if not benefit then return true end
-    -- WoW Forever has no spec data to look up (no comms cache, no specs).
-    local specSet = not EABR.FOREVER and EABR.SPEC_BENEFITS[benefit]
+    -- On WoW Forever the sets hold talent tree IDs; the player's own client
+    -- spec there is a starter spec, which no set lists (class answer below).
+    local specSet = EABR.SPEC_BENEFITS[benefit]
     if specSet then
         local spec = EABR.GroupSpecFor(u)
         if spec then

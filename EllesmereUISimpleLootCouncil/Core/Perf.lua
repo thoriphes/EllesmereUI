@@ -1,4 +1,5 @@
-if EUI_CLIENT_BLOCKED then return end if select(2, ...).slcInert then return end 
+if EUI_CLIENT_BLOCKED then return end if ... == "SimpleLootCouncil" and SimpleLootCouncil and SimpleLootCouncil.EDITION == "eui" then return end if (select(2, ...)).slcInert then return end
+
 
 
 
@@ -13,7 +14,7 @@ local Perf = {}
 addon.Perf = Perf
 
 local function Print(msg)
-    print(addon.Log.CHAT_PREFIX.accent .. msg)
+    addon.Chat.Print(msg)
 end
 
 
@@ -331,6 +332,15 @@ function Perf:CommsCommand(rest)
         report.dropped.failed or 0, report.dropped.blocked or 0))
     Print(("  send delay over the last %d frames: p50=%s p95=%s max=%s"):format(
         latency.n, Seconds(latency.p50), Seconds(latency.p95), Seconds(latency.max)))
+
+    local refused = {}
+    for reason, count in pairs(report.refused or {}) do
+        refused[#refused + 1] = reason .. "=" .. count
+    end
+    if #refused > 0 then
+        table.sort(refused)
+        Print("  refused: " .. table.concat(refused, "  "))
+    end
     for _, line in ipairs(Perf.LaneLines(report)) do Print(line) end
     for _, row in ipairs(rows) do
         Print(("  %-16s sent %4d f %7d B   recv %4d f %7d B   handled %4d"):format(
@@ -444,9 +454,41 @@ end
 local stress
 
 
-local driver = CreateFrame("Frame")
-driver:Hide()
-driver:SetScript("OnUpdate", function() Perf:StressStep(GetTime()) end)
+local driver
+local function Driver()
+    if not driver then
+        driver = CreateFrame("Frame")
+        driver:Hide()
+        driver:SetScript("OnUpdate", function() Perf:StressStep(GetTime()) end)
+    end
+    return driver
+end
+
+local armed = false
+local function Arm()
+    if armed then return end
+    armed = true
+
+
+
+    local f = CreateFrame("Frame")
+    f:RegisterEvent("PLAYER_LOGOUT")
+    f:SetScript("OnEvent", function()
+        local saved = addon.Player.OwnSlot and addon.Player:OwnSlot(addon.db, "activeRun")
+        if Perf.seededRun and type(saved) == "table" then
+            Perf.ScrubSynthetic(saved.items)
+        end
+    end)
+
+
+    addon.Callbacks:Register("RunEnded", function()
+        if stress then Perf:StressStop("the session ended") end
+        if Perf.seededRun and addon.Session.run then
+            Perf.ScrubSynthetic(addon.Session.run.completed)
+            Perf.seededRun = nil
+        end
+    end)
+end
 
 
 function Perf.StressTimingLine(t)
@@ -520,7 +562,7 @@ end
 
 
 local function StopDriver()
-    driver:Hide()
+    if driver then driver:Hide() end
     local s = stress
     stress = nil
     if not s then return end
@@ -548,7 +590,7 @@ function Perf:StressStep(now)
     if not s then return end
     local Session = addon.Session
     if not Session:IsRunning() or Session:GetRunId() ~= s.runId then
-        Perf:StressStop("the run ended")
+        Perf:StressStop("the session ended")
         return
     end
     local elapsed = now - s.startedAt
@@ -621,13 +663,14 @@ end
 
 function Perf:StressStart(raiders, items, seconds)
     if stress then return false, "a stress is already running - /slc stress stop" end
+    Arm()
     local Session = addon.Session
     local started = false
 
     if not Session:IsRunning() then
         local ok, why = Session:StartTest(nil, items)
         if not ok then
-            return false, ("could not start a simulated run - %s"):format(tostring(why))
+            return false, ("could not start a simulated session - %s"):format(tostring(why))
         end
         started = true
     end
@@ -636,7 +679,7 @@ function Perf:StressStart(raiders, items, seconds)
     for _, item in ipairs(runItems) do
 
         if not item.simulated then
-            return false, "a real run is active - /slc stress only runs on a /slc test run"
+            return false, "a real session is active - /slc stress only works on a /slc test session"
         end
     end
 
@@ -670,7 +713,7 @@ function Perf:StressStart(raiders, items, seconds)
         C.ResetPaintStats()
         C.SetPaintObserver(OnPaint)
     end
-    driver:Show()
+    Driver():Show()
     return true, counts, #runItems, started
 end
 
@@ -702,10 +745,10 @@ function Perf:StressCommand(rest)
         return
     end
     if started then
-        Print(("started a simulated run with %d items for the stress (its run_start was sent as /slc test's is)"):format(
+        Print(("started a simulated session with %d items for the stress (its run_start was sent as /slc test's is)"):format(
             itemCount))
     elseif itemCount ~= items then
-        Print(("using the active run's %d items, not %d"):format(itemCount, items))
+        Print(("using the active session's %d items, not %d"):format(itemCount, items))
     end
     Print(("stress: %d raiders x %d items over %ds - %d responses (%d autopass), %d notes, %d votes; nothing is sent"):format(
         raiders, itemCount, seconds, counts.response, counts.autopass,
@@ -717,23 +760,4 @@ end
 
 
 function Perf:Init()
-
-
-    local f = CreateFrame("Frame")
-    f:RegisterEvent("PLAYER_LOGOUT")
-    f:SetScript("OnEvent", function()
-        local saved = addon.db and addon.db.activeRun
-        if Perf.seededRun and type(saved) == "table" then
-            Perf.ScrubSynthetic(saved.items)
-        end
-    end)
-
-
-    addon.Callbacks:Register("RunEnded", function()
-        if stress then Perf:StressStop("the run ended") end
-        if Perf.seededRun and addon.Session.run then
-            Perf.ScrubSynthetic(addon.Session.run.completed)
-            Perf.seededRun = nil
-        end
-    end)
 end

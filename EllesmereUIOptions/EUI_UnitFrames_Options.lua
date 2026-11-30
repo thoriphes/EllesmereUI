@@ -34,45 +34,207 @@ if EllesmereUI.IS_FOREVER then
     ns._threatPctPositionOrder = { "RIGHT", "LEFT", "CENTER", "OUTRIGHT", "OUTLEFT" }
 end
 
--- Settings-cog rows of a text slot that can show a name. WoW Forever puts its
--- Name Format row at the top (the name's first word, its last word, or all of
--- it -- unset); every other client gets rows back untouched. prefix is the
--- slot's key prefix ("leftText", "btbLeft"): content at <prefix>Content, format
--- at <prefix>NameFormat. get(key, default) / set(key, v) are the page's
--- accessors. On ns for the same upvalue cap.
-if EllesmereUI.IS_FOREVER then
+-------------------------------------------------------------------------------
+--  Border picks: what a Border Style or Border Color pick writes on one
+--  border's settings table s. The page rows and the Appearance look controls
+--  (EUI_Appearance_Adapters_Frames.lua) both call these, so a pick made on
+--  either writes the same keys. Nothing here repaints. On ns: the page
+--  builders sit at their upvalue caps.
+-------------------------------------------------------------------------------
+-- The frame border (player, target, focus; the boss frames' own border): the
+-- style, its offsets and shifts cleared, the style's color at alpha 1, its
+-- Show Behind, its default size, and a set exact size cleared (false travels
+-- through mirror sync, nil would not).
+function ns.UF_PickFrameBorderStyle(s, v)
+    s.borderTexture = v
+    s.borderTextureOffset, s.borderTextureOffsetY = nil, nil
+    s.borderTextureShiftX, s.borderTextureShiftY = nil, nil
+    local col, behind = EllesmereUI.GetBorderStyleSelectDefaults(v)
+    s.borderColor, s.borderAlpha, s.borderBehind = col, 1, behind
+    local defSz = EllesmereUI.GetBorderDefaultSize("unitframes", v)
+    if defSz then s.borderSize = defSz end
+    if s.borderSizePx then s.borderSizePx = false end
+end
+
+-- The cast bar's Custom Border Style (castBorder*), the same pick.
+function ns.UF_PickCastBorderStyle(s, v)
+    s.castBorderStyle = v
+    s.castBorderOffsetX, s.castBorderOffsetY = nil, nil
+    s.castBorderShiftX, s.castBorderShiftY = nil, nil
+    local col, behind = EllesmereUI.GetBorderStyleSelectDefaults(v)
+    s.castBorderColor, s.castBorderAlpha, s.castBorderBehind = col, 1, behind
+    local defSz = EllesmereUI.GetBorderDefaultSize("unitframes", v)
+    if defSz then s.castBorderSize = defSz end
+    if s.castBorderSizePx then s.castBorderSizePx = false end
+end
+
+-- A detached power bar's border (powerBorder*): the style's select color
+-- (Pixels grey), else white for a textured style and black for Solid.
+function ns.UF_PickPowerBorderStyle(s, v)
+    s.powerBorderStyle = v
+    s.powerBorderOffsetX, s.powerBorderOffsetY = nil, nil
+    s.powerBorderShiftX, s.powerBorderShiftY = nil, nil
+    if v ~= "solid" then
+        s.powerBorderColor = EllesmereUI.GetBorderSelectColor(v) or { r = 1, g = 1, b = 1 }
+    else
+        s.powerBorderColor = { r = 0, g = 0, b = 0 }
+    end
+    s.powerBorderAlpha = 1
+    local defSz = EllesmereUI.GetBorderDefaultSize("unitframes", v)
+    if defSz then s.powerBorderSize = defSz end
+    if s.powerBorderSizePx then s.powerBorderSizePx = false end
+end
+
+-- The buff and debuff icons' border (auraBorder*: player, target, focus, the
+-- boss frames).
+function ns.UF_PickAuraBorderStyle(s, v)
+    local color, behind, behindUnitFrame = EllesmereUI.GetBorderStyleSelectDefaults(v)
+    s.auraBorderTexture = v
+    s.auraBorderTextureOffset, s.auraBorderTextureOffsetY = nil, nil
+    s.auraBorderTextureShiftX, s.auraBorderTextureShiftY = nil, nil
+    s.auraBorderBehind = behind
+    s.auraBorderBehindUnitFrame = behindUnitFrame
+    s.auraBorderR, s.auraBorderG, s.auraBorderB, s.auraBorderA = color.r, color.g, color.b, 1
+    local defSz = EllesmereUI.GetBorderDefaultSize("unitframes", v)
+    if defSz then s.auraBorderSize = defSz end
+    if s.auraBorderSizePx then s.auraBorderSizePx = false end
+end
+
+-- A border color kept as <prefix>Color ({ r, g, b }) and <prefix>Alpha (the
+-- frame's border*, the cast bar's castBorder*, the power bar's powerBorder*):
+-- the Custom swatches' write. Returns the color table written.
+function ns.UF_WriteBorderColor(s, prefix, r, g, b, a)
+    local color = { r = r, g = g, b = b }
+    s[prefix .. "Color"] = color
+    s[prefix .. "Alpha"] = a
+    return color
+end
+
+-- The Border Color picks of the Appearance look controls, as the border's own
+-- swatches pick them. v = { mode = "custom", r, g, b, a } | { mode = "class" }
+-- | { mode = "gradient", r, g, b, a (Start), dir, er, eg, eb (End),
+-- endMode = nil | "class" }. Another swatch's click turns a drawn gradient
+-- off (EllesmereUI.GradientSibling); a gradient pick writes its Start as the
+-- swatch's Start stop does.
+-- The main frames (player, target, focus): Gradient | Custom | Class Colored.
+function ns.UF_PickFrameBorderColor(s, v)
+    if v.mode == "gradient" then
+        s.borderColor = { r = v.r, g = v.g, b = v.b }
+        if s.borderClassColored then s.borderClassColored = false end
+        s.borderGradientEnabled = true
+        s.borderGradientDir = (v.dir == "VERTICAL") and "VERTICAL" or "HORIZONTAL"
+        s.borderGradientColor = { r = v.er, g = v.eg, b = v.eb }
+        s.borderGradientEndMode = v.endMode
+        return
+    end
+    if s.borderGradientEnabled and ns.UF_BorderGradientPainter(s) then s.borderGradientEnabled = false end
+    if v.mode == "class" then
+        if not s.borderClassColored then s.borderClassColored = true end
+    else
+        if s.borderClassColored then s.borderClassColored = false end
+        ns.UF_WriteBorderColor(s, "border", v.r, v.g, v.b, v.a or 1)
+    end
+end
+
+-- The boss frames' own border (borderCustom on): Gradient | Border; a Start
+-- pick drops a copied Class Colored flag; no End chips (bosses are NPCs).
+function ns.UF_PickBossBorderColor(B, v)
+    if v.mode == "gradient" then
+        B.borderColor = { r = v.r, g = v.g, b = v.b }
+        B.borderClassColored = nil
+        B.borderGradientEnabled = true
+        B.borderGradientDir = (v.dir == "VERTICAL") and "VERTICAL" or "HORIZONTAL"
+        B.borderGradientColor = { r = v.er, g = v.eg, b = v.eb }
+        return
+    end
+    if B.borderGradientEnabled and ns.UF_BorderGradientPainter(B) then B.borderGradientEnabled = false end
+    ns.UF_WriteBorderColor(B, "border", v.r, v.g, v.b, v.a or 1)
+end
+
+-- A mini frame's own gradient (Target of Target, Focus Target, Pet while
+-- borderGradientOverride is on): its border color follows the main frames,
+-- so a gradient pick writes the gradient alone and any other pick turns it
+-- off, as its cog's Enable Gradient does.
+function ns.UF_PickMiniBorderGradient(own, v)
+    if v.mode ~= "gradient" then
+        if own.borderGradientEnabled then own.borderGradientEnabled = false end
+        return
+    end
+    own.borderGradientEnabled = true
+    own.borderGradientDir = (v.dir == "VERTICAL") and "VERTICAL" or "HORIZONTAL"
+    own.borderGradientColor = { r = v.er, g = v.eg, b = v.eb }
+    own.borderGradientEndMode = v.endMode
+end
+
+-- A bar border with a Gradient | Border list (the cast bar's castBorder*, the
+-- power bar's powerBorder*): no Class Colored, no End chips. style and size:
+-- what the border is painted with (its gradient swatch greys at size 0 and
+-- for a style with no painter, and a greyed gradient is never turned off).
+function ns.UF_PickBarBorderColor(s, prefix, v, style, size)
+    if v.mode == "gradient" then
+        ns.UF_WriteBorderColor(s, prefix, v.r, v.g, v.b, v.a or 1)
+        s[prefix .. "GradientEnabled"] = true
+        s[prefix .. "GradientDir"] = (v.dir == "VERTICAL") and "VERTICAL" or "HORIZONTAL"
+        s[prefix .. "GradientColor"] = { r = v.er, g = v.eg, b = v.eb }
+        return
+    end
+    if s[prefix .. "GradientEnabled"] and (size or 0) > 0 and EllesmereUI.GetBorderGradientPainter(style) then
+        s[prefix .. "GradientEnabled"] = false
+    end
+    ns.UF_WriteBorderColor(s, prefix, v.r, v.g, v.b, v.a or 1)
+end
+
+-- Settings-cog rows of a text slot that can show a name: its Name Format.
+-- prefix is the slot's key prefix ("leftText", "btbLeft"): content at
+-- <prefix>Content, format at <prefix>NameFormat. get(key, default) /
+-- set(key, v) are the page's accessors. On ns for the same upvalue cap.
+do
     local HAS_NAME = { name = true, levelname = true, namelevel = true, nametotarget = true, targetname = true }
-    local FORMATS, FORMAT_ORDER = EllesmereUI.NAME_FORMAT_VALUES, EllesmereUI.NAME_FORMAT_ORDER
-    function ns.UF_NameFormatRows(prefix, contentDefault, get, set, rows)
-        local contentKey, formatKey = prefix .. "Content", prefix .. "NameFormat"
-        table.insert(rows, 1, { type="dropdown", label="Name Format", values=FORMATS, order=FORMAT_ORDER,
-            get=function() return get(formatKey, "full") end,
-            -- First and Last is the unset default.
-            set=function(v) set(formatKey, (v ~= "full") and v or nil) end,
-            disabled=function() return not HAS_NAME[get(contentKey, contentDefault)] end,
-            disabledTooltip="This option only applies when the text shows a name." })
+    -- A custom format shows a name when its parse holds a name tag.
+    function ns.UF_ContentShowsName(content, customFmt)
+        if content ~= "custom" then return HAS_NAME[content] or false end
+        local parsed = EllesmereUI.TextTags.Parse(ns.UF_TextTags, customFmt)
+        return parsed ~= nil and (parsed.has.name or parsed.has.target) == true
+    end
+    -- contentKey: the slot's content key when it is not <prefix>Content
+    -- (the power text's powerTextFormat). A unit frame text can show an enemy's
+    -- name (target, focus, boss, a Name > Target text).
+    local ENEMIES = { enemies = true }
+    function ns.UF_NameFormatRows(prefix, contentDefault, get, set, rows, contentKey)
+        local formatKey = prefix .. "NameFormat"
+        contentKey = contentKey or (prefix .. "Content")
+        local row = EllesmereUI.NameFormatCogRow(function() return get(formatKey) end,
+            function(v) set(formatKey, v) end, ENEMIES)
+        row.disabled = function()
+            return not ns.UF_ContentShowsName(get(contentKey, contentDefault), get(prefix .. "CustomFormat"))
+        end
+        row.disabledTooltip = "This option only applies when the text shows a name."
+        table.insert(rows, 1, row)
         return rows
     end
-    -- The same slots for the Forever Essentials NAME FORMAT section, which
-    -- reads and sets every name text at once: { unit settings key, content key,
-    -- format key, text bar slot }, keys prebuilt so its reads build no strings.
-    -- Boss frames have no text bar; the other mini frames no extra text either.
-    do
-        local MAIN = { "leftText", "rightText", "centerText", "extraText", "btbLeft", "btbRight", "btbCenter" }
-        local BOSS = { "leftText", "rightText", "centerText", "extraText" }
-        local MINI = { "leftText", "rightText", "centerText" }
-        local slots = {}
-        for _, set in ipairs({ { "player", MAIN }, { "target", MAIN }, { "focus", MAIN }, { "boss", BOSS },
-                { "targettarget", MINI }, { "focustarget", MINI }, { "pet", MINI } }) do
-            for _, pre in ipairs(set[2]) do
-                slots[#slots + 1] = { unit = set[1], content = pre .. "Content", format = pre .. "NameFormat",
-                    btb = pre:sub(1, 3) == "btb" }
-            end
+end
+
+-- The same slots for the Forever Essentials NAME FORMAT section, a page that
+-- exists on WoW Forever only.
+if EllesmereUI.IS_FOREVER then
+    local MAIN = { "leftText", "rightText", "centerText", "extraText", "btbLeft", "btbRight", "btbCenter" }
+    local BOSS = { "leftText", "rightText", "centerText", "extraText" }
+    local MINI = { "leftText", "rightText", "centerText" }
+    local slots = {}
+    for _, set in ipairs({ { "player", MAIN }, { "target", MAIN }, { "focus", MAIN }, { "boss", BOSS },
+            { "targettarget", MINI }, { "focustarget", MINI }, { "pet", MINI } }) do
+        for _, pre in ipairs(set[2]) do
+            slots[#slots + 1] = { unit = set[1], content = pre .. "Content", custom = pre .. "CustomFormat", format = pre .. "NameFormat",
+                btb = pre:sub(1, 3) == "btb" }
         end
-        ns.UF_NAME_FORMAT_SLOTS, ns.UF_HAS_NAME = slots, HAS_NAME
     end
-else
-    function ns.UF_NameFormatRows(_, _, _, _, rows) return rows end
+    -- The power text: a name only through a custom format, shown while
+    -- its Text Position is not None (power = that position key).
+    for _, unit in ipairs({ "player", "target", "focus", "boss", "pet" }) do
+        slots[#slots + 1] = { unit = unit, content = "powerTextFormat", custom = "powerTextCustomFormat",
+            format = "powerTextNameFormat", power = "powerPercentText" }
+    end
+    ns.UF_NAME_FORMAT_SLOTS = slots
 end
 
 -- Classic WoW UI: a cast bar section's closing Border Size row (the odd last
@@ -107,9 +269,7 @@ function ns.UF_ClassicCastBorderRow(W, parent, y, getS, key, onChange, sync, mat
                 if t then t[ns.UF_CastClassicKey(units[i])] = v end
             end
             sync.reload()
-            if EllesmereUI.ReapplyMatchPads then
-                for i = 1, #units do EllesmereUI.ReapplyMatchPads(units[i] .. "Castbar") end
-            end
+            for i = 1, #units do EllesmereUI.ReapplyMatchPads(units[i] .. "Castbar") end
             EllesmereUI:RefreshPage()
         end
         EllesmereUI.BuildSyncIcon({
@@ -229,7 +389,7 @@ end
 -- Custom Border Style rows of a cast bar section, built only while the Cast
 -- Bar cog's "Custom Border Style" opt-in is on: Border Style (+ a DIRECTIONS
 -- cog for textured styles: Shift X, Shift Y, Show Behind) | Border Size (+ a
--- colour swatch), then Width Offset | Height Offset while the style is
+-- color swatch), then Width Offset | Height Offset while the style is
 -- textured. Every slot is BlizzStyle.Gate'd, so a stock style drops the rows
 -- and the Classic-only Border Size row stays the section's odd last slot.
 -- getS() returns the unit's settings table; onChange repaints; matchKey names
@@ -248,21 +408,10 @@ function ns.UF_CastBorderRows(W, parent, y, getS, onChange, matchKey, sync)
     local texValues, texOrder = EllesmereUI.GetBorderTextureDropdown()
     local row, h = W:DualRow(parent, y,
         BS.Gate("unitframes", { type="dropdown", text="Border Style",
-          tooltip="Border art drawn around the cast bar.",
           values=texValues, order=texOrder,
           getValue=function() return getS().castBorderStyle or "solid" end,
           setValue=function(v)
-              local s = getS()
-              s.castBorderStyle = v
-              s.castBorderOffsetX, s.castBorderOffsetY = nil, nil
-              s.castBorderShiftX, s.castBorderShiftY = nil, nil
-              local col, behind = EllesmereUI.GetBorderStyleSelectDefaults(v)
-              s.castBorderColor, s.castBorderAlpha, s.castBorderBehind = col, 1, behind
-              local defSz = EllesmereUI.GetBorderDefaultSize("unitframes", v)
-              if defSz then s.castBorderSize = defSz end
-              -- A style pick returns the bar to its legacy step; clear a set
-              -- exact size (false travels through mirror sync, nil would not).
-              if s.castBorderSizePx then s.castBorderSizePx = false end
+              ns.UF_PickCastBorderStyle(getS(), v)
               Changed()
               -- The Width / Height Offset row exists only under a textured style.
               EllesmereUI:RefreshPage(true)
@@ -273,7 +422,7 @@ function ns.UF_CastBorderRows(W, parent, y, getS, onChange, matchKey, sync)
           getTex=function() return getS().castBorderStyle or "solid" end,
           getPx=function() return getS().castBorderSizePx end,
           setPx=function(v) getS().castBorderSizePx = v end,
-          -- The refresh dims the colour swatch at 0.
+          -- The refresh dims the color swatch at 0.
           apply=function() Changed(); EllesmereUI:RefreshPage() end })))
     y = y - h
     -- Width Offset | Height Offset: a textured style's outward offsets.
@@ -296,7 +445,6 @@ function ns.UF_CastBorderRows(W, parent, y, getS, onChange, matchKey, sync)
             y = y - oh
         end
     end
-    if EllesmereUI._prebuilding then return y0 - y end
 
     -- Border Options cog (left): shifts and layering, textured styles only.
     do
@@ -315,7 +463,7 @@ function ns.UF_CastBorderRows(W, parent, y, getS, onChange, matchKey, sync)
             if v ~= Shift(key, isY) then s[key] = v end
             Changed()
         end
-        local cogBtn = EllesmereUI.BuildInlineCog(row._leftRegion, { icon = EllesmereUI.DIRECTIONS_ICON,
+        local cogBtn = EllesmereUI.BuildInlineCog(row._leftRegion, {
             title = "Border Options",
             rows = {
                 { type = "slider", label = "Shift X", min = -10, max = 10, step = 1,
@@ -325,63 +473,54 @@ function ns.UF_CastBorderRows(W, parent, y, getS, onChange, matchKey, sync)
                   get = function() return Shift("castBorderShiftY", true) end,
                   set = function(v) SetShift("castBorderShiftY", true, v) end },
                 { type = "toggle", label = "Show Behind",
-                  tooltip = "Draws the border behind the cast bar instead of over it.",
                   get = function() return getS().castBorderBehind == true end,
                   set = function(v) getS().castBorderBehind = v; Changed() end },
             },
         })
-        local function UpdateCogVis()
-            local tex = getS().castBorderStyle or "solid"
-            if tex == "solid" or tex == "" or BS.Get("unitframes") then cogBtn:Hide() else cogBtn:Show() end
-        end
-        EllesmereUI.RegisterWidgetRefresh(UpdateCogVis)
-        UpdateCogVis()
-    end
-
-    -- Colour swatch (with alpha) on Border Size; greyed and blocked at 0.
-    do
-        local rgn = row._rightRegion
-        local sw, updateSw = EllesmereUI.BuildColorSwatch(rgn, row:GetFrameLevel() + 3,
-            function()
-                local s = getS()
-                local c = s.castBorderColor
-                return c and c.r or 0, c and c.g or 0, c and c.b or 0, s.castBorderAlpha or 1
-            end,
-            function(r, g, b, a)
-                local s = getS()
-                s.castBorderColor = { r = r, g = g, b = b }
-                s.castBorderAlpha = a
-                onChange()
-            end,
-            true, 20)
-        EllesmereUI.PanelPP.Point(sw, "RIGHT", rgn._lastInline or rgn._control, "LEFT", -8, 0)
-        sw:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(sw, "Border") end)
-        sw:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-        rgn._lastInline = sw
-        local block = CreateFrame("Frame", nil, sw)
-        block:SetAllPoints()
-        block:SetFrameLevel(sw:GetFrameLevel() + 10)
-        block:EnableMouse(true)
-        block:SetScript("OnEnter", function()
-            EllesmereUI.ShowWidgetTooltip(sw, EllesmereUI.DisabledTooltip("This option requires a Border Size above 0."))
-        end)
-        block:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-        local function UpdateSw()
-            updateSw()
-            if (getS().castBorderSize or 1) == 0 then
-                sw:SetAlpha(0.3); block:Show()
-            else
-                sw:SetAlpha(1); block:Hide()
+        if not EllesmereUI._prebuilding then
+            local function UpdateCogVis()
+                local tex = getS().castBorderStyle or "solid"
+                if tex == "solid" or tex == "" or BS.Get("unitframes") then cogBtn:Hide() else cogBtn:Show() end
             end
+            EllesmereUI.RegisterWidgetRefresh(UpdateCogVis)
+            UpdateCogVis()
         end
-        EllesmereUI.RegisterWidgetRefresh(UpdateSw)
-        UpdateSw()
     end
+    -- On Border Size: the border Gradient (the parent's gradient swatch over
+    -- castBorderGradientEnabled / Dir / Color, from the border color) and the
+    -- border color (with alpha), one list, so the color dims while the
+    -- gradient is on. Both grey out at 0. The search pass indexes the gradient
+    -- and builds none.
+    EllesmereUI.BuildInlineSwatches(row._rightRegion, {
+        ns.UFO_BorderGradientSwatch(getS, "castBorder",
+            function() return getS().castBorderStyle or "solid" end,
+            function() return getS().castBorderSize or 1 end, onChange),
+        { tooltip = "Border", hasAlpha = true,
+          getValue = function()
+              local s = getS()
+              local c = s.castBorderColor
+              return c and c.r or 0, c and c.g or 0, c and c.b or 0, s.castBorderAlpha or 1
+          end,
+          setValue = function(r, g, b, a)
+              ns.UF_WriteBorderColor(getS(), "castBorder", r, g, b, a)
+              onChange()
+          end,
+          disabled = function() return (getS().castBorderSize or 1) == 0 end,
+          disabledTooltip = "This option requires a Border Size above 0." },
+    })
+    if EllesmereUI._prebuilding then return y0 - y end
 
     -- Apply-to-all links (main frames page): the style link carries the style,
-    -- its offsets, shifts, layering and colour; the size link the size, its
-    -- exact px, colour and style. Both carry the opt-in itself.
+    -- its offsets, shifts, layering and color; the size link the size, its
+    -- exact px, color and style. Both carry the opt-in itself, and the color's
+    -- Gradient with the color.
     if sync then
+        -- A value copied as is; an unset source clears a set target with false
+        -- (nil would not travel through mirror sync).
+        local function Carry(v, old)
+            if v == nil and old ~= nil then return false end
+            return v
+        end
         local function CopyTo(units, withSize)
             local src = getS()
             for i = 1, #units do
@@ -394,6 +533,10 @@ function ns.UF_CastBorderRows(W, parent, y, getS, onChange, matchKey, sync)
                     local c = src.castBorderColor
                     if c then d.castBorderColor = { r = c.r, g = c.g, b = c.b } end
                     d.castBorderAlpha = src.castBorderAlpha
+                    local gc = src.castBorderGradientColor
+                    d.castBorderGradientEnabled = Carry(src.castBorderGradientEnabled, d.castBorderGradientEnabled)
+                    d.castBorderGradientDir = Carry(src.castBorderGradientDir, d.castBorderGradientDir)
+                    d.castBorderGradientColor = Carry(gc and { r = gc.r, g = gc.g, b = gc.b }, d.castBorderGradientColor)
                     if withSize then
                         d.castBorderSize = src.castBorderSize
                         -- Verbatim; a source with no exact size clears a set one
@@ -421,6 +564,8 @@ function ns.UF_CastBorderRows(W, parent, y, getS, onChange, matchKey, sync)
                     if d.castBorderOffsetX ~= src.castBorderOffsetX or d.castBorderOffsetY ~= src.castBorderOffsetY then return false end
                     if d.castBorderShiftX ~= src.castBorderShiftX or d.castBorderShiftY ~= src.castBorderShiftY then return false end
                     if (d.castBorderBehind == true) ~= (src.castBorderBehind == true) then return false end
+                    -- CopyTo carries the Gradient with the style.
+                    if not EllesmereUI.SameGradientKeys(d, src, "castBorder") then return false end
                 end
             end
             return true
@@ -437,6 +582,7 @@ function ns.UF_CastBorderRows(W, parent, y, getS, onChange, matchKey, sync)
                     if (d.castBorderSize or 1) ~= bs then return false end
                     if (d.castBorderStyle or "solid") ~= bt then return false end
                     if EllesmereUI.BorderPx(d.castBorderSizePx, bs, bt) ~= bpx then return false end
+                    if not EllesmereUI.SameGradientKeys(d, src, "castBorder") then return false end
                 end
             end
             return true
@@ -472,10 +618,155 @@ function ns.UF_CastBorderRows(W, parent, y, getS, onChange, matchKey, sync)
     return y0 - y
 end
 
+-- The gradient swatch of a frame border whose gradient settings live in own (the
+-- boss table, a mini frame's): the border runs from the color it is drawn in to
+-- the end color (EllesmereUI_Widgets_Gradient.lua). getBorder() -> the table the
+-- border itself is drawn from; readOnly() -> a reason while own's gradient
+-- cannot be edited; onChange repaints. setStart(r, g, b) (optional) writes the
+-- border's own color, startKeys the keys of own it changes.
+function ns.UFO_FrameBorderGradientSwatch(rgn, unitKey, own, getBorder, readOnly, onChange, setStart, startKeys)
+    local db = ns._UFO_OptEnv.db
+    local dress = PoolGen(rgn)
+    local function Gradient()
+        return ns.UF_BorderGradientSettings(getBorder(), unitKey)
+    end
+    local function BlockedReason()
+        local reason = readOnly()
+        if reason then return reason end
+        local border = getBorder()
+        if (own.borderSizeOverride or border.borderSize or 1) <= 0 then
+            return "This option requires a Border Size above 0."
+        end
+        if not ns.UF_BorderGradientPainter(border) then
+            return EllesmereUI.BORDER_GRADIENT_STYLES_TIP
+        end
+    end
+    local function Blocked() return BlockedReason() ~= nil end
+    local function CanEdit()
+        return PoolGen(rgn) == dress and not PoolIsIdle(rgn) and db.profile[unitKey] == own
+            and rgn:IsVisible() and not EllesmereUI.BlizzStyle.Get("unitframes") and not Blocked()
+    end
+    local function Write(key, value)
+        if not CanEdit() then return end
+        own[key] = value
+        onChange()
+    end
+    return {
+        tooltip = "Gradient", rawTooltip = true,
+        disabled = Blocked, disabledTooltip = BlockedReason,
+        getValue = function() return ns.UF_BorderGradientRGB(Gradient()) end,
+        setValue = function(r, g, b) Write("borderGradientColor", { r = r, g = g, b = b }) end,
+        gradientPicker = {
+            enabled = function() return Gradient().borderGradientEnabled == true end,
+            setEnabled = function(v) Write("borderGradientEnabled", v and true or false) end,
+            dir = function() return Gradient().borderGradientDir == "VERTICAL" and "VERTICAL" or "HORIZONTAL" end,
+            setDir = function(v) Write("borderGradientDir", v) end,
+            start = function()
+                local border = getBorder()
+                -- Class Colored as drawn here: the player's class on the small
+                -- frames' sample, the hostile reaction color on the boss frames.
+                if border.borderClassColored then return ns.UF_BorderColorSample(unitKey) end
+                local c = border.borderColor
+                return c and c.r or 0, c and c.g or 0, c and c.b or 0
+            end,
+            setStart = setStart and function(r, g, b)
+                if CanEdit() then setStart(r, g, b) end
+            end or nil,
+            startNote = (not setStart) and "The border's own color, which follows the main frames." or nil,
+            -- End's chip on the small frames (bosses are NPCs, whose end would
+            -- stay the picked color): the end follows each unit's class
+            -- (borderGradientEndMode in the table the gradient reads; written
+            -- to own only while it can be edited). The pet follows yours.
+            endModes = (unitKey ~= "boss") and EllesmereUI.GradientEndModes(Gradient, "borderGradientEndMode",
+                onChange, { "class" }, function() if CanEdit() then return own end end,
+                unitKey == "pet" and { class = "Follows your class color" } or nil) or nil,
+            snapshot = function()
+                return EllesmereUI.KeySnapshot(own, function()
+                    if db.profile[unitKey] == own then onChange() end
+                end, "borderGradientEnabled", "borderGradientDir", "borderGradientColor", "borderGradientEndMode",
+                    unpack(startKeys or {}))
+            end,
+        },
+    }
+end
+
+-- The cast bar's Corner Radius cog (castbarCornerRadius, 0..16, unset =
+-- square: ns.UF_RoundCastBar), on the slot rgn of a cast bar section (its
+-- height control). getS() returns the unit's settings table, onChange
+-- repaints, castOff() is true while the cast bar is off. Greyed while it is
+-- off, under a stock look and for a Custom Border Style that cannot round.
+-- On ns: the page builders sit at their upvalue caps.
+function ns.UF_CastRadiusCog(rgn, getS, onChange, castOff)
+    local BS = EllesmereUI.BlizzStyle
+    local function Style()
+        local s = getS()
+        return (s.castBorderCustom == true) and (s.castBorderStyle or "solid") or "solid"
+    end
+    EllesmereUI.BuildInlineCog(rgn, EllesmereUI.AuraRadiusCogCfg(Style,
+        function() return getS().castbarCornerRadius or 0 end,
+        function(v) getS().castbarCornerRadius = v; onChange() end,
+        function() return castOff() or BS.Get("unitframes") end,
+        function()
+            if castOff() then return "Show Cast Bar" end
+            return BS.Label("unitframes")
+        end,
+        function()
+            if not castOff() and BS.Get("unitframes") then return "disabled" end
+            return "enabled"
+        end))
+end
+
+-- The border Gradient swatch of a bar border kept as <prefix>Color (a color
+-- table) and <prefix>Alpha, its gradient as <prefix>GradientEnabled / Dir /
+-- Color (the cast bar's castBorder*, the power bar's powerBorder*): an entry
+-- for BuildInlineSwatches, first in its list, from the border color (Start) to
+-- its own color. getS() returns the settings table, getStyle() the style the
+-- border is painted with, getSize() its Border Size; onChange repaints.
+-- blocked() (optional) returns a whole sentence while the border cannot draw
+-- at all. Greyed at Border Size 0 and for a style with no painter, as the
+-- runtime paints none there. On ns: the page builders sit at their caps.
+function ns.UFO_BorderGradientSwatch(getS, prefix, getStyle, getSize, onChange, blocked)
+    local onKey, dirKey, colorKey = prefix .. "GradientEnabled", prefix .. "GradientDir", prefix .. "GradientColor"
+    local startKey, alphaKey = prefix .. "Color", prefix .. "Alpha"
+    local function BlockedReason()
+        local reason = blocked and blocked()
+        if reason then return reason end
+        if getSize() <= 0 then return "This option requires a Border Size above 0." end
+        if not EllesmereUI.GetBorderGradientPainter(getStyle()) then
+            return EllesmereUI.BORDER_GRADIENT_STYLES_TIP
+        end
+    end
+    return {
+        tooltip = "Gradient", rawTooltip = true,
+        disabled = function() return BlockedReason() ~= nil end,
+        disabledTooltip = BlockedReason,
+        getValue = function()
+            local e = getS()[colorKey] or ns.UF_BorderGradientDefault
+            return e.r, e.g, e.b
+        end,
+        setValue = function(r, g, b) getS()[colorKey] = { r = r, g = g, b = b }; onChange() end,
+        gradientPicker = EllesmereUI.GradientPickerKeys(getS, onKey, dirKey, onChange, {
+            start = function()
+                local s = getS()
+                local c = s[startKey]
+                return c and c.r or 0, c and c.g or 0, c and c.b or 0, s[alphaKey] or 1
+            end,
+            setStart = function(r, g, b, a)
+                ns.UF_WriteBorderColor(getS(), prefix, r, g, b, a)
+                onChange()
+            end,
+            startHasAlpha = true,
+            snapshot = function()
+                return EllesmereUI.KeySnapshot(getS(), onChange, onKey, dirKey, colorKey, startKey, alphaKey)
+            end,
+        }),
+    }
+end
+
 -- Boss Frames DISPLAY "Border Style | Border Size": the boss frames' own frame
 -- border. "Inherit (Main Frames)" (the first entry; boss borderCustom false)
 -- keeps the mini frame donor's border, as before; any other pick stores the
--- boss table's own border, and the size, colour and Border Options cog then
+-- boss table's own border, and the size, color and Border Options cog then
 -- edit it (while inheriting they show what is drawn, greyed). A textured style
 -- adds Width Offset | Height Offset. Every slot is BlizzStyle.Gate'd, so the
 -- stock styles drop the rows. B = the boss settings table (boss1-5 share it);
@@ -493,7 +784,7 @@ function ns.UF_BossFrameBorderRows(W, parent, y, B, onChange)
     texValues.inherit = "Inherit (Main Frames)"
     local row, h = W:DualRow(parent, y,
         BS.Gate("unitframes", { type="dropdown", text="Border Style",
-          tooltip="Border art drawn around the boss frames. Inherit (Main Frames) uses the main frames' border.",
+          tooltip="Inherit follows the first available of Focus, Target, then Player.",
           values=texValues, order=texOrder,
           getValue=function()
               if Inheriting() then return "inherit" end
@@ -508,16 +799,7 @@ function ns.UF_BossFrameBorderRows(W, parent, y, B, onChange)
                   if B.borderPowerSeam then B.borderPowerSeam = false end
               else
                   B.borderCustom = true
-                  B.borderTexture = v
-                  B.borderTextureOffset, B.borderTextureOffsetY = nil, nil
-                  B.borderTextureShiftX, B.borderTextureShiftY = nil, nil
-                  local col, behind = EllesmereUI.GetBorderStyleSelectDefaults(v)
-                  B.borderColor, B.borderAlpha, B.borderBehind = col, 1, behind
-                  local defSz = EllesmereUI.GetBorderDefaultSize("unitframes", v)
-                  if defSz then B.borderSize = defSz end
-                  -- A style pick returns the frames to their legacy step; clear a
-                  -- set exact size (false travels through mirror sync, nil would not).
-                  if B.borderSizePx then B.borderSizePx = false end
+                  ns.UF_PickFrameBorderStyle(B, v)
               end
               onChange()
               -- The Width / Height Offset row exists only under a textured style.
@@ -530,7 +812,7 @@ function ns.UF_BossFrameBorderRows(W, parent, y, B, onChange)
           getTex=function() return Src().borderTexture or "solid" end,
           getPx=function() return Src().borderSizePx end,
           setPx=function(v) B.borderSizePx = v end,
-          -- The refresh dims the colour swatch at 0.
+          -- The refresh dims the color swatch at 0.
           apply=function() onChange(); EllesmereUI:RefreshPage() end })))
     y = y - h
     -- Width Offset | Height Offset: a textured style's outward offsets.
@@ -553,7 +835,6 @@ function ns.UF_BossFrameBorderRows(W, parent, y, B, onChange)
             y = y - oh
         end
     end
-    if EllesmereUI._prebuilding then return y0 - y end
 
     -- Border Options cog (left): shifts and layering, own textured styles only.
     do
@@ -570,7 +851,7 @@ function ns.UF_BossFrameBorderRows(W, parent, y, B, onChange)
             if v ~= Shift(key, isY) then B[key] = v end
             onChange()
         end
-        local cogBtn = EllesmereUI.BuildInlineCog(row._leftRegion, { icon = EllesmereUI.DIRECTIONS_ICON,
+        local cogBtn = EllesmereUI.BuildInlineCog(row._leftRegion, {
             title = "Border Options",
             rows = {
                 { type = "slider", label = "Shift X", min = -10, max = 10, step = 1,
@@ -583,7 +864,6 @@ function ns.UF_BossFrameBorderRows(W, parent, y, B, onChange)
                   get = function() return B.borderBehind == true end,
                   set = function(v) B.borderBehind = v; onChange() end },
                 { type = "toggle", label = "Power Bar Seam",
-                  tooltip = "Draws the border style's seam art between the health bar and an attached power bar.",
                   disabled = function()
                       local pos = B.powerPosition or "below"
                       local border = Src()
@@ -597,55 +877,29 @@ function ns.UF_BossFrameBorderRows(W, parent, y, B, onChange)
                   set = function(v) B.borderPowerSeam = v; onChange() end },
             },
         })
-        local function UpdateCogVis()
-            local tex = B.borderTexture or "solid"
-            if Inheriting() or tex == "solid" or tex == "" or BS.Get("unitframes") then cogBtn:Hide() else cogBtn:Show() end
+        if not EllesmereUI._prebuilding then
+            local function UpdateCogVis()
+                local tex = B.borderTexture or "solid"
+                if Inheriting() or tex == "solid" or tex == "" or BS.Get("unitframes") then cogBtn:Hide() else cogBtn:Show() end
+            end
+            EllesmereUI.RegisterWidgetRefresh(UpdateCogVis)
+            UpdateCogVis()
         end
-        EllesmereUI.RegisterWidgetRefresh(UpdateCogVis)
-        UpdateCogVis()
     end
 
-    -- Colour swatch (with alpha) on Border Size: shows what is drawn; greyed
+    -- Color swatch (with alpha) on Border Size: shows what is drawn; greyed
     -- and blocked while inheriting or at 0.
     do
         local rgn = row._rightRegion
-        local sw, updateSw = EllesmereUI.BuildColorSwatch(rgn, row:GetFrameLevel() + 3,
-            function()
-                local s = Src()
-                local c = s.borderColor
-                return c and c.r or 0, c and c.g or 0, c and c.b or 0, s.borderAlpha or 1
-            end,
-            function(r, g, b, a)
-                B.borderColor = { r = r, g = g, b = b }
-                B.borderAlpha = a
-                onChange()
-            end,
-            true, 20)
-        EllesmereUI.PanelPP.Point(sw, "RIGHT", rgn._lastInline or rgn._control, "LEFT", -8, 0)
-        sw:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(sw, "Border") end)
-        sw:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-        rgn._lastInline = sw
-        local block = CreateFrame("Frame", nil, sw)
-        block:SetAllPoints()
-        block:SetFrameLevel(sw:GetFrameLevel() + 10)
-        block:EnableMouse(true)
-        block:SetScript("OnEnter", function()
-            local req = Inheriting() and NEEDS_STYLE or "This option requires a Border Size above 0."
-            EllesmereUI.ShowWidgetTooltip(sw, EllesmereUI.DisabledTooltip(req))
-        end)
-        block:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-        local function UpdateSw()
-            updateSw()
-            if Inheriting() or (B.borderSize or 1) == 0 then
-                sw:SetAlpha(0.3); block:Show()
-            else
-                sw:SetAlpha(1); block:Hide()
-            end
-        end
-        EllesmereUI.RegisterWidgetRefresh(UpdateSw)
-        UpdateSw()
+        local gradientSwatch = ns.UFO_FrameBorderGradientSwatch(rgn, "boss", B, Src,
+            function() if Inheriting() then return NEEDS_STYLE end end, onChange,
+            -- A Start pick is the custom color: a Class Colored flag a copy left on
+            -- the boss table goes, or the pick would draw nowhere.
+            function(r, g, b) B.borderColor = { r = r, g = g, b = b }; B.borderClassColored = nil; onChange() end,
+            { "borderColor", "borderClassColored" })
         -- Corner Radius (EllesmereUI_RoundedCorners.lua): the boss table's own,
-        -- left of the swatch; while inheriting the main frames' radius applies.
+        -- beside the control with the swatches left of it; while inheriting the
+        -- main frames' radius applies.
         EllesmereUI.BuildInlineCog(rgn, {
             title = "Corner Radius", tip = "Corner Radius",
             disabled = function() return Inheriting() or not EllesmereUI.RoundedStyleOK(B.borderTexture) end,
@@ -663,6 +917,25 @@ function ns.UF_BossFrameBorderRows(W, parent, y, B, onChange)
                 function() local pos = B.powerPosition or "below"; return pos == "detached_top" or pos == "detached_bottom" end,
                 "Detached Power Bar"),
         })
+        -- The border color beside the cog and the gradient left of it, one list,
+        -- so the color dims while the gradient is on and a click on it turns
+        -- the gradient off. The search pass indexes the gradient and builds none.
+        EllesmereUI.BuildInlineSwatches(rgn, { gradientSwatch, {
+            tooltip = "Border", hasAlpha = true,
+            getValue = function()
+                local s = Src()
+                local c = s.borderColor
+                return c and c.r or 0, c and c.g or 0, c and c.b or 0, s.borderAlpha or 1
+            end,
+            setValue = function(r, g, b, a)
+                ns.UF_WriteBorderColor(B, "border", r, g, b, a)
+                onChange()
+            end,
+            disabled = function() return Inheriting() or (B.borderSize or 1) == 0 end,
+            disabledTooltip = function()
+                return Inheriting() and NEEDS_STYLE or "This option requires a Border Size above 0."
+            end,
+        } })
     end
     return y0 - y
 end
@@ -689,20 +962,27 @@ local function TrackedList(unitKey, field)
     if not s[field] then s[field] = {} end
     return s[field]
 end
-function ns.UFOpt_ShowTrackedAuras(unitKey)
+-- Shared by the debuff and buff Tracked Auras popups: the units the Copy row
+-- offers (every other unit of the list), and the reapply after every edit.
+local function TrackedChoices(units, unitKey)
     local choices = {}
-    for i = 1, #TRACKED_UNITS do
-        local u = TRACKED_UNITS[i]
+    for i = 1, #units do
+        local u = units[i]
         if u.key ~= unitKey then choices[#choices + 1] = u end
     end
-    local function Changed()
-        if ns.ReloadFrames then ns.ReloadFrames() end
-        if ns.UpdatePreview then ns.UpdatePreview() end
-        -- Non-force: the Debuff Filter dropdown's empty warning (Only Tracked
-        -- Auras with its list emptied) re-reads live, without rebuilding the
-        -- page under the popup.
-        EllesmereUI:RefreshPage()
-    end
+    return choices
+end
+local function TrackedChanged()
+    if ns.ReloadFrames then ns.ReloadFrames() end
+    if ns.UpdatePreview then ns.UpdatePreview() end
+    -- Non-force: the filter dropdown's empty warning (Only Tracked Auras with
+    -- its list emptied) re-reads live, without rebuilding the page under the
+    -- popup.
+    EllesmereUI:RefreshPage()
+end
+function ns.UFOpt_ShowTrackedAuras(unitKey)
+    local choices = TrackedChoices(TRACKED_UNITS, unitKey)
+    local Changed = TrackedChanged
     EllesmereUI.ShowTrackedAurasPopup({
         eyebrow = "UNIT FRAME AURA FILTERS",
         title = TRACKED_TITLES[unitKey] or "Tracked Auras",
@@ -729,12 +1009,7 @@ function ns.UFOpt_ShowTrackedAuras(unitKey)
                 local src = db and db.profile and db.profile[srcKey]
                 local dst = db and db.profile and db.profile[unitKey]
                 if not (src and dst) then return end
-                local function Clone(t)
-                    if not t then return nil end
-                    local c = {}
-                    for k, v in pairs(t) do c[k] = v end
-                    return c
-                end
+                local Clone = EllesmereUI.Lite.DeepCopy
                 dst.debuffInclude = Clone(src.debuffInclude)
                 dst.debuffExclude = Clone(src.debuffExclude)
                 -- The caster-scope maps have opposite polarity per unit kind (boss:
@@ -759,6 +1034,53 @@ function ns.UFOpt_ShowTrackedAuras(unitKey)
                         dst.debuffIncludeAnyCaster = nil
                     end
                 end
+                Changed()
+            end,
+        },
+    })
+end
+
+-- Buff Tracked Auras popup: the target/focus Buff Filter's "Edit Tracked
+-- Auras" action. The engine applies the lists only while the unit is friendly
+-- (BuffTrack in EUI_UnitFrames_AuraContainers.lua). No boss entry: boss frames
+-- are hostile.
+local BUFF_TRACKED_UNITS = {
+    { key = "target", label = "Target" },
+    { key = "focus",  label = "Focus" },
+}
+local BUFF_TRACKED_TITLES = {
+    target = "Target Tracked Buffs",
+    focus  = "Focus Tracked Buffs",
+}
+function ns.UFOpt_ShowBuffTrackedAuras(unitKey)
+    local choices = TrackedChoices(BUFF_TRACKED_UNITS, unitKey)
+    local Changed = TrackedChanged
+    EllesmereUI.ShowTrackedAurasPopup({
+        eyebrow = "UNIT FRAME AURA FILTERS",
+        title = BUFF_TRACKED_TITLES[unitKey] or "Tracked Buffs",
+        subtitle = "Friendly units only. Included buffs show on top of your Buff Filter (or alone with Only Tracked Auras).",
+        includeGet = function() return TrackedList(unitKey, "buffInclude") end,
+        excludeGet = function() return TrackedList(unitKey, "buffExclude") end,
+        includeMine = {
+            mineGet = function() return TrackedList(unitKey, "buffIncludeMine") end,
+        },
+        includeTitle = "INCLUDED BUFFS",
+        excludeTitle = "EXCLUDED BUFFS",
+        includePrompt = "Enter the spell ID of the buff to always show on this frame.",
+        excludePrompt = "Enter the spell ID of the buff to hide on this frame.",
+        onChanged = Changed,
+        copyFrom = {
+            label = "Copy Included/Excluded Buffs From:",
+            choices = choices,
+            apply = function(srcKey)
+                local db = ns.db
+                local src = db and db.profile and db.profile[srcKey]
+                local dst = db and db.profile and db.profile[unitKey]
+                if not (src and dst) then return end
+                local Clone = EllesmereUI.Lite.DeepCopy
+                dst.buffInclude = Clone(src.buffInclude)
+                dst.buffExclude = Clone(src.buffExclude)
+                dst.buffIncludeMine = Clone(src.buffIncludeMine)
                 Changed()
             end,
         },
@@ -810,12 +1132,10 @@ local DEBUFF_MODE_ORDER = {
     "all", "tracked", "own", "important", "importantOwn", "importantOrOwn",
 }
 local DEBUFF_MODE_TIPS = {
-    all            = "Shows every debuff on this frame.",
-    tracked        = "Shows only this frame's Tracked Auras; add them with Edit Tracked Auras at the top of this menu.",
-    own            = "Shows only the debuffs you apply.",
-    important      = "Shows only debuffs Blizzard flags as important.",
-    importantOwn   = "Shows only the debuffs you apply that Blizzard also flags as important.",
-    importantOrOwn = "Shows the debuffs you apply plus important debuffs from anyone.",
+    tracked        = "Add them with Edit Tracked Auras at the top of this menu.",
+    important      = "Debuffs Blizzard flags as important.",
+    importantOwn   = "Only your debuffs that are also important.",
+    importantOrOwn = "Your debuffs plus anyone's important ones.",
 }
 local function DebuffModeDropdownCfg(text, unitKey, getS, onChanged, extra)
     local values = {
@@ -853,10 +1173,10 @@ end
 -- lockouts stay hidden until it is turned off (stored as false).
 local function HideExhaustionRow(getS, onChanged)
     return { type = "toggle", label = "Hide Exhaustion",
-        tooltip = "Hides Sated, Exhaustion, Temporal Displacement and the other Bloodlust lockout debuffs.",
+        tooltip = "Hides Bloodlust lockouts such as Sated.",
         get = function() return getS().debuffHideExhaustion ~= false end,
         set = function(v)
-            getS().debuffHideExhaustion = (not v) and false or nil
+            if v then getS().debuffHideExhaustion = nil else getS().debuffHideExhaustion = false end
             onChanged()
         end }
 end
@@ -895,8 +1215,9 @@ initFrame:SetScript("OnEvent", function(self)
     local floor = math.floor
     local abs = math.abs
 
-    local GetUFOptOutline = EllesmereUI.GetFontOutlineFlag
-    local SetPVFont = EllesmereUI.ApplyModuleFont
+    -- The preview's texts show names as the frames do, so they take a font
+    -- family as live; every font write to them goes through here.
+    local SetPVFont = EllesmereUI.ApplyModuleFontFamily
 
     ---------------------------------------------------------------------------
     --  Shared helpers
@@ -909,6 +1230,7 @@ initFrame:SetScript("OnEvent", function(self)
     local optState = {}
     optState.showCombatIndicatorPreview = false
     optState.showHealAbsorbPreview      = false  -- eyeball toggle for the Heal Absorb Style preview
+    optState.showMaxHealthPreview       = false  -- eyeball toggle for the Max Health Style preview
     optState.showDispelOverlayPreview   = false  -- eyeball toggle for the player dispel overlay preview
     -- Preview hover-highlight hint text (shared across Single/Multi tabs)
     optState._ufPreviewHintFS_display = nil  -- hint FontString for the Main Frames page
@@ -1297,6 +1619,7 @@ initFrame:SetScript("OnEvent", function(self)
         ["curhpshort"]   = "Health #",
         ["healthshort"]  = "Health # Short (230.5K)",
         ["curmaxhp"]     = "Health # / Max #",
+        ["missinghp"]    = "Health Missing #",
         ["perhpnum"]     = "Health % | #",
         ["both"]         = "Health # | %",
         ["bothdash"]     = "Health # - %",
@@ -1306,14 +1629,15 @@ initFrame:SetScript("OnEvent", function(self)
         ["healabsorb"]      = "Heal Absorb Amount",
         ["healabsorbshort"] = "Heal Absorb Short (80k)",
         ["group"]        = "Group Number",
+        ["custom"]       = "Custom",
         ["none"]         = "None",
     }
-    local healthTextOrder = { "none", "---", "name", "levelname", "namelevel", "level", "perhp", "perhpnosign", "curhpshort", "healthshort", "curmaxhp", "perhpnum", "both" }
+    local healthTextOrder = { "none", "---", "custom", "---", "name", "levelname", "namelevel", "level", "perhp", "perhpnosign", "curhpshort", "healthshort", "curmaxhp", "missinghp", "perhpnum", "both" }
     -- Boss frames also get "Name > Target" (the boss's target); ToT/FoT/Pet do not.
-    local healthTextOrderBoss = { "none", "---", "name", "nametotarget", "targetname", "levelname", "namelevel", "level", "perhp", "perhpnosign", "curhpshort", "healthshort", "curmaxhp", "perhpnum", "both", "bothdash", "perhpnumdash", "absorb", "absorbshort", "healabsorb", "healabsorbshort" }
-    local healthTextOrderPlayer = { "none", "---", "name", "nametotarget", "targetname", "levelname", "namelevel", "level", "perhp", "perhpnosign", "curhpshort", "healthshort", "curmaxhp", "perhpnum", "both", "bothdash", "perhpnumdash", "absorb", "absorbshort", "healabsorb", "healabsorbshort", "group" }
+    local healthTextOrderBoss = { "none", "---", "custom", "---", "name", "nametotarget", "targetname", "levelname", "namelevel", "level", "perhp", "perhpnosign", "curhpshort", "healthshort", "curmaxhp", "missinghp", "perhpnum", "both", "bothdash", "perhpnumdash", "absorb", "absorbshort", "healabsorb", "healabsorbshort" }
+    local healthTextOrderPlayer = { "none", "---", "custom", "---", "name", "nametotarget", "targetname", "levelname", "namelevel", "level", "perhp", "perhpnosign", "curhpshort", "healthshort", "curmaxhp", "missinghp", "perhpnum", "both", "bothdash", "perhpnumdash", "absorb", "absorbshort", "healabsorb", "healabsorbshort", "group" }
     -- Target/Focus: player's absorb options minus "group" (raid group number is meaningless off the player).
-    local healthTextOrderTargetFocus = { "none", "---", "name", "nametotarget", "targetname", "levelname", "namelevel", "level", "perhp", "perhpnosign", "curhpshort", "healthshort", "curmaxhp", "perhpnum", "both", "bothdash", "perhpnumdash", "absorb", "absorbshort", "healabsorb", "healabsorbshort" }
+    local healthTextOrderTargetFocus = { "none", "---", "custom", "---", "name", "nametotarget", "targetname", "levelname", "namelevel", "level", "perhp", "perhpnosign", "curhpshort", "healthshort", "curmaxhp", "missinghp", "perhpnum", "both", "bothdash", "perhpnumdash", "absorb", "absorbshort", "healabsorb", "healabsorbshort" }
 
     -- Text bar (BTB) text dropdown values (includes power options)
     local btbTextValues = {
@@ -1323,6 +1647,7 @@ initFrame:SetScript("OnEvent", function(self)
         ["curhpshort"]   = "Health #",
         ["healthshort"]  = "Health # Short (230.5K)",
         ["curmaxhp"]     = "Health # / Max #",
+        ["missinghp"]    = "Health Missing #",
         ["perhpnum"]     = "Health % | #",
         ["both"]         = "Health # | %",
         ["perpp"]        = "Power %",
@@ -1330,9 +1655,10 @@ initFrame:SetScript("OnEvent", function(self)
         ["curmaxpp"]     = "Power Value / Max",
         ["curhp_curpp"]  = "Health | Power Value",
         ["perhp_perpp"]  = "Health | Power %",
+        ["custom"]       = "Custom",
         ["none"]         = "None",
     }
-    local btbTextOrder = { "none", "---", "name", "perhp", "perhpnosign", "curhpshort", "healthshort", "curmaxhp", "perhpnum", "both", "perpp", "curpp", "curmaxpp", "curhp_curpp", "perhp_perpp" }
+    local btbTextOrder = { "none", "---", "custom", "---", "name", "perhp", "perhpnosign", "curhpshort", "healthshort", "curmaxhp", "missinghp", "perhpnum", "both", "perpp", "curpp", "curmaxpp", "curhp_curpp", "perhp_perpp" }
 
     -- Class theme portrait icons: full-size versions of the sidebar class art.
     local ICONS_PATH = "Interface\\AddOns\\EllesmereUI\\media\\icons\\"
@@ -1343,7 +1669,7 @@ initFrame:SetScript("OnEvent", function(self)
     local classIconValues = {
         ["none"]="None", ["modern"]="Modern",
         ["arcade"]="Arcade", ["glyph"]="Glyph", ["legend"]="Legend",
-        ["midnight"]="Midnight", ["pixel"]="Pixel", ["pixelsComic"]="Pixels Comic", ["runic"]="Runic",
+        ["midnight"]="Midnight", ["pixel"]="Pixel", ["pixelsComic"]="Comic", ["runic"]="Runic",
         _menuOpts = { itemHeight = 32, icon = function(key)
             if key == "none" then return nil end
             local _, ct = UnitClass("player")
@@ -1394,7 +1720,7 @@ initFrame:SetScript("OnEvent", function(self)
     --  Preview builder: cosmetic health/power bar + portrait + castbar preview
     ---------------------------------------------------------------------------
     local PREVIEW_FONT = (EllesmereUI.GetFontPath("unitFrames"))
-        or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\Expressway.TTF"
+        or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\EUI Highway.ttf"
     local SOLID_BACKDROP = { bgFile = "Interface\\Buttons\\WHITE8X8" }
     local BORDER_BACKDROP = { edgeFile = "Interface\\Buttons\\WHITE8X8", edgeSize = 1 }
 
@@ -1446,6 +1772,15 @@ initFrame:SetScript("OnEvent", function(self)
             if ct then
                 local c = RAID_CLASS_COLORS[ct]
                 if c then bR, bG, bB = c.r, c.g, c.b end
+            end
+        end
+
+        if pFrame._previewBg then
+            local bgc = isDetached and s.detachedPortraitBgColor
+            if bgc then
+                pFrame._previewBg:SetColorTexture(bgc.r, bgc.g, bgc.b, bgc.a or 1)
+            else
+                pFrame._previewBg:SetColorTexture(0.082, 0.082, 0.082, 1)
             end
         end
 
@@ -1551,7 +1886,18 @@ initFrame:SetScript("OnEvent", function(self)
             local bp = PORTRAIT_BORDERS_P[shape]
             if bp then
                 pFrame._shapeBorderTex:SetTexture(bp)
-                pFrame._shapeBorderTex:SetVertexColor(bR, bG, bB, borderOpacity)
+                -- Shape Border Gradient, as live.
+                if s.detachedPortraitBorderGradientEnabled then
+                    local gc = s.detachedPortraitBorderGradientColor
+                    local er, eg, eb = (gc and gc.r) or 0.20, (gc and gc.g) or 0.20, (gc and gc.b) or 0.80
+                    -- End mode: the player's class here, as the preview's ring.
+                    local endMode = s.detachedPortraitBorderGradientEndMode
+                    if endMode then er, eg, eb = EllesmereUI.GradientEndColor(endMode, nil, nil, er, eg, eb) end
+                    EllesmereUI.Gradient.Repaint(pFrame._shapeBorderTex, s.detachedPortraitBorderGradientDir,
+                        bR, bG, bB, borderOpacity, er, eg, eb, borderOpacity)
+                else
+                    pFrame._shapeBorderTex:SetVertexColor(bR, bG, bB, borderOpacity)
+                end
                 pFrame._shapeBorderTex:Show()
             else
                 pFrame._shapeBorderTex:Hide()
@@ -1587,12 +1933,10 @@ initFrame:SetScript("OnEvent", function(self)
                 PP.Point(pFrame._previewTex, "BOTTOMRIGHT", pFrame, "BOTTOMRIGHT", oR, oB)
             end
         end
-        if pFrame._previewModel then
-            -- 3D models ignore SetClipsChildren, so pin them to the frame bounds.
-            pFrame._previewModel:ClearAllPoints()
-            PP.Point(pFrame._previewModel, "TOPLEFT", pFrame, "TOPLEFT", 0, 0)
-            PP.Point(pFrame._previewModel, "BOTTOMRIGHT", pFrame, "BOTTOMRIGHT", 0, 0)
-        end
+        -- 3D Portrait Below Border: the model inside the ring and under it,
+        -- as on the live portrait; off, it fills the frame over the ring.
+        ns.UF_PortraitShapeModel(pFrame, pFrame._shapeBorderTex, pFrame._previewModel,
+            pFrame._previewMode == "3d" and s.portrait3dBelowBorder == true, shape, rawBorderSize)
 
         -- Outer Ring / Inner Shadow: the live portrait's own helper. A shown
         -- Outer Ring and an unmasked ring below Size 7 reach past the frame,
@@ -1608,7 +1952,7 @@ initFrame:SetScript("OnEvent", function(self)
     -- Portrait art style dropdown values
     local classThemeSubValues = {
         ["modern"]="Modern", ["arcade"]="Arcade", ["glyph"]="Glyph",
-        ["legend"]="Legend", ["midnight"]="Midnight", ["pixel"]="Pixel", ["pixelsComic"]="Pixels Comic",
+        ["legend"]="Legend", ["midnight"]="Midnight", ["pixel"]="Pixel", ["pixelsComic"]="Comic",
         ["runic"]="Runic",
     }
     local classThemeSubOrder = { "modern", "arcade", "glyph", "legend", "midnight", "pixel", "pixelsComic", "runic" }
@@ -1840,16 +2184,16 @@ initFrame:SetScript("OnEvent", function(self)
     -- color settings do nothing: grey out and block the whole DualRow region (every
     -- swatch/slider/cog/sync in it). A widget-refresh callback tracks the toggle live
     -- (RefreshPage's fast path re-runs these without a full rebuild).
-    local function AddDarkModeBlock(rgn)
+    local function AddDarkModeBlock(rgn, unitFn)
         if not rgn then return end
         local block = CreateFrame("Frame", nil, rgn)
         block:SetAllPoints()
         block:SetFrameLevel(rgn:GetFrameLevel() + 50)
         block:EnableMouse(true)
-        block:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(block, "Not available in Dark Mode. Dark Mode colors can be adjusted in Global Settings -> Colors.") end)
+        block:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(block, "Not available in Dark Mode. Dark Mode colors can be adjusted in Appearance -> Bars.") end)
         block:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
         local function Update()
-            if db and db.profile and db.profile.darkTheme then
+            if ns.UF_DarkThemeOn(unitFn()) then
                 rgn:SetAlpha(0.3); block:Show()
             else
                 rgn:SetAlpha(1); block:Hide()
@@ -1863,7 +2207,12 @@ initFrame:SetScript("OnEvent", function(self)
     --  Unified settings builder  (shared settings for the Main Frames page)
     ---------------------------------------------------------------------------
     local UNIT_SUPPORTS = {
-        powerHeight          = { player=true, target=true, focus=true },
+        borderRareColored    = { target=true, focus=true },
+        borderEliteColored   = { target=true, focus=true },
+        borderExcludeFriendly = { target=true, focus=true },
+        borderRareColor      = { target=true, focus=true },
+        borderEliteColor     = { target=true, focus=true },
+        powerHeight          = { player=true, target=true, focus=true, targettarget=true, focustarget=true, pet=true },
         showPlayerAbsorb     = { player=true, target=true, focus=true },
         absorbCleanAlpha     = { player=true, target=true, focus=true },
         absorbOpacity        = { player=true, target=true, focus=true },
@@ -1878,6 +2227,13 @@ initFrame:SetScript("OnEvent", function(self)
         healAbsorbColor      = { player=true, target=true, focus=true },
         healAbsorbEdgeMode   = { player=true, target=true, focus=true },
         healAbsorbBgOpacity  = { player=true, target=true, focus=true },
+        healAbsorbGradientEnabled = { player=true, target=true, focus=true },
+        healAbsorbGradientDir     = { player=true, target=true, focus=true },
+        healAbsorbGradientColor   = { player=true, target=true, focus=true },
+        maxHealthStyle       = { player=true, target=true, focus=true },
+        maxHealthOpacity     = { player=true, target=true, focus=true },
+        maxHealthColor       = { player=true, target=true, focus=true },
+        maxHealthBgOpacity   = { player=true, target=true, focus=true },
         healPrediction       = { player=true, target=true, focus=true },
         healPredOpacity      = { player=true, target=true, focus=true },
         healPredOverheal     = { player=true, target=true, focus=true },
@@ -1885,9 +2241,15 @@ initFrame:SetScript("OnEvent", function(self)
         absorbBarPosition     = { player=true, target=true, focus=true },
         absorbBarHeight       = { player=true, target=true, focus=true },
         absorbBarColor        = { player=true, target=true, focus=true },
+        absorbBarGradientEnabled = { player=true, target=true, focus=true },
+        absorbBarGradientDir     = { player=true, target=true, focus=true },
+        absorbBarGradientColor   = { player=true, target=true, focus=true },
         healAbsorbBarPosition = { player=true, target=true, focus=true },
         healAbsorbBarHeight   = { player=true, target=true, focus=true },
         healAbsorbBarColor    = { player=true, target=true, focus=true },
+        healAbsorbBarGradientEnabled = { player=true, target=true, focus=true },
+        healAbsorbBarGradientDir     = { player=true, target=true, focus=true },
+        healAbsorbBarGradientColor   = { player=true, target=true, focus=true },
         showBuffs            = { player=true, target=true, focus=true },
         combatIndicatorStyle   = { player=true, target=true },
         combatIndicatorColor   = { player=true, target=true },
@@ -1917,7 +2279,11 @@ initFrame:SetScript("OnEvent", function(self)
         factionIndicatorPosition    = { player=true, target=true },
         factionIndicatorX           = { player=true, target=true },
         factionIndicatorY           = { player=true, target=true },
-        buffAnchor           = { player=true, target=true, focus=true },
+        factionIndicatorTimer       = { player=true },
+        factionIndicatorTimerSize   = { player=true },
+        factionIndicatorTimerX      = { player=true },
+        factionIndicatorTimerY      = { player=true },
+        buffAnchor          = { player=true, target=true, focus=true },
         buffGrowth           = { player=true, target=true, focus=true },
         maxBuffs             = { player=true, target=true, focus=true },
         showPlayerCastbar    = { player=true },
@@ -1941,10 +2307,15 @@ initFrame:SetScript("OnEvent", function(self)
         castSpellTargetSide  = { player=true, target=true, focus=true },
         castDurationSide     = { player=true, target=true, focus=true },
         castbarFillColor     = { player=true, target=true, focus=true },
+        castbarGradientEnabled = { player=true },
+        castbarGradientDir     = { player=true },
+        castbarGradientColor   = { player=true },
         castbarInterruptReadyColor = { target=true, focus=true },
         castbarKickTickEnabled     = { target=true, focus=true },
         castbarImportantGlow       = { target=true, focus=true },
         castCombineNameTarget      = { target=true, focus=true },
+        castFullCraftTime          = { player=true },
+        castFitSpellName           = { player=true, target=true, focus=true },
         showClassPowerBar    = { player=true },
         lockClassPowerToFrame= { player=true },
         classPowerStyle      = { player=true },
@@ -1957,6 +2328,11 @@ initFrame:SetScript("OnEvent", function(self)
         classPowerCustomColor= { player=true },
         classPowerBgColor    = { player=true },
         classPowerEmptyColor = { player=true },
+        classPowerGradientEnabled = { player=true },
+        classPowerGradientDir     = { player=true },
+        classPowerGradientColor   = { player=true },
+        classPowerGradientEndMode = { player=true },
+        classPowerCornerRadius    = { player=true },
         foreverComboLocation = { player=true },
         showInRaid           = { player=true, target=true, focus=true },
         showInParty          = { player=true, target=true, focus=true },
@@ -2073,6 +2449,7 @@ initFrame:SetScript("OnEvent", function(self)
     -- the full-group rule, so cast bar settings never cross to/from player.
     local MINI_GROUP_ORDER = { "targettarget", "focustarget", "pet" }
     local TARGET_FOCUS_PAIR = { "target", "focus" }
+    local TOT_FOT_PAIR = { "targettarget", "focustarget" }
     local function IsGroupSharedKey(key, groupUnits)
         -- Visibility mode stays with the frame: it pairs with enabledFrames (never
         -- copied) and copying one alone desyncs them. Underscore keys are runtime
@@ -2082,9 +2459,8 @@ initFrame:SetScript("OnEvent", function(self)
         -- with the frame for the same reason: copying the modifier to a frame that kept
         -- its own mode changes how that mode reads.
         if key == "barVisibility" or key == "visibilityMatch" or key:sub(1, 1) == "_" then return false end
-        -- WoW Forever: the pet's power bar position has no counterpart on the
-        -- other small frames (theirs never shows), so it stays with the pet.
-        if key == "powerPosition" and ns.UF_PetHasPower and groupUnits == MINI_GROUP_ORDER then return false end
+        -- A Retail pet has no power bar, so power keys skip copies involving it.
+        if groupUnits == MINI_GROUP_ORDER and not ns.UF_PetHasPower and key:find("[Pp]ower") then return false end
         -- The pet's buffs and debuffs stay with the pet: the other small frames
         -- have none, so a copy either way would only clear or plant aura keys.
         if groupUnits == MINI_GROUP_ORDER and (key:find("^buff") or key:find("^debuff")
@@ -2110,6 +2486,9 @@ initFrame:SetScript("OnEvent", function(self)
         if (srcUnit == "target" or srcUnit == "focus")
             and (dstUnit == "target" or dstUnit == "focus") then
             groupUnits = TARGET_FOCUS_PAIR
+        elseif (srcUnit == "targettarget" or srcUnit == "focustarget")
+            and (dstUnit == "targettarget" or dstUnit == "focustarget") then
+            groupUnits = TOT_FOT_PAIR
         end
         local src = UNIT_DB_MAP[srcUnit]()
         local dst = UNIT_DB_MAP[dstUnit]()
@@ -2154,7 +2533,7 @@ initFrame:SetScript("OnEvent", function(self)
                 ReloadAndUpdate()
                 EllesmereUI:RefreshPage(true)
             end)
-        ddBtn._ttText = "The main frame this frame copies its border, bar texture and hover highlight from."
+        ddBtn._ttText = "The frame this one copies its border, bar texture and hover highlight from."
         EllesmereUI.RegisterWidgetRefresh(function() ddBtn._refreshLabel() end)
 
         local label = EllesmereUI.MakeFont(row, 14, nil, 1, 1, 1)
@@ -2224,7 +2603,7 @@ initFrame:SetScript("OnEvent", function(self)
                     end,
                 })
             end)
-        ddBtn._ttText = "Copy every shared setting from another frame in this group to this frame."
+        ddBtn._ttText = "Copies all shared settings from another frame."
         EllesmereUI.RegisterWidgetRefresh(function() ddBtn._refreshLabel() end)
 
         -- Center the label + dropdown pair (both pairs with withLook) as one line
@@ -2388,6 +2767,9 @@ initFrame:SetScript("OnEvent", function(self)
         end
         if (optState.selectedUnit == "player" or optState.selectedUnit == "target") and parent._ufFactionRow then
             parent._sharedClickTargets.factionIndicator = { section = sharedAddHeader, target = parent._ufFactionRow, slotSide = "left" }
+        end
+        if optState.selectedUnit == "player" and parent._ufPvpTimerRow then
+            parent._sharedClickTargets.pvpTimer = { section = sharedAddHeader, target = parent._ufPvpTimerRow, slotSide = "left" }
         end
 
         return y
@@ -2619,6 +3001,12 @@ initFrame:SetScript("OnEvent", function(self)
                     pv._badgeOv[b[1]] = ov
                 end
             end
+            -- The PvP Flagged Timer's sample text, the same way.
+            if pv._pvPvpTimer and targets.pvpTimer then
+                local ov = CreateHitOverlay(pv._pvPvpTimer, "pvpTimer", true, baseLevel + 20)
+                ov:SetShown(pv._pvPvpTimer:IsShown())
+                pv._badgeOv[pv._pvPvpTimer] = ov
+            end
             pv._textOverlays = textOverlays
         end
 
@@ -2748,8 +3136,8 @@ initFrame:SetScript("OnEvent", function(self)
             local baseLevel = (pv._health and pv._health:GetFrameLevel() or 20) + 15
             local textLevel = baseLevel + 10
             if pv._health then CreateHitOverlay(pv._health, "healthBar", false, baseLevel, { hlAnchor = pv._border or pv._health }) end
-            -- WoW Forever's pet: power bar, power text and happiness icon (the
-            -- other mini previews build none of them).
+            -- Power bar and power text (target of target, focus target and the
+            -- WoW Forever pet), and the pet's happiness icon (WoW Forever only).
             if pv._power then CreateHitOverlay(pv._power, "powerBar", false, baseLevel) end
             if pv._ppFS and pv._ppFS:IsShown() then CreateHitOverlay(pv._ppFS, "powerBarText", true, textLevel) end
             if pv._happyInd then CreateHitOverlay(pv._happyInd, "petHappiness", false, baseLevel + 20) end
@@ -2926,14 +3314,13 @@ initFrame:SetScript("OnEvent", function(self)
         end
     end)
     -- Textured Background: the Texture Settings cog row, shared by the Main and
-    -- Mini Frames pages and Global Settings > Textures. unitFn returns the
+    -- Mini Frames pages and the texture cards on Appearance > Bars. unitFn returns the
     -- frame's settings (nil unitFn: the cast bar row); mini: a mini frame's key,
     -- which follows its main frame while its Bar Texture is Inherit; apply: the
     -- page's own refresh after a write.
     local function TexBgRowCfg(unitFn, apply, mini)
         if not unitFn then
             return { type = "toggle", label = "Textured Background",
-                tooltip = "Draws the bar texture on the cast bar backgrounds too.",
                 disabled = function() return db.profile.castBarTexture == "blizzard" end,
                 disabledTooltip = "This option requires a Cast Bar Texture other than Blizzard.",
                 get = function() return db.profile.castTextureBg == true end,
@@ -2945,7 +3332,6 @@ initFrame:SetScript("OnEvent", function(self)
         end
         local function Tex(s) return s.healthBarTexture or db.profile.healthBarTexture or "none" end
         return { type = "toggle", label = "Textured Background",
-            tooltip = "Draws the bar texture on the health and power backgrounds too.",
             disabled = function()
                 local s = unitFn()
                 if not s or Inheriting(s) then return true end
@@ -2956,7 +3342,7 @@ initFrame:SetScript("OnEvent", function(self)
                 if not s then return nil end
                 if Inheriting(s) then return "This option requires a Bar Texture other than Inherit (Main Frames)." end
                 if Tex(s) == "none" then return "This option requires a Bar Texture other than None." end
-                if db.profile.darkTheme then return "This option requires a Dark Mode Fill of 100 (Global Settings > Colors)." end
+                if ns.UF_DarkThemeOn(s) then return "This option requires a Dark Mode Fill of 100 (Appearance > Bars)." end
                 if mini == "boss" then return "This option requires a health Fill Color of 100." end
                 return "This option requires a health Fill Opacity of 100."
             end,
@@ -2989,7 +3375,7 @@ initFrame:SetScript("OnEvent", function(self)
         classPowerPosOrder = classPowerPosOrder, classPowerPosValues = classPowerPosValues, classPowerStyleOrder = classPowerStyleOrder,
         classPowerStyleValues = classPowerStyleValues, classThemeSubOrder = classThemeSubOrder, classThemeSubValues = classThemeSubValues,
         db = db, DebuffModeDropdownCfg = DebuffModeDropdownCfg, detPortraitShapeOrder = detPortraitShapeOrder,
-        detPortraitShapeValues = detPortraitShapeValues, frames = frames, GetUFOptOutline = GetUFOptOutline,
+        detPortraitShapeValues = detPortraitShapeValues, frames = frames,
         GROUP_UNIT_ORDER = GROUP_UNIT_ORDER, HideExhaustionRow = HideExhaustionRow, healthTextOrder = healthTextOrder, healthTextOrderBoss = healthTextOrderBoss,
         healthTextOrderPlayer = healthTextOrderPlayer, healthTextOrderTargetFocus = healthTextOrderTargetFocus, healthTextValues = healthTextValues,
         MINI_GROUP_ORDER = MINI_GROUP_ORDER, optState = optState, portraitArtOrder = portraitArtOrder,
@@ -3120,7 +3506,7 @@ initFrame:SetScript("OnEvent", function(self)
         end,
         onReset     = function()
             db:ResetProfile()
-            -- No reload here: Reset EUI Module Settings reloads after this returns.
+            -- No reload here: the Reset Settings tab reloads after this returns.
         end,
         -- Tears down Boss Preview on module switch (RegisterOnHide above
         -- only covers closing the whole options window).

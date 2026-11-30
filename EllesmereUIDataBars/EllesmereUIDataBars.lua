@@ -61,8 +61,11 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 --       preview strip re-solves from the block measurements that pass settled.
 
 local ADDON_NAME, ns = ...
-if not (EllesmereUI and EllesmereUI._ModuleNS and EllesmereUI.NewCombatQueue and EllesmereUI._Pool) then EUI_CLIENT_BLOCKED = true; return end -- stale-parent guard: a partially updated install (old parent, new child) goes dormant via the line-1 failsafe instead of erroring
+if not (EllesmereUI and EllesmereUI._ModuleNS and EllesmereUI.NewCombatQueue and EllesmereUI._Pool and EllesmereUI.RequestTimePlayed and EllesmereUI.FormatDuration and EllesmereUI.SetFontFamily and EllesmereUI.Chars and EllesmereUI.CharData and EllesmereUI.CharFieldMap and EllesmereUI.CharGUID and EllesmereUI.ClearCharField and EllesmereUI.ForgetCharField and EllesmereUI.Motion and EllesmereUI.HoldCountText and EllesmereUI.WriteCountText and EllesmereUI.ReleaseCountText and EllesmereUI.Gradient and EllesmereUI.RoundCorners and EllesmereUI.MakeTooltipLook and EllesmereUI.PaintTooltipLook and EllesmereUI.ShowTooltipFrame and EllesmereUI.HideTooltipFrame and EllesmereUI.TooltipFontScale and EllesmereUI.ForeverSpecGroupTalents) then EUI_CLIENT_BLOCKED = true; return end -- stale-parent guard: a partially updated install (old parent, new child) goes dormant via the line-1 failsafe instead of erroring (the Time Played block asks /played through RequestTimePlayed and formats through FormatDuration; the tooltip rows take font families through SetFontFamily; its per-character data is in the parent's roster: Chars, CharData, CharFieldMap, CharGUID, ClearCharField, ForgetCharField; the WoW Forever Dual Spec block reads both spec groups through ForeverSpecGroupTalents; Relaxed Animations eases the XP / Reputation and Profession bars through its Motion; the Modern background and the block backgrounds paint their gradients through its Gradient; a bar's and a block background's Corner Radius round through its RoundCorners)
 EllesmereUI._ModuleNS[ADDON_NAME] = ns  -- LOD options files read this module ns via the registry
+-- Relaxed Animations (EllesmereUI_Motion.lua): the engine's table on ns._motion,
+-- nil while the feature is off; the XP / Reputation and Profession blocks test it.
+EllesmereUI.Motion.setters[#EllesmereUI.Motion.setters + 1] = function(v) ns._motion = v end
 ns.CombatQueue = EllesmereUI.NewCombatQueue(CreateFrame("Frame"))
 
 local WB = EllesmereUI.Lite.NewAddon("EllesmereUIDataBars")
@@ -72,11 +75,15 @@ ns.WB = WB
 local L = {
     LEFT_CLICK           = "|cffFFFFFFLeft Click:|r",
     RIGHT_CLICK          = "|cffFFFFFFRight Click:|r",
+    MIDDLE_CLICK         = "|cffFFFFFFMiddle Click:|r",
     SHIFT_MIDDLE_CLICK   = "|cffFFFFFFShift + Middle Click:|r",
     SHIFT_LEFT_CLICK     = "|cffFFFFFFShift + Left Click:|r",
+    SHIFT_RIGHT_CLICK    = "|cffFFFFFFShift + Right Click:|r",
     CTRL_LEFT_CLICK      = "|cffFFFFFFCtrl + Left Click:|r",
     CTRL_RIGHT_CLICK     = "|cffFFFFFFCtrl + Right Click:|r",
-    CTRL_ALT_LEFT_CLICK  = "|cffFFFFFFCtrl + Alt + Left Click:|r",
+    CTRL_SHIFT_RIGHT_CLICK = "|cffFFFFFFCtrl + Shift + Right Click:|r",
+    CTRL_ALT_LEFT_CLICK  = "|cffFFFFFFCtrl + Alt + Left Click a Name:|r",
+    SHIFT_HOVER          = "|cffFFFFFFShift + Hover:|r",
     YOU_HAVE_MAIL        = "You've Got Mail!",
     SERVER_TIME          = "Server time",
     SAVED_INSTANCES      = "Saved Raid(s)",
@@ -107,7 +114,9 @@ local L = {
     FREE                 = "Free",
     OPEN_CURRENCIES      = "Open Currencies",
     RESET_SESSION        = "Reset Session",
+    RESET_ALL_DATA       = "Reset All Data",
     REMOVE_CHARACTER     = "Remove Character",
+    SHOW_EVERY_CHARACTER = "Show Every Character",
     PLUS_N_MORE          = "+ %d more",
     TRAVEL_COOLDOWNS     = "Travel Cooldowns",
     HEARTHSTONE          = "Hearthstone",
@@ -115,7 +124,14 @@ local L = {
     ON_COOLDOWN          = "On Cooldown",
     MYTHIC_TELEPORTS     = "Mythic+ Teleports",
     USE_HEARTHSTONE      = "Use Hearthstone",
+    OTHER_CHARACTERS     = "Other Characters",
     RANDOM_HEARTHSTONE   = "Random Hearthstone",
+    RETURN_FROM_HOME     = "Return from Home",
+    RETURN_AVAILABLE     = "Return available",
+    HOME_ALLIANCE        = "Home (A)",
+    HOME_HORDE           = "Home (H)",
+    TRAVEL_ARCANTINA     = "Arcantina",
+    TRAVEL_MOONGLADE     = "Moonglade",
     CURRENT_SPEC         = "Current Specialization",
     CHANGE_SPEC          = "Change Specialization",
     CHANGE_SPEC_SHORT    = "Change Spec",
@@ -186,6 +202,8 @@ local floor             = math.floor
 local max, min, abs     = math.max, math.min, math.abs
 
 local PP = EllesmereUI.PP
+-- A bar's Border Style (ns.ApplyBarBorderStyle) takes the bars' registry rows.
+EllesmereUI.RegisterBorderDefaults("databars", EllesmereUI.BORDER_DEFAULTS_BARS)
 -- The options page frame pool's table (made by the parent, filled in place when
 -- the options addon loads it): read for its Gen at call time.
 local POOL = EllesmereUI._Pool
@@ -230,10 +248,24 @@ ns.BLOCK_TYPES = {
     { key = "crests",     label = "Crests" },
     { key = "ilvl",       label = "Item Level" },
     { key = "greatvault", label = "Great Vault" },
+    { key = "mplussummary", label = "M+ Summary",
+      available = function() return EllesmereUI._MythicRuns ~= nil end },
+    { key = "timeplayed", label = "Time Played" },
     { key = "audio",      label = "Audio" },
     { key = "ldb",        label = "Broker Plugin" },
     { key = "spacer",     label = "Spacer" },
 }
+
+-- The types the picker offers: one with available() only while it answers
+-- true (M+ Summary needs Mythic+ Tools loaded). Asked when the picker is built,
+-- after login, once every module has loaded. A bar saved with one keeps it.
+function ns.OfferedBlockTypes()
+    local out = {}
+    for _, t in ipairs(ns.BLOCK_TYPES) do
+        if not t.available or t.available() then out[#out + 1] = t end
+    end
+    return out
+end
 
 ns.BLOCK_DEFAULTS = {
     clock      = { localTime = true, twentyFour = true, showMail = true, showResting = true, fontSizeClock = nil, fontSizeInfo = nil },
@@ -264,6 +296,8 @@ ns.BLOCK_DEFAULTS = {
                    hideEmpty = false, reverse = false },
     ilvl       = { prefix = "short", value = "equipped", precision = 0 },
     greatvault = {},
+    mplussummary = { hideWhenEmpty = false },
+    timeplayed = { alwaysTotal = false },
     audio      = { channel = "master" },
     -- Broker plugin: one block type for every LibDataBroker data source, picked
     -- by name (source). stripColors defaults ON -- broker text arrives full of
@@ -277,15 +311,24 @@ ns.BLOCK_DEFAULTS = {
 -- Factories are registered by Blocks\*.lua.
 ns.BlockFactories = {}
 
--- WoW Forever has no Great Vault, no season crests and one spec per class with
--- nothing to switch: those blocks leave the picker (BLOCK_TYPES), the add path
--- refuses them (no default, so the Bottom Info Bar template skips its spec
--- block) and their Blocks\*.lua files return before registering a factory, so
--- a bar saved with one shows an empty slot there instead of erroring.
+-- WoW Forever has no Great Vault, no season crests, no Mythic+ Tools runs and
+-- one spec per class with nothing to switch: those blocks leave the picker
+-- (BLOCK_TYPES), the add path refuses them (no default, so the Bottom Info Bar
+-- template skips its spec block) and their Blocks\*.lua files return before
+-- registering a factory, so a bar saved with one shows an empty slot there
+-- instead of erroring. Dual Spec (its two talent groups) takes the Spec block's
+-- place, after XP / Reputation.
 if EllesmereUI.IS_FOREVER then
-    local FOREVER_OFF = { greatvault = true, crests = true, spec = true }
+    local FOREVER_OFF = { greatvault = true, crests = true, spec = true, mplussummary = true }
     table.insert(ns.BLOCK_TYPES, #ns.BLOCK_TYPES, { key = "supplies", label = "Class Resources" })
     ns.BLOCK_DEFAULTS.supplies = { showIcon = true }
+    for i, t in ipairs(ns.BLOCK_TYPES) do
+        if t.key == "xprep" then
+            table.insert(ns.BLOCK_TYPES, i + 1, { key = "dualspec", label = "Dual Spec" })
+            break
+        end
+    end
+    ns.BLOCK_DEFAULTS.dualspec = { showIcon = true }
     for i = #ns.BLOCK_TYPES, 1, -1 do
         if FOREVER_OFF[ns.BLOCK_TYPES[i].key] then table.remove(ns.BLOCK_TYPES, i) end
     end
@@ -328,19 +371,26 @@ end
 -------------------------------------------------------------------------------
 --  Fonts
 -------------------------------------------------------------------------------
-function ns.SetFont(fs, size, barCfg)
+-- family: the text can show other players' writing (the tooltip rows that list
+-- friends and guild members with their names and notes). It takes a font family
+-- (EllesmereUI.SetFontFamily): Cyrillic, Korean and Chinese letters draw in the
+-- client's own faces. Every font write to such a string passes family.
+function ns.SetFont(fs, size, barCfg, family)
     if not (fs and fs.SetFont) then return end
     local path  = EllesmereUI.GetFontPath("dataBars")
     local flags = EllesmereUI.GetFontOutlineFlag()
     local scale = 100
     if barCfg and barCfg.fontScale then scale = barCfg.fontScale end
     local sz = max(6, floor((size or 11) * scale / 100 + 0.5))
+    local useShadow = flags == "" and EllesmereUI.GetFontUseShadow()
+    if family then
+        -- The family carries the drop shadow.
+        EllesmereUI.SetFontFamily(fs, path, sz, flags, useShadow and true or false)
+        return
+    end
     -- SetShadowOffset does not render on 12.x; shadows must ride a FontObject.
     -- Prime BEFORE SetFont -- the inherited shadow survives the typeface call.
-    if EllesmereUI.PrimeFontShadow then
-        local useShadow = flags == "" and EllesmereUI.GetFontUseShadow()
-        EllesmereUI.PrimeFontShadow(fs, useShadow and true or false)
-    end
+    EllesmereUI.PrimeFontShadow(fs, useShadow and true or false)
     fs:SetFont(path, sz, flags)
 end
 
@@ -353,7 +403,7 @@ function ns.GetAccent()
     return 0.047, 0.824, 0.616
 end
 
--- Colour gradient (bad -> caution -> good)
+-- Color gradient (bad -> caution -> good)
 function ns.SlowColorGradient(perc)
     perc = max(0, min(1, perc))
     local function smoothstep(t) return t * t * (3 - 2 * t) end
@@ -405,7 +455,7 @@ end
 -- any locale-specific algorithm (e.g. CJK wan/yi grouping) live in the
 -- shared EllesmereUI_NumberFormat.lua, so every module abbreviates the same way.
 local function GoldDisplay(val, abbreviate, forceEnglish)
-    if abbreviate then return EllesmereUI.AbbreviateNumber(val, forceEnglish) end
+    if abbreviate then return EllesmereUI.AbbreviateNumberFixed(val, forceEnglish) end
     return BreakUpLargeNumbers and BreakUpLargeNumbers(val) or tostring(val)
 end
 
@@ -413,7 +463,9 @@ end
 -- in columns (tooltip) or separate lines (vertical bar) -- a single formatted
 -- string can't, since the proportional font makes "9g" and "1 234g" different
 -- widths and everything after the first drifts. Buffer is reused;
--- Tip_AddColumns copies it, so one buffer serves all rows.
+-- Tip_AddColumns copies it, so one buffer serves all rows. Silver and copper
+-- follow showSmall, and always come while there is no gold, as in FormatMoney
+-- (an amount under 1 gold never reads a bare 0g).
 local _moneyTokens = {}
 
 function ns.MoneyTokens(amount, showSmall, coinIcons, coloured, abbreviate, forceEnglish)
@@ -421,7 +473,7 @@ function ns.MoneyTokens(amount, showSmall, coinIcons, coloured, abbreviate, forc
     wipe(_moneyTokens)
     local gold = floor(amount / DENOMINATIONS[1].divisor)
     _moneyTokens[1] = GoldDisplay(gold, abbreviate, forceEnglish) .. CoinMarker(1, coinIcons, coloured)
-    if showSmall ~= false then
+    if showSmall ~= false or gold == 0 then
         local silver = floor((amount % DENOMINATIONS[1].divisor) / DENOMINATIONS[2].divisor)
         _moneyTokens[2] = silver .. CoinMarker(2, coinIcons, coloured)
         _moneyTokens[3] = (amount % DENOMINATIONS[2].divisor) .. CoinMarker(3, coinIcons, coloured)
@@ -432,21 +484,25 @@ end
 function ns.FormatMoney(amount, useColors, showSmall, coinIcons, abbreviate, forceEnglish)
     amount = floor(abs(amount or 0))
     local coloured = useColors ~= false
-    local parts, foundGold = {}, false
+    -- At most three parts, joined by a space as they come: no table per call
+    -- (Relaxed Animations' gold count formats every frame).
+    local out, foundGold = nil, false
     for i, denom in ipairs(DENOMINATIONS) do
         local val = floor(amount / denom.divisor)
         amount = amount % denom.divisor
+        local part
         if i == 1 and val > 0 then
             foundGold = true
-            parts[#parts + 1] = GoldDisplay(val, abbreviate, forceEnglish) .. CoinMarker(i, coinIcons, coloured)
-        elseif i > 1 and (not foundGold or showSmall ~= false) and (val > 0 or (i == 3 and #parts == 0)) then
-            parts[#parts + 1] = val .. CoinMarker(i, coinIcons, coloured)
+            part = GoldDisplay(val, abbreviate, forceEnglish) .. CoinMarker(i, coinIcons, coloured)
+        elseif i > 1 and (not foundGold or showSmall ~= false) and (val > 0 or (i == 3 and out == nil)) then
+            part = val .. CoinMarker(i, coinIcons, coloured)
         end
+        if part then out = out and (out .. " " .. part) or part end
     end
-    if #parts == 0 then
+    if out == nil then
         return "0" .. CoinMarker(3, coinIcons, coloured)
     end
-    return tconcat(parts, " ")
+    return out
 end
 
 -- Reset countdowns for the clock tooltip. SecondsToTime is the client's own duration
@@ -609,15 +665,12 @@ do
     end
 
     function ns.CreatePopupFrame(parent)
-        -- House tooltip styling (same recipe as ns.Tip_*'s EnsureTip), NOT
-        -- Blizzard's TooltipBackdropTemplate -- must match every other tip.
+        -- The tooltip look, as ns.Tip_*'s EnsureTip (the game tooltip's while
+        -- Blizzard Skins+ reskins it), NOT Blizzard's TooltipBackdropTemplate:
+        -- it must match every other tip. Painted at every show, after the
+        -- caller sized and placed the popup.
         local popup = CreateFrame("Frame", nil, UIParent)
-        local bg = popup:CreateTexture(nil, "BACKGROUND")
-        bg:SetAllPoints()
-        bg:SetColorTexture(0.067, 0.067, 0.067, 0.97)
-        if PP and PP.CreateBorder then
-            PP.CreateBorder(popup, 0, 0, 0, 0.9, 1, "OVERLAY", 7)
-        end
+        EllesmereUI.MakeTooltipLook(popup)
         popup:SetFrameStrata("TOOLTIP")
         popup:SetClampedToScreen(true)
         popup:Hide()
@@ -628,6 +681,7 @@ do
         popup._wbClickCatcher = cc
         popup:SetFrameLevel(cc:GetFrameLevel() + 10)
         popup:SetScript("OnShow", function(self)
+            EllesmereUI.PaintTooltipLook(self)
             activePopup = self
             local catcher = self._wbClickCatcher
             -- Hover-driven popups dismiss on mouse-leave instead; arming the
@@ -788,12 +842,10 @@ do
         tip:SetScript("OnMouseWheel", function() end)
         tip:EnableMouseWheel(false)
         tip:Hide()
-        local bg = tip:CreateTexture(nil, "BACKGROUND")
-        bg:SetAllPoints()
-        bg:SetColorTexture(0.067, 0.067, 0.067, 0.97)
-        if PP and PP.CreateBorder then
-            PP.CreateBorder(tip, 0, 0, 0, 0.9, 1, "OVERLAY", 7)
-        end
+        -- The tooltip look (the game tooltip's while Blizzard Skins+ reskins it);
+        -- shown and hidden through the parent's tooltip helpers, at once with
+        -- Relaxed Animations off, faded with it on.
+        EllesmereUI.MakeTooltipLook(tip)
         return tip
     end
 
@@ -978,7 +1030,9 @@ do
     -- rectangles (ignores overlay buttons), so a clickable row still counts as
     -- "over the tip". Both rects test EXPANDED (the tip sits a 6px gap off the
     -- bar; unexpanded would drop the tip crossing that dead zone). Two-tick
-    -- grace (~0.2s) covers slow diagonal exits past a corner.
+    -- grace (~0.2s) covers slow diagonal exits past a corner. An owner whose
+    -- hover area reaches past its frame (hit rect insets) also counts while it
+    -- has the mouse.
     local KA_SLACK = 12
     local function StartKeepAlive()
         if keepAlive then return end
@@ -986,7 +1040,7 @@ do
         keepAlive = C_Timer.NewTicker(0.1, function()
             if not (tip and tip:IsShown()) then StopKeepAlive(); return end
             local overOwner = owner and owner.IsMouseOver
-                and owner:IsMouseOver(KA_SLACK, -KA_SLACK, -KA_SLACK, KA_SLACK)
+                and (owner:IsMouseOver(KA_SLACK, -KA_SLACK, -KA_SLACK, KA_SLACK) or owner:IsMouseMotionFocus())
             local overTip = tip:IsMouseOver(KA_SLACK, -KA_SLACK, -KA_SLACK, KA_SLACK)
             if overOwner or overTip then
                 missed = 0
@@ -1026,6 +1080,7 @@ do
         d.action = nil
         d.actionToy = nil
         d.actionMacro = nil
+        d.actionHouse = nil
         d._padBand = nil
         d.onClick = nil
         d.onWheel = nil
@@ -1059,6 +1114,7 @@ do
         d.action = nil
         d.actionToy = nil
         d.actionMacro = nil
+        d.actionHouse = nil
         d._padBand = nil
         d.onClick = nil
         d.onWheel = nil
@@ -1089,6 +1145,7 @@ do
         d.action = nil
         d.actionToy = nil
         d.actionMacro = nil
+        d.actionHouse = nil
         d._padBand = nil
         d.onClick = nil
         d.onWheel = nil
@@ -1128,6 +1185,14 @@ do
     function ns.Tip_AddMacroActionDouble(left, right, macrotext, lr, lg, lb, rr, rg, rb)
         if ns.Tip_AddDouble(left, right, lr, lg, lb, rr, rg, rb) and macrotext then
             data[dataCount].actionMacro = macrotext
+        end
+    end
+
+    -- Click-to-teleport HOUSE row: same overlay/degrade contract. house is a HouseInfo
+    -- whose GUIDs the caller checked are not secret; returnTrip fires returnhome instead.
+    function ns.Tip_AddHouseActionDouble(left, right, house, returnTrip, lr, lg, lb, rr, rg, rb)
+        if ns.Tip_AddDouble(left, right, lr, lg, lb, rr, rg, rb) and house then
+            data[dataCount].actionHouse = { house = house, returnTrip = returnTrip }
         end
     end
 
@@ -1171,6 +1236,8 @@ do
 
     function ns.Tip_Show()
         if not tip or not owner then return end
+        -- No block tooltip while Click to Edit Anything is on.
+        if EllesmereUI._clickToEditActive then return end
         -- Re-check the level contest on every show: GameTooltip's level is not constant
         -- (Blizzard raises it, addons reparent/restack it), so a level picked once at
         -- creation could be overtaken. Only ever raises -- TIP_LEVEL is the floor.
@@ -1180,6 +1247,9 @@ do
             if gt and gt >= lvl then lvl = gt + 10 end
             if tip:GetFrameLevel() < lvl then tip:SetFrameLevel(lvl) end
         end
+        -- The game tooltip's Font Size Scale, as the whole tip's scale (before the
+        -- anchoring below, which reads the tip's effective scale).
+        tip:SetScale(EllesmereUI.TooltipFontScale())
         local maxLeft, maxRight, totalH = 0, 0, 0
         local anyRight = false
         local colCount = 0
@@ -1193,11 +1263,13 @@ do
         for i = 1, dataCount do
             local d = data[i]
             local row = EnsureRow(i)
-            ns.SetFont(row.left, FONT_SIZE)
+            -- Both columns can list players (friends, guild members, their
+            -- notes, the account's characters): font families.
+            ns.SetFont(row.left, FONT_SIZE, nil, true)
             -- The right FS needs a font even on left-only rows: SetText("") on a
             -- never-fonted FontString hard-errors, and a pooled row's first use
             -- can be a plain line.
-            ns.SetFont(row.right, FONT_SIZE)
+            ns.SetFont(row.right, FONT_SIZE, nil, true)
             -- Rows are pooled: reset wrap state every pass so a wrapped row
             -- reused as plain measures naturally. Wrapped rows measure
             -- UNWRAPPED here so GetStringWidth reports the natural one-line
@@ -1257,7 +1329,7 @@ do
                 -- Clickable (or pad-marked) rows carry 2px of breathing room
                 -- above and below the text; the padded band is the rect the
                 -- overlay button and its hover wash cover.
-                if d.action or d.actionToy or d.actionMacro or d._padBand then h = h + 4 end
+                if d.action or d.actionToy or d.actionMacro or d.actionHouse or d._padBand then h = h + 4 end
                 d._h = h
             end
         end
@@ -1289,7 +1361,7 @@ do
                     left:SetWordWrap(true)
                     left:SetWidth(innerW)
                     local h = left:GetStringHeight() or FONT_SIZE
-                    if d.action or d.actionToy or d.actionMacro or d._padBand then h = h + 4 end
+                    if d.action or d.actionToy or d.actionMacro or d.actionHouse or d._padBand then h = h + 4 end
                     d._h = h
                 end
             end
@@ -1311,7 +1383,7 @@ do
             -- Text sits 4px into a clickable row's padded band (centered);
             -- d._y keeps the band's top so the overlay covers all of it.
             local ty = y
-            if d.action or d.actionToy or d.actionMacro or d._padBand then ty = y - 2 end
+            if d.action or d.actionToy or d.actionMacro or d.actionHouse or d._padBand then ty = y - 2 end
             row.left:ClearAllPoints()
             row.left:SetPoint("TOPLEFT", tip, "TOPLEFT", PAD, ty)
             if d.r then
@@ -1345,7 +1417,7 @@ do
         if not InCombatLockdown() then
             for i = 1, dataCount do
                 local d = data[i]
-                if d.action or d.actionToy or d.actionMacro then
+                if d.action or d.actionToy or d.actionMacro or d.actionHouse then
                     interactive = true
                     -- Re-attach the host: REGEN_DISABLED detaches it (and the
                     -- buttons) from the tip at every combat start.
@@ -1360,6 +1432,10 @@ do
                     local b = AcquireActionButton()
                     -- Pooled reuse swaps type + payload; the unused payload is
                     -- cleared so a recycled button can never fire a stale one.
+                    local h = d.actionHouse and not d.actionHouse.returnTrip and d.actionHouse.house
+                    b:SetAttribute("house-neighborhood-guid", h and h.neighborhoodGUID or nil)
+                    b:SetAttribute("house-guid", h and h.houseGUID or nil)
+                    b:SetAttribute("house-plot-id", h and h.plotID or nil)
                     if d.action then
                         b:SetAttribute("type", "spell")
                         b:SetAttribute("spell", d.action)
@@ -1369,6 +1445,11 @@ do
                         b:SetAttribute("type", "toy")
                         b:SetAttribute("toy", d.actionToy)
                         b:SetAttribute("spell", nil)
+                        b:SetAttribute("macrotext", nil)
+                    elseif d.actionHouse then
+                        b:SetAttribute("type", d.actionHouse.returnTrip and "returnhome" or "teleporthome")
+                        b:SetAttribute("spell", nil)
+                        b:SetAttribute("toy", nil)
                         b:SetAttribute("macrotext", nil)
                     else
                         b:SetAttribute("type", "macro")
@@ -1454,7 +1535,7 @@ do
                 tip:SetPoint("TOP", owner, "BOTTOM", 0, -6)
             end
         end
-        tip:Show()
+        EllesmereUI.ShowTooltipFrame(tip)
     end
 
     function ns.Tip_Hide(ownerFrame)
@@ -1467,7 +1548,7 @@ do
         interactive = false
         tip:EnableMouse(false)
         tip:EnableMouseWheel(false)
-        tip:Hide()
+        EllesmereUI.HideTooltipFrame(tip)
     end
 
     -- Owner OnLeave hook: an interactive tip defers to its own keep-alive poll (so the
@@ -1806,16 +1887,33 @@ local function ApplyThemeToHost(host, theme, texKey, showBorder)
         host._edbBgAtlas:SetAlpha(0)
         host._edbBgOverlay:SetAlpha(0)
         local c = theme.modernColor or {}
+        local r, g, b, a = c.r or 0.067, c.g or 0.067, c.b or 0.067, c.a or 0.95
+        -- The Modern background's Gradient (theme.modernGradientEnabled /
+        -- modernGradientDir / modernGradientColor, off by default): from the
+        -- Modern color to the Gradient color at the bar's opacity, through
+        -- EllesmereUI.Gradient (the flat color otherwise). The only painter
+        -- of both textures besides their creation.
+        local G, gdir, er, eg, eb = EllesmereUI.Gradient, nil, nil, nil, nil
+        if theme.modernGradientEnabled then
+            local gc = theme.modernGradientColor
+            gdir = theme.modernGradientDir == "VERTICAL" and "VERTICAL" or "HORIZONTAL"
+            er, eg, eb = gc and gc.r or 0.20, gc and gc.g or 0.20, gc and gc.b or 0.80
+        end
         if texPath then
             -- Tinted by the Modern color; its alpha rides the vertex tint
             -- so Bar Opacity keeps working.
             host._edbBarTex:SetTexture(texPath)
-            host._edbBarTex:SetVertexColor(c.r or 0.067, c.g or 0.067, c.b or 0.067, c.a or 0.95)
-            host._edbBarTex:SetAlpha(c.a or 0.95)
+            if gdir then
+                G.Repaint(host._edbBarTex, gdir, r, g, b, a, er, eg, eb, a)
+            else
+                G.Forget(host._edbBarTex)
+                host._edbBarTex:SetVertexColor(r, g, b, a)
+            end
+            host._edbBarTex:SetAlpha(a)
             host._edbModernBg:SetAlpha(0)
         else
             host._edbBarTex:SetAlpha(0)
-            host._edbModernBg:SetColorTexture(c.r or 0.067, c.g or 0.067, c.b or 0.067, c.a or 0.95)
+            G.Solid(host._edbModernBg, gdir, r, g, b, a, er, eg, eb, a)
             host._edbModernBg:SetAlpha(1)
         end
         op = c.a
@@ -1836,18 +1934,142 @@ local function ApplyThemeToHost(host, theme, texKey, showBorder)
     -- is baked into the strip textures, frame alpha multiplies on top.
     -- SetAlpha is combat-legal even on implicitly protected bars. Off
     -- (cfg.hideBorder == true) zeros it rather than Hide(), same reason.
+    -- A bar with a Border Style of its own (ns.ApplyBarBorderStyle) fades
+    -- that border instead and keeps the outline at 0.
+    local bop = showBorder == false and 0 or op
+    host._edbBorderOp = bop
+    local styled = host._edbStyled and host._edbStyleBorder
     if host._edbBorder then
-        if showBorder == false then
-            host._edbBorder:SetAlpha(0)
-        else
-            host._edbBorder:SetAlpha(op)
-        end
+        host._edbBorder:SetAlpha(styled and 0 or bop)
     end
+    if styled then styled:SetAlpha(bop) end
 end
 
 -- Exposed so the options preview strip renders the exact same recipe.
 function ns.MakePreviewBackdrop(host, themeCfg, showBorder)
     ApplyThemeToHost(host, themeCfg, nil, showBorder)
+end
+
+-- Border Style (a bar's borderTexture, borderSize, borderSizePx and
+-- borderColor; all unset = the 1 px black outline at 0.8 the bar has always
+-- had, drawn as before and nothing else runs). Any of them set draws the
+-- border through EllesmereUI.ApplyBorderStyle on a frame of ours over the bar
+-- (host._edbStyleBorder, made on first use, never shown or hidden through the
+-- bar, which can be implicitly protected), with the "databars" registry rows;
+-- the outline stays at alpha 0 and Bar Opacity and Hide Border fade the new
+-- border as they fade the outline (ApplyThemeToHost, which runs first). A
+-- flip between the two, or a new style, takes the rounding off first, so
+-- RoundBarHost seats it again on the border now drawn. Every theme pass
+-- calls it between ApplyThemeToHost and RoundBarHost.
+local function BarBorderStyled(cfg)
+    return cfg.borderTexture ~= nil or cfg.borderSize ~= nil or cfg.borderColor ~= nil
+end
+ns.BarBorderStyled = BarBorderStyled
+
+function ns.ApplyBarBorderStyle(host, cfg)
+    local styled = cfg and BarBorderStyled(cfg)
+    local tex = styled and (cfg.borderTexture or "solid") or nil
+    if host._edbStyleKey ~= tex then
+        host._edbStyleKey = tex
+        if host._edbRoundOn then
+            host._edbRoundOn = nil
+            EllesmereUI.RoundCorners(host, 0)
+        end
+    end
+    local sb = host._edbStyleBorder
+    if not styled then
+        if host._edbStyled then
+            host._edbStyled = nil
+            EllesmereUI.ApplyBorderStyle(sb, 0, 0, 0, 0, 0, "solid")
+            if host._edbBorder then host._edbBorder:SetAlpha(host._edbBorderOp or 1) end
+        end
+        return
+    end
+    if not sb then
+        sb = CreateFrame("Frame", nil, host)
+        sb:SetAllPoints(host)
+        sb:EnableMouse(false)
+        host._edbStyleBorder = sb
+    end
+    sb:SetFrameLevel(host:GetFrameLevel() + 1)
+    local size = cfg.borderSize or 1
+    local px = size > 0 and EllesmereUI.BorderPx(cfg.borderSizePx, size, tex) or nil
+    local c = cfg.borderColor
+    local a = c and c.a
+    if a == nil then a = 0.8 end
+    EllesmereUI.ApplyBorderStyle(sb, size, c and c.r or 0, c and c.g or 0, c and c.b or 0, a,
+        tex, nil, nil, nil, nil, "databars", size, nil, px)
+    host._edbStyled = true
+    if host._edbBorder then host._edbBorder:SetAlpha(0) end
+    sb:SetAlpha(host._edbBorderOp or 1)
+end
+
+-- Corner Radius (a bar's borderCornerRadius, 0 to 16; unset = square): the
+-- background stack (art, dim, Modern color, Bar Texture) rounds inside the
+-- bar's outline, which is drawn round (EllesmereUI.RoundCorners, Solid; it
+-- fades with Bar Opacity as the outline does; under Hide Border the
+-- background rounds to the bar's edge with no ring). A Border Style of the
+-- bar's own rounds in that style on its frame (Solid, Glow, Shadow; any other
+-- style leaves the bar square). Only those four textures
+-- are the body: roots stay empty, so the blocks (and their secure buttons)
+-- are never walked. Textures and masks only, so it is combat-legal on an
+-- implicitly protected bar. The live bar and the options preview strip take
+-- it after their theme pass; the opts table is kept on the host and refilled.
+-- Unset: one field read. On ns.
+function ns.RoundBarHost(host, cfg)
+    local radius = cfg and cfg.borderCornerRadius
+    if not (radius and radius > 0) then
+        if host._edbRoundOn then
+            host._edbRoundOn = nil
+            EllesmereUI.RoundCorners(host, 0)
+        end
+        return
+    end
+    local opts = host._edbRoundOpts
+    if not opts then
+        opts = { roots = {}, textures = {} }
+        host._edbRoundOpts = opts
+    end
+    local t = opts.textures
+    t[1], t[2], t[3], t[4] = host._edbBgAtlas, host._edbBgOverlay, host._edbModernBg, host._edbBarTex
+    -- Hide Border (or a Border Size of 0): the background reaches the bar's
+    -- edge, as it does square. A Border Style of the bar's own rounds on its
+    -- frame, in its style (one that does not round leaves the bar square).
+    local shown = cfg.hideBorder ~= true
+    if host._edbStyled then
+        shown = shown and (cfg.borderSize or 1) > 0
+        opts.border = shown and host._edbStyleBorder or nil
+        opts.style = shown and host._edbStyleKey or nil
+    else
+        opts.border = shown and host or nil
+        opts.style = nil
+    end
+    host._edbRoundOn = true
+    EllesmereUI.RoundCorners(host, radius, opts)
+end
+
+-- A block background's Corner Radius (the block's bgCornerRadius, 0 to 16;
+-- unset = square): the background texture and the hover tint round (no
+-- border of their own). A slot whose background is off or square loses it.
+-- The engine caps the radius by the slot's size at the call, so ApplyLayout
+-- calls this again once it sizes a rounded slot. Unset: one field read.
+local function RoundBlockBg(slot, blockCfg)
+    local radius = blockCfg.bg and blockCfg.bgCornerRadius
+    if not (radius and radius > 0) then
+        if slot._edbRoundOn then
+            slot._edbRoundOn = nil
+            EllesmereUI.RoundCorners(slot, 0)
+        end
+        return
+    end
+    local opts = slot._edbRoundOpts
+    if not opts then
+        opts = { roots = {}, textures = {} }
+        slot._edbRoundOpts = opts
+    end
+    opts.textures[1], opts.textures[2] = slot._edbBg, slot._edbHover
+    slot._edbRoundOn = true
+    EllesmereUI.RoundCorners(slot, radius, opts)
 end
 
 -------------------------------------------------------------------------------
@@ -1993,10 +2215,12 @@ local function EnsureSlot(rec, blockCfg)
     if not slot then
         slot = CreateFrame("Frame", nil, rec.bar)
         slot:SetSize(10, 10)
+        rec.slots[blockCfg.id] = slot
+    end
+    if not slot._edbContent then
         local content = CreateFrame("Frame", nil, slot)
         content:SetSize(10, 10)
         slot._edbContent = content
-        rec.slots[blockCfg.id] = slot
     end
     return slot
 end
@@ -2009,7 +2233,16 @@ local function ApplyBlockDecor(slot, blockCfg, barCfg)
             slot._edbBg:SetAllPoints(slot)
         end
         local c = blockCfg.bg
-        slot._edbBg:SetColorTexture(c.r or 0, c.g or 0, c.b or 0, c.a or 0.5)
+        local a = c.a or 0.5
+        -- Its Gradient (blockCfg.bgGradientEnabled / bgGradientDir /
+        -- bgGradientColor, off by default): to the Gradient color at the
+        -- background's opacity, through EllesmereUI.Gradient (flat otherwise).
+        local gdir, gc = nil, nil
+        if blockCfg.bgGradientEnabled then
+            gdir, gc = (blockCfg.bgGradientDir == "VERTICAL" and "VERTICAL" or "HORIZONTAL"), blockCfg.bgGradientColor
+        end
+        EllesmereUI.Gradient.Solid(slot._edbBg, gdir, c.r or 0, c.g or 0, c.b or 0, a,
+            gc and gc.r or 0.20, gc and gc.g or 0.20, gc and gc.b or 0.80, a)
         slot._edbBg:Show()
     elseif slot._edbBg then
         slot._edbBg:Hide()
@@ -2033,6 +2266,9 @@ local function ApplyBlockDecor(slot, blockCfg, barCfg)
         slot:SetScript("OnEnter", nil)
         slot:SetScript("OnLeave", nil)
     end
+    -- The background's Corner Radius, after the hover tint exists (one field
+    -- read while unset).
+    if slot._edbRoundOn or blockCfg.bgCornerRadius then RoundBlockBg(slot, blockCfg) end
 end
 
 local function AnchorContent(slot, blockCfg, vertical, barCfg)
@@ -2159,12 +2395,21 @@ ApplyLayout = function(id)
             -- beside it, so segments are not guaranteed contiguous.
             local at = EDGE_PAD + (seg.at or 0)
             slot:ClearAllPoints()
+            local sw, sh
             if vertical then
-                slot:SetSize(max(1, rec.bar:GetWidth()), px)
+                sw, sh = max(1, rec.bar:GetWidth()), px
+                slot:SetSize(sw, sh)
                 slot:SetPoint("TOP", rec.bar, "TOP", 0, -at)
             else
-                slot:SetSize(px, max(1, rec.bar:GetHeight()))
+                sw, sh = px, max(1, rec.bar:GetHeight())
+                slot:SetSize(sw, sh)
                 slot:SetPoint("LEFT", rec.bar, "LEFT", at, 0)
+            end
+            -- A rounded block background was fitted at the size the slot had
+            -- (10 x 10 when new): fit it again at a new size.
+            if slot._edbRoundOn and (slot._edbRoundW ~= sw or slot._edbRoundH ~= sh) then
+                slot._edbRoundW, slot._edbRoundH = sw, sh
+                RoundBlockBg(slot, seg.block)
             end
             -- Respect the visibility engine's content gate: a layout pass on
             -- a visibility-hidden bar must not resurrect click-catchers.
@@ -2287,7 +2532,11 @@ function ns.ApplyBar(id)
     end
 
     ApplyBarPosition(id)
+    -- Back onto its unlock anchor (nil until the unlock core is built).
+    if EllesmereUI.ReapplyUnlockAnchor then EllesmereUI.ReapplyUnlockAnchor("EDB_" .. id) end
     ApplyThemeToHost(rec.bar, cfg.theme, cfg.barTexture, not cfg.hideBorder)
+    ns.ApplyBarBorderStyle(rec.bar, cfg)
+    ns.RoundBarHost(rec.bar, cfg)
 
     -- Reconcile block instances against cfg.blocks
     local want = {}
@@ -2302,7 +2551,18 @@ function ns.ApplyBar(id)
             rec.insts[blockId] = nil
             rec.assigned[blockId] = nil
             local slot = rec.slots[blockId]
-            if slot then slot:Hide() end
+            if slot then
+                slot:Hide()
+                -- The block's frames stay parented to its content, and Destroy
+                -- only hides it; a later block with this id (another type, or a
+                -- profile switch) would show them again. Retire it so EnsureSlot
+                -- builds a fresh one.
+                local content = slot._edbContent
+                if content and not (InCombatLockdown() and content:IsProtected()) then
+                    content:Hide()
+                    slot._edbContent = nil
+                end
+            end
         end
     end
     for blockId, slot in pairs(rec.slots) do
@@ -2346,6 +2606,12 @@ function ns.ApplyBar(id)
 
     ns.RequestLayout(id)
     if AfterBarStateChange then AfterBarStateChange() end
+    -- Enabled after registration: getFrame was nil, so install the unlock hooks
+    -- and bring held followers to the bar.
+    if wasDisabled and ns._edbUnlockRegistered then
+        ns.RegisterAllUnlockElements()
+        if EllesmereUI.PropagateAnchorChain then EllesmereUI.PropagateAnchorChain("EDB_" .. id) end
+    end
 end
 
 -- Theme-only fast path (live slider / swatch feedback).
@@ -2354,6 +2620,8 @@ function ns.ApplyTheme(id)
     local cfg = ns.GetBar(id)
     if not (rec and rec.bar and cfg) then return end
     ApplyThemeToHost(rec.bar, cfg.theme, cfg.barTexture, not cfg.hideBorder)
+    ns.ApplyBarBorderStyle(rec.bar, cfg)
+    ns.RoundBarHost(rec.bar, cfg)
 end
 
 function ns.GetLiveAutoLength(barId, blockId)
@@ -2644,13 +2912,17 @@ local dispRuntime = {}
 do
     local dispFrame
 
-    local function AnyFullBar()
+    -- Full-length and edge-snapped bars are placed from UIParent's size.
+    local function FollowsScreen(cfg)
+        return cfg.lengthMode == "full" or (cfg.snapEdge and cfg.snapEdge ~= "none")
+    end
+
+    local function AnyScreenBar()
         local profile = ns.GetProfile()
         if not profile then return false end
         local bars = profile.bars
         for i = 1, #bars do
-            if not ns.VisIsNever(bars[i])
-               and bars[i].lengthMode == "full" then
+            if not ns.VisIsNever(bars[i]) and FollowsScreen(bars[i]) then
                 return true
             end
         end
@@ -2663,22 +2935,38 @@ do
         ns.WipeFitCache()
         local bars = profile.bars
         for i = 1, #bars do
-            if bars[i].lengthMode == "full" then
+            if FollowsScreen(bars[i]) then
                 ns.ApplyBar(bars[i].id)
             end
         end
     end
 
+    -- UIParent:SetScale (login, scale slider) fires no event: follow its size too.
+    -- The two events and the size change all land in one pass on the next frame.
+    local sizeQueued
+    local function FlushSized()
+        sizeQueued = false
+        OnDispEvent()
+    end
+    local function OnUIParentSized()
+        if sizeQueued then return end
+        sizeQueued = true
+        C_Timer.After(0, FlushSized)
+    end
+
     function dispRuntime.UpdateEventRegistration()
-        if AnyFullBar() then
+        if AnyScreenBar() then
             if not dispFrame then
-                dispFrame = CreateFrame("Frame")
-                dispFrame:SetScript("OnEvent", OnDispEvent)
+                dispFrame = CreateFrame("Frame", nil, UIParent)
+                dispFrame:SetAllPoints(UIParent)
+                dispFrame:SetScript("OnEvent", OnUIParentSized)
             end
             dispFrame:RegisterEvent("DISPLAY_SIZE_CHANGED")
             dispFrame:RegisterEvent("UI_SCALE_CHANGED")
+            dispFrame:SetScript("OnSizeChanged", OnUIParentSized)
         elseif dispFrame then
             dispFrame:UnregisterAllEvents()
+            dispFrame:SetScript("OnSizeChanged", nil)
         end
     end
 end
@@ -2703,6 +2991,15 @@ local function MakeBarElement(barId, orderIdx)
     local cfgNow = cfgOf()
     local label = "DataBar " .. barId
     if cfgNow and cfgNow.name then label = cfgNow.name end
+    -- Unlock resize: ApplyBar moved the bar to its stored spot, so return it to
+    -- the mover. Snapped and anchored bars keep their edge or link.
+    local function holdAtMover(cfg)
+        if cfg.snapEdge and cfg.snapEdge ~= "none" then return end
+        local key = "EDB_" .. barId
+        if EllesmereUI._unlockActive and not EllesmereUI.IsUnlockAnchored(key) then
+            EllesmereUI.RepositionBarToMover(key)
+        end
+    end
     return EllesmereUI.MakeUnlockElement({
         key      = "EDB_" .. barId,
         label    = label,
@@ -2730,11 +3027,14 @@ local function MakeBarElement(barId, orderIdx)
         savePos  = function(_, pt, rpt, x, y)
             local cfg = cfgOf()
             if not cfg then return end
+            local sp = cfg.savedPos
+            local moved = not (sp and sp.point == pt and (sp.relPoint or sp.point) == rpt
+                and sp.x == x and sp.y == y)
             cfg.savedPos = { point = pt, relPoint = rpt, x = x, y = y }
-            -- Any manual move un-snaps the bar: it is no longer flush to
-            -- the edge, so the setting reverting to None reflects reality
-            -- (and applyPos would otherwise fight the drag).
-            if cfg.snapEdge and cfg.snapEdge ~= "none" then
+            -- A real move un-snaps the bar: it is no longer flush to the edge,
+            -- so the setting reverting to None reflects reality (and applyPos
+            -- would otherwise fight the drag). A Cancel restores the same spot.
+            if moved and cfg.snapEdge and cfg.snapEdge ~= "none" then
                 cfg.snapEdge = "none"
             end
         end,
@@ -2768,6 +3068,7 @@ local function MakeBarElement(barId, orderIdx)
                 cfg.length = w
             end
             ns.ApplyBar(barId)
+            holdAtMover(cfg)
         end,
         setHeight = function(_, h)
             local cfg = cfgOf()
@@ -2781,6 +3082,7 @@ local function MakeBarElement(barId, orderIdx)
                 cfg.thickness = h
             end
             ns.ApplyBar(barId)
+            holdAtMover(cfg)
         end,
         isHidden = function()
             return cfgOf() == nil
@@ -2804,6 +3106,7 @@ function ns.RegisterAllUnlockElements()
     if #elements > 0 then
         EllesmereUI:RegisterUnlockElements(elements, "EllesmereUIDataBars")
     end
+    ns._edbUnlockRegistered = true
 end
 
 -------------------------------------------------------------------------------

@@ -202,11 +202,10 @@ local FOLDER_BLACKLIST = {
     EllesmereUIForeverEssentials = true,
     -- Each action menu picks its own specs (Assign to Spec) instead.
     EllesmereUIQuickdraw         = true,
-    -- A per-character store outside the profiles; each assignment picks its
-    -- own spec (Assign For) instead.
-    EllesmereUILoadoutManager    = true,
     -- Its settings are look and search filters, not spec choices.
     EllesmereUIGroupFinder       = true,
+    -- Its settings live in a store of its own outside the profiles.
+    EllesmereUISimpleLootCouncil = true,
     -- Minimap + Chat + CooldownManager ARE override-eligible; their
     -- spell/engine-coupled settings are excluded per-path via
     -- SETTING_BLACKLIST below (CDM spell data itself lives OUTSIDE the profile
@@ -497,6 +496,9 @@ end
 -- reload). CDM excludes spell-coupled subtrees (per-spell tiers, active states)
 -- and stores owned by the unlock LAYER system (positions, grow).
 local SETTING_BLACKLIST = {
+    EllesmereUIUnitFrames = {
+        restedIndicator = true, -- the Rested Indicator's per-profile settings: one look for every spec
+    },
     EllesmereUIChat = {
         showFriends = true, showDurability = true, showCopy = true,
         showPortals = true, showVoice = true, showSettings = true,
@@ -521,6 +523,10 @@ local SETTING_BLACKLIST = {
         bm2           = true,   -- buff-manager v2 layer territory
         dmDebuff      = true,   -- debuff-manager layer territory
         partyFrameStyle = true, -- reload-gated Party page Frame Style (latched at load, like the Style flags)
+    },
+    EllesmereUINameplates = {
+        nameplateSize = true, -- reload-gated Blizzard Nameplate Size (the game reads its CVar at load)
+        showFriendlyPets = true, -- its pet and minion CVars are written by the toggle's click alone (ns.ApplyPetCVars)
     },
 }
 
@@ -566,6 +572,12 @@ local function EnsureVisLaneBlacklist()
     _visLanesDone = true
 end
 
+-- Segments excluded in every folder: bookkeeping the panel keeps inside a
+-- module's own data, never a setting. The Appearance themes' banks of each
+-- look (_themeBank, EUI_Appearance_Themes.lua) and the Style page's per-look
+-- slots (_styleSlots) are written by a theme or Style switch, never per spec.
+local SETTING_BLACKLIST_ALL = { _themeBank = true, _styleSlots = true }
+
 -- The one predicate every capture/apply/prune gate uses: folder-blacklisted
 -- OR setting-blacklisted. Enforced in BOTH directions plus prune.
 local function BlacklistedFKey(fkey)
@@ -573,10 +585,12 @@ local function BlacklistedFKey(fkey)
     local folder, path = SplitFKey(fkey)
     if not folder then return false end
     if FOLDER_BLACKLIST[folder] then return true end
+    if not path then return false end
     local set = SETTING_BLACKLIST[folder]
-    if not set or not path then return false end
+    -- Every SETTING_BLACKLIST_ALL segment starts with "_".
+    if not set and not path:find("_", 1, true) then return false end
     for seg in path:gmatch("[^\30]+") do
-        if set[seg] then return true end
+        if SETTING_BLACKLIST_ALL[seg] or (set and set[seg]) then return true end
     end
     return false
 end
@@ -840,7 +854,7 @@ end
 -- fails leaves it set, and the files behind it return at their first lines.
 local _, EUI_NS = ...
 EUI_NS = EUI_NS.__euiCoreNS or EUI_NS  -- standalone builds: the core's own table (EllesmereUI.lua)
-EUI_NS._soInternals = {
+EUI_NS.NewInternals(EUI_NS, "_soInternals", {
     ACCENT_B = ACCENT_B, ACCENT_G = ACCENT_G, ACCENT_R = ACCENT_R,
     BlacklistedFKey = BlacklistedFKey, CLASS_COORDS = CLASS_COORDS, CLASS_ORDER = CLASS_ORDER,
     ConflictSpec = ConflictSpec, CurrentSpecID = CurrentSpecID, DBFor = DBFor,
@@ -864,15 +878,7 @@ EUI_NS._soInternals = {
     activeSpecSetters = {}, watchResyncSetters = {}, exitGroupEditSetters = {},
     sweepSetters = {}, teardownSetters = {}, panelShownSetters = {},
     enterDefaultViewSetters = {}, updateIndicatorSetters = {}, refreshCardsSetters = {},
-    broken = false,
-}
--- A read of a name this table lacks fails where it happens (a part file's
--- re-import, the loop below), not later as a nil upvalue inside a function.
-setmetatable(EUI_NS._soInternals, { __index = function(_, k)
-    error("EUI_NS._soInternals has no entry " .. tostring(k), 2)
-end })
--- Set<Name> hands a new value to every copy registered in <name>Setters.
-for setter, listName in pairs({
+}, {
     SetEditGroup = "editGroupSetters", SetDefaultView = "defaultViewSetters",
     SetEnterSnap = "enterSnapSetters", SetCombatFolders = "combatFoldersSetters",
     SetInTransition = "inTransitionSetters", SetActiveSpec = "activeSpecSetters",
@@ -881,10 +887,5 @@ for setter, listName in pairs({
     SetTeardownEditSession = "teardownSetters", SetPanelShown = "panelShownSetters",
     SetEnterDefaultView = "enterDefaultViewSetters",
     SetUpdateIndicator = "updateIndicatorSetters", SetRefreshCardsPopup = "refreshCardsSetters",
-}) do
-    local list = EUI_NS._soInternals[listName]
-    EUI_NS._soInternals[setter] = function(v)
-        for i = 1, #list do list[i](v) end
-    end
-end
+}, "EUI_NS")
 SetCombatFolders = EUI_NS._soInternals.SetCombatFolders

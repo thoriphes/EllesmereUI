@@ -1,9 +1,16 @@
 # Contributing to EllesmereUI
 
-**FEATURE REQUESTS FREEZE HAS BEEN LIFTED, BUT DUE TO THE SIZE OF EUI, FEATURE**
-**REQUESTS MAY OR MAY NOT BE MERGED DEPENDING ON SEVERAL FACTORS LIKE % OF PLAYERS**
-**THAT WOULD USE IT, POTENTIAL MAINTENANCE, CODE SIZE, AND MORE. IF YOU WANT TO**
-**BUILD A FEATURE I GENERALLY SUGGEST DMING ME ON DISCORD FIRST @ ELLESMERE**
+Bug reports and feature requests now live on the website, and contributors
+pick them up there: the [Bug Tracker](https://ellesmereui.com/bugs) and
+[Feature Requests](https://ellesmereui.com/features). Claim what you work on
+so nobody doubles up, link your pull request, and the site follows it to the
+release with your name on it. A feature request gets a review before you
+build, because not every feature fits EllesmereUI. The
+[Contributor Guide](https://ellesmereui.com/spotlight-contributing) shows how
+it all works, step by step.
+
+To become a contributor, sign in on the website with Discord, then DM me on
+Discord (`@ellesmere`) to request contributor access.
 
 Thanks for wanting to contribute! Pull requests are welcome. This document
 explains how PRs are reviewed and the hard rules the codebase lives by, so
@@ -47,12 +54,21 @@ will make changes to it myself.
    architecture of reskinning Blizzards chat and the dangerous taint risks
    involved in that.
 
-5. **Midnight only.** EllesmereUI targets WoW Midnight 12.1+ exclusively.
-   There is one codebase and one client, so do not add version gates or
-   compatibility branches for older builds, and do not reference APIs or
-   CVars that Midnight replaced. Aura displays go through
-   `EllesmereUI.AuraKit` and the container system rather than the pre-12.1
-   aura APIs.
+5. **Midnight and WoW Forever.** EllesmereUI runs on two clients from one
+   codebase: retail Midnight 12.1+ and WoW Forever, which runs the same 12.1
+   engine with vanilla content. Do not add version gates or compatibility
+   branches for older builds, and do not reference APIs or CVars that
+   Midnight replaced. Aura displays go through `EllesmereUI.AuraKit` and the
+   container system rather than the pre-12.1 aura APIs.
+   - A change for one client must not affect the other: WoW Forever work
+     changes nothing on retail, and retail work must not break WoW Forever.
+     Most changes apply to both, so say in the PR which clients you tested.
+   - Gate content that vanilla lacks with `EllesmereUI.IS_FOREVER`, and keep
+     such gates rare.
+   - WoW Forever lacks the legacy global spec and item functions
+     (`GetSpecialization`, `GetItemInfo` and the rest): use the `C_` forms
+     (`C_SpecializationInfo.*`, `C_Item.*`). CI's guardrails check flags
+     them.
 
 ## Code style
 
@@ -77,6 +93,10 @@ will make changes to it myself.
 - Screenshots (before/after) for anything visual.
 - Fill in the PR template checklist honestly - "not applicable" is a fine
   answer, silence is not.
+- Leave test files and tooling scripts out of your PR. Of `.tools` only what
+  CI runs is tracked (`guardrails.py` with its own test, and
+  `extract-locale-keys.sh`): everything else there is the maintainer's local
+  tooling. Say how you tested in the PR description instead.
 
 ## AI coding rules
 

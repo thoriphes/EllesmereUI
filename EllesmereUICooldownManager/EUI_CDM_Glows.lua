@@ -13,7 +13,7 @@ if not I or I.broken then return end
 I.broken = true
 
 local CDM_SHAPES, ECME, EffectiveBarAlpha, FC = I.CDM_SHAPES, I.ECME, I.EffectiveBarAlpha, I.FC
-local _ecmeFC, _getFD, BuildAvailableSpellPool = I._ecmeFC, I._getFD, I.BuildAvailableSpellPool
+local _ecmeFC, _getFD = I._ecmeFC, I._getFD
 local ResolveInfoSpellID = I.ResolveInfoSpellID
 
 local StartNativeGlow, StopNativeGlow
@@ -301,7 +301,7 @@ StartNativeGlow = function(overlay, style, cr, cg, cb, opts)
     -- Glows already lit at the very first enable of a session have no record
     -- until their own next edge; the option setter re-issues the bar and buff
     -- glows right away and everything is exact from the next login.
-    -- Stored verbatim, pre-defaulting, so a nil colour stays nil. The owner and
+    -- Stored verbatim, pre-defaulting, so a nil color stays nil. The owner and
     -- its resolved spellID ride along so the replay can tell a record that is
     -- still current from one whose pooled icon has since been handed a
     -- different spell (fc.spellID is our cached plain identity, never secret).
@@ -362,7 +362,7 @@ StartNativeGlow = function(overlay, style, cr, cg, cb, opts)
             -- below the stack threshold. The overlay is SetAllPoints on the icon,
             -- so anchoring there is identical geometry; ungated callers keep the
             -- icon parenting they have always had.
-            anchorFrame = (opts and opts.maskWith) and overlay or nil,
+            anchorFrame = (opts and (opts.maskWith or opts.maskWith3)) and overlay or nil,
         })
     elseif entry.procedural then
         -- Pixel Glow params. Pandemic glow and the buff ticker pass explicit opts; per-button
@@ -432,16 +432,24 @@ StartNativeGlow = function(overlay, style, cr, cg, cb, opts)
     if opts and opts.maskWith and _G_Glows.ApplyMaskWith then
         _G_Glows.ApplyMaskWith(overlay, opts.maskWith)
     end
-    -- Second gate mask (two-gate threshold glows). ApplyMaskWith dedupes on one
-    -- key per region, so a second mask needs a key of its own and cannot go
-    -- through the core helper. Data rather than a callback, so the combat replay
-    -- below re-binds it on the textures that replay creates fresh.
+    -- Further gate masks (the second stack gate; the Bar Glow health gate).
+    -- ApplyMaskWith dedupes on one key per region, so each needs a key of its
+    -- own and cannot go through the core helper. Data rather than a callback,
+    -- so the combat replay below re-binds them on the textures that replay
+    -- creates fresh.
     local mask2 = opts and opts.maskWith2
-    if mask2 then
+    local mask3 = opts and opts.maskWith3
+    if mask2 or mask3 then
         for _, r in ipairs({ overlay:GetRegions() }) do
-            if r.AddMaskTexture and r._euiTGMask2 ~= mask2 then
-                r._euiTGMask2 = mask2
-                r:AddMaskTexture(mask2)
+            if r.AddMaskTexture then
+                if mask2 and r._euiTGMask2 ~= mask2 then
+                    r._euiTGMask2 = mask2
+                    r:AddMaskTexture(mask2)
+                end
+                if mask3 and r._euiTGMask3 ~= mask3 then
+                    r._euiTGMask3 = mask3
+                    r:AddMaskTexture(mask3)
+                end
             end
         end
     end
@@ -605,10 +613,6 @@ local function IconShownAlpha(fc, barData)
 end
 ns.IconShownAlpha = IconShownAlpha
 
--- Expose our CDM bar frames so the glow system can reference them
-ns.GetCDMBarFrame = function(barKey)
-    return cdmBarFrames[barKey]
-end
 -- Global accessor for cross-addon frame lookups
 _G._ECME_GetBarFrame = function(barKey)
     return cdmBarFrames[barKey]
@@ -621,13 +625,6 @@ end
 -- Global accessor: get the current spec key string (e.g. "250"), or nil if the spec API isn't ready yet.
 _G._ECME_GetCurrentSpecKey = function()
     return ns.GetActiveSpecKey()
-end
--- Global accessor: set of all spellIDs in the user's CDM viewer (all categories, displayed + known). Profile import uses it to filter out spells the importing user does not have.
-_G._ECME_GetCDMSpellSet = function()
-    return BuildAvailableSpellPool()
-end
-ns.GetCDMBarIcons = function(barKey)
-    return cdmBarIcons[barKey]
 end
 
 -------------------------------------------------------------------------------
@@ -777,7 +774,20 @@ local function ShowProcGlow(icon, cr, cg, cb)
     local isCustomShape = shapeName and shapeName ~= "none" and shapeName ~= "cropped"
     local style = isCustomShape and 2 or PROC_GLOW_STYLE
     local sid = fc and fc.spellID
-    if sid then
+    if sid and icon._isCustomSpellFrame and not icon._isCustomBuffFrame then
+        -- A custom spell keeps its glow choices in its Custom Active State entry
+        -- (the custom spell menu's store, keyed by the typed ID), as its other
+        -- glows do: Proc Glow there, and the one Glow Effect Color.
+        local cas = ns.GetEffectiveCustomActiveState and ns.GetEffectiveCustomActiveState(sid)
+        if cas then
+            if not isCustomShape then
+                if cas.procGlow == 0 then return end
+                if cas.procGlow and cas.procGlow > 0 then style = cas.procGlow end
+            end
+            local ur, ug, ub = ResolveGlowColor(cas)
+            if ur then cr, cg, cb = ur, ug, ub end
+        end
+    elseif sid then
         local bk = fc and fc.barKey
         local sd = bk and ns.GetBarSpellData(bk)
         -- Shared resolver: matches the stored key against the frame's FULL identity set
@@ -908,5 +918,7 @@ InstallProcGlowHooks()
 I.barDataByKey, I.cdmBarFrames, I.cdmBarIcons = barDataByKey, cdmBarFrames, cdmBarIcons
 I.IconShownAlpha, I.InstallProcGlowHooks = IconShownAlpha, InstallProcGlowHooks
 I.OnProcGlowEvent, I.ShowProcGlow = OnProcGlowEvent, ShowProcGlow
+-- For the custom spell proc listener (EUI_CDM_HookPresetFrames.lua, another chain).
+ns.CdmShowProcGlow, ns.CdmStopProcGlow = ShowProcGlow, StopProcGlow
 I.StartNativeGlow, I.StopNativeGlow = StartNativeGlow, StopNativeGlow
 I.broken = false

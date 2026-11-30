@@ -10,16 +10,17 @@ if not EllesmereUI._ModuleNS["EllesmereUIForeverEssentials"] then return end  --
 -------------------------------------------------------------------------------
 --  NAME FORMAT: one place for every Name Format in the suite, as two checkbox
 --  dropdowns over the same module rows: a box shows that part of the name, so
---  First Name alone = first names, Last Name alone = last names, both = First
---  and Last. A name always shows, so a row's last checked box stays checked.
---  Each row is a WRITE-THROUGH MIRROR, as on Global Settings > Textures: it
+--  First Name alone = first names, Last Name alone = last names, both = Full
+--  Name. A name always shows, so a row's last checked box stays checked.
+--  Each row is a WRITE-THROUGH MIRROR, as on the Appearance texture cards: it
 --  reads and writes the module's OWN keys and calls the module's own apply, so
 --  nothing is stored here and each module's page shows the same setting. A row
 --  over several keys (every unit frame text; raid and party) reads checked in
---  neither while they differ, and a click sets them all. A module that is off
---  has no row.
+--  neither while they differ, as does a module set to Abbreviated or a
+--  Character Count (its own page sets those), and a click sets them all. A
+--  module that is off has no row.
 -------------------------------------------------------------------------------
--- A saved Name Format as a row value ("full" = First and Last), and back (nil).
+-- A saved Name Format as a row value ("full" = Full Name), and back (nil).
 local function ModeOf(v) return (v == nil or v == "full") and "full" or v end
 local function Stored(v) return (v ~= "full") and v or nil end
 -- One value while every input agrees, "mixed" once two differ (nil: none yet).
@@ -28,7 +29,8 @@ local function Merge(acc, m)
     return "mixed"
 end
 
--- The rows in page order: { text, tooltip, get, set [, disabled, disabledTooltip] }.
+-- The rows in page order: { text, tooltip, get, set [, disabled, disabledTooltip
+-- (the name of the setting it needs, or the whole sentence with rawTooltip)] }.
 local function NameFormatSources()
     local list, MNS = {}, EllesmereUI.ModuleNS
 
@@ -39,8 +41,7 @@ local function NameFormatSources()
     local uf = MNS("EllesmereUIUnitFrames")
     local slots = uf and uf.db and uf.UF_NAME_FORMAT_SLOTS
     if slots then
-        local hasName = uf.UF_HAS_NAME
-        list[#list + 1] = { text = "Unit Frames", tooltip = "Every unit frame text that shows a name.",
+        list[#list + 1] = { text = "Unit Frames",
             get = function()
                 local p, shown, all = uf.db.profile, nil, nil
                 for i = 1, #slots do
@@ -48,8 +49,15 @@ local function NameFormatSources()
                     local s = p[e.unit]
                     if s and uf.GetUnitFrameSource(e.unit) == "eui" then
                         local m = ModeOf(s[e.format])
-                        all = Merge(all, m)
-                        if hasName[s[e.content]] and (not e.btb or s.bottomTextBar) then
+                        -- A power text without Custom never names, so it does
+                        -- not count toward the fallback either.
+                        if not e.power or s[e.content] == "custom" then all = Merge(all, m) end
+                        -- A power text shows while its position is set and, under a
+                        -- stock style, Hide Power Bar leaves it (ApplyPowerPercentText).
+                        local powerShown = not e.power or ((s[e.power] or "none") ~= "none"
+                            and not (uf.UF_Blizz() and uf.UF_IsMainSettings(s) and uf.UF_StockHidesPower(s)))
+                        if uf.UF_ContentShowsName(s[e.content], s[e.custom]) and (not e.btb or s.bottomTextBar)
+                           and powerShown then
                             shown = Merge(shown, m)
                         end
                     end
@@ -71,7 +79,7 @@ local function NameFormatSources()
     local rf = MNS("EllesmereUIRaidFrames")
     if rf and rf.db then
         local function partyOwn() return rf._IsPartySectionCustom("textDisplay") end
-        list[#list + 1] = { text = "Raid Frames", tooltip = "Raid and party frame names.",
+        list[#list + 1] = { text = "Raid & Party Frames",
             get = function()
                 local p = rf.db.profile
                 local m = ModeOf(p.nameFormat)
@@ -90,18 +98,26 @@ local function NameFormatSources()
             end }
     end
 
-    -- Nameplates: the enemy name and Target of Target slots (a pick sets every
-    -- slot's key, so a text moved later keeps it), then the friendly players.
+    -- Nameplates: the enemy name, Target of Target and Custom slots showing a name
+    -- or a target (a pick sets every slot's key, so a text moved later keeps it),
+    -- then the friendly players.
     local np = MNS("EllesmereUINameplates")
     if np and np.db then
         local slotKeys, formatKey = np.textSlotKeys, {}
         for _, slot in ipairs(slotKeys) do formatKey[slot] = slot .. "NameFormat" end
-        list[#list + 1] = { text = "Enemy Nameplates", tooltip = "Enemy nameplate names and their targets.",
+        list[#list + 1] = { text = "Enemy Player Nameplates",
             get = function()
                 local p, m = np.db.profile, nil
                 local nameSlot, totSlot = np.FindNameSlot(), np._npToTSlot
                 if nameSlot then m = ModeOf(p[formatKey[nameSlot]]) end
                 if totSlot then m = Merge(m, ModeOf(p[formatKey[totSlot]])) end
+                for i = 1, #slotKeys do
+                    local slot = slotKeys[i]
+                    local parsed = p[slot] == "custom" and np.NP_CustomParse(slot)
+                    if parsed and (parsed.has.name or parsed.has.target) then
+                        m = Merge(m, ModeOf(p[formatKey[slot]]))
+                    end
+                end
                 if not m then
                     for i = 1, #slotKeys do m = Merge(m, ModeOf(p[formatKey[slotKeys[i]]])) end
                 end
@@ -112,9 +128,9 @@ local function NameFormatSources()
                 for i = 1, #slotKeys do p[formatKey[slotKeys[i]]] = mode end
                 np.RefreshAllSettings()
             end }
-        list[#list + 1] = { text = "Friendly Nameplates", tooltip = "Friendly player nameplates, in both modes.",
+        list[#list + 1] = { text = "Friendly Player Nameplates",
             disabled = function() return np.db.profile.showFriendlyPlayers == false end,
-            disabledTooltip = "Show EUI Friendly Player Nameplates",
+            disabledTooltip = "Requires Friendly Nameplate Style set to Name Only or Nameplate", rawTooltip = true,
             get = function() return ModeOf(np.db.profile.friendlyNameFormat) end,
             set = function(v)
                 np.db.profile.friendlyNameFormat = Stored(v)
@@ -127,7 +143,6 @@ local function NameFormatSources()
     if dm and _G._EDM_DB then
         local DMCfg = dm.EDM.DB
         list[#list + 1] = { text = "Damage Meters",
-            tooltip = "Player names on the meter bars.",
             get = function() return ModeOf(DMCfg().nameFormat) end,
             set = function(v)
                 DMCfg().nameFormat = Stored(v)
@@ -138,7 +153,7 @@ local function NameFormatSources()
     -- The threat meter (this module; account-wide like its other settings).
     local TM = EllesmereUI._ThreatMeter
     list[#list + 1] = { text = "Threat Meter",
-        tooltip = "Player names on the threat meter, for all your characters.",
+        tooltip = "Applies to all your characters.",
         disabled = function() return not TM.Get("enabled") end, disabledTooltip = "Threat Meter",
         get = function() return ModeOf(TM.Get("nameFormat")) end,
         set = function(v)
@@ -154,27 +169,223 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
     local MT = EllesmereUI._MapTravel
     local BLANK = EllesmereUI.BlankRowCfg
     local y = yOffset
-    local _, h
+    local _, h, hdr
     parent._showRowDivider = true
 
-    _, h = W:SectionHeader(parent, "SPELL RANKS", y);  y = y - h
+    ---------------------------------------------------------------------------
+    --  GENERAL: Auto Uprank Spells on Bars | Classic Windows (the vanilla
+    --  spellbook and talent window as one checkbox dropdown), then Most
+    --  Valuable Quest Reward (EllesmereUIForeverEssentials_QuestRewards.lua) |
+    --  Gathering Skill in Tooltips (EllesmereUIForeverEssentials_GatherSkill.lua;
+    --  its cog: Skinning), then Auto Summon Pet | Favorites per
+    --  Character, then Show Solo Player Zones
+    --  (EllesmereUIForeverEssentials_LFGZones.lua). Every control reads and
+    --  writes its feature's own key and runs that feature's own apply.
+    ---------------------------------------------------------------------------
+    local QR, GS = EllesmereUI._QuestRewards, EllesmereUI._GatherSkill
+    _, h = W:SectionHeader(parent, "GENERAL", y);  y = y - h
 
-    _, h = W:DualRow(parent, y,
-        { type = "toggle", text = "Auto Uprank Spells",
-          tooltip = "Swaps new spell ranks onto your action bars.",
+    local CW_LABEL = "Classic Windows"
+    local cwItems = {
+        { key = "spellbook", label = "Classic Spellbook",
+          read = function() return CS.Get("enabled") end,
+          write = function(v)
+              CS.Cfg().enabled = v
+              CS.Apply()
+          end },
+        { key = "talents", label = "Classic Talents",
+          read = function() return CT.Get("enabled") end,
+          write = function(v)
+              CT.Cfg().enabled = v
+              CT.Apply()
+          end },
+    }
+    -- Global search sees row labels and tooltips only, so this row's entry,
+    -- registered before the row (the index keeps the first one), carries the
+    -- dropdown's names as search text; it is never shown.
+    if EllesmereUI._RegisterSearchEntry then
+        local words = {}
+        for i = 1, #cwItems do
+            local s = cwItems[i].label
+            words[#words + 1] = s
+            local loc = EllesmereUI.L(s)
+            if loc ~= s then words[#words + 1] = loc end
+        end
+        local labelLoc = EllesmereUI.L(CW_LABEL)
+        EllesmereUI._RegisterSearchEntry(CW_LABEL, labelLoc ~= CW_LABEL and labelLoc or nil,
+            table.concat(words, " "), EllesmereUI._buildingModule, EllesmereUI._buildingPage,
+            parent._currentSection and parent._currentSection._sectionName)
+    end
+
+    local generalRow
+    generalRow, h = W:DualRow(parent, y,
+        { type = "toggle", text = "Auto Uprank Spells on Bars",
           getValue = function() return SU.Get("enabled") end,
           setValue = function(v)
               SU.Cfg().enabled = v
               SU.Apply()
           end },
+        { type = "label", text = CW_LABEL }
+    );  y = y - h
+    if not EllesmereUI._prebuilding then
+        local rgn = generalRow._rightRegion
+        local byKey = {}
+        for i = 1, #cwItems do byKey[cwItems[i].key] = cwItems[i] end
+        local cwDD, cwRefresh = EllesmereUI.BuildVisOptsCBDropdown(
+            rgn, 210, rgn:GetFrameLevel() + 2, cwItems,
+            function(key) return byKey[key].read() end,
+            function(key, v) byKey[key].write(v) end)
+        EllesmereUI.PanelPP.Point(cwDD, "RIGHT", rgn, "RIGHT", -20, 0)
+        rgn._control = cwDD
+        rgn._lastInline = nil
+        EllesmereUI.RegisterWidgetRefresh(cwRefresh)
+    end
+
+    local rewardRow
+    rewardRow, h = W:DualRow(parent, y,
+        { type = "dropdown", text = "Most Valuable Quest Reward",
+          tooltip = "Marks the best-selling reward choice.",
+          values = { none = "None", text = "Text", icon = "Icon" },
+          order = { "none", "text", "icon" },
+          getValue = QR.GetMode,
+          setValue = function(v)
+              QR.Cfg().mode = v
+              QR.Apply()
+          end },
+        { type = "toggle", text = "Gathering Skill in Tooltips",
+          tooltip = "Shows the skill a herb or ore node needs.",
+          getValue = function() return GS.Get("enabled") end,
+          setValue = function(v)
+              GS.Cfg().enabled = v
+              GS.Apply()
+              EllesmereUI:RefreshPage()  -- the cog's disabled state
+          end }
+    );  y = y - h
+    EllesmereUI.BuildInlineCog(rewardRow._rightRegion, {
+        title = "Gathering Skill in Tooltips",
+        rows = {
+            { type = "toggle", label = "Skinning",
+              get = function() return GS.Get("skinning") end,
+              set = function(v)
+                  GS.Cfg().skinning = v
+                  GS.Apply()
+              end },
+        },
+        disabled = function() return not GS.Get("enabled") end,
+        disabledTooltip = "Gathering Skill in Tooltips",
+    })
+
+    -- Auto Summon Pet | Favorites per Character
+    -- (EllesmereUIForeverEssentials_PetSummon.lua), while the Pet Journal exists.
+    local PS = EllesmereUI._PetSummon
+    if PS and C_PetJournal then
+        _, h = W:DualRow(parent, y,
+            { type = "toggle", text = "Auto Summon Pet",
+              tooltip = "Resummons a random favorite pet; a pet you dismiss stays away.",
+              getValue = function() return PS.Get("enabled") end,
+              setValue = function(v)
+                  PS.Cfg().enabled = v
+                  PS.Apply(v)  -- turning it on also ends an earlier dismissal
+                  EllesmereUI:RefreshPage()  -- Favorites per Character's disabled state
+              end },
+            { type = "toggle", text = "Favorites per Character",
+              tooltip = "Set them from a pet's right-click menu in the Pet Journal.",
+              disabled = function() return not PS.Get("enabled") end,
+              disabledTooltip = "Auto Summon Pet",
+              -- This character's own setting, in the roster where the runtime reads
+              -- it (EllesmereUI.CharData "petSummon"); a read makes no table.
+              getValue = function()
+                  local c = EllesmereUI.CharData("petSummon")
+                  return c ~= nil and c.own == true
+              end,
+              setValue = function(v)
+                  local c = EllesmereUI.CharData("petSummon", true)
+                  if not c then return end
+                  c.own = v or nil
+                  PS.RefreshJournal()
+              end }
+        );  y = y - h
+    end
+
+    local LZ = EllesmereUI._LFGZones
+    _, h = W:DualRow(parent, y,
+        { type = "toggle", text = "Show Solo Player Zones",
+          tooltip = "Shows solo players' zones in the Looking For Group list.",
+          getValue = function() return LZ.Get("enabled") end,
+          setValue = function(v)
+              LZ.Cfg().enabled = v
+              LZ.Apply()
+          end },
         BLANK()
     );  y = y - h
+
+    ---------------------------------------------------------------------------
+    --  NAME FORMAT (while a module with a Name Format is on)
+    ---------------------------------------------------------------------------
+    local sources = NameFormatSources()
+    if #sources > 0 then
+        _, h = W:Spacer(parent, y, 20);  y = y - h
+        _, h = W:SectionHeader(parent, "NAME FORMAT", y);  y = y - h
+        -- Placeholder dropdowns keep the labels, tooltips and search entries; the
+        -- checkbox dropdowns replace them (DualRow only builds plain widgets).
+        local function Slot(text, tooltip)
+            return { type = "dropdown", text = text, tooltip = tooltip,
+                values = { __placeholder = "..." }, order = { "__placeholder" },
+                getValue = function() return "__placeholder" end,
+                setValue = function() end }
+        end
+        local row
+        row, h = W:DualRow(parent, y,
+            Slot("First Name", "A module checked in both lists shows the full name."),
+            Slot("Last Name", "A module checked in both lists shows the full name."));  y = y - h
+        if not EllesmereUI._prebuilding then
+            local PP = EllesmereUI.PanelPP
+            -- A module that is switched off stays greyed out and out of "All".
+            local items = {}
+            for i = 1, #sources do
+                local src = sources[i]
+                items[i] = { key = i, label = src.text, tooltip = src.tooltip,
+                    lockedFn = src.disabled, excludeFromSummaryFn = src.disabled,
+                    lockedTooltip = src.disabled and function()
+                        if src.rawTooltip then return EllesmereUI.L(src.disabledTooltip) end
+                        return EllesmereUI.DisabledTooltip(src.disabledTooltip)
+                    end or nil }
+            end
+            -- Whether a row value shows that part of the name ("mixed" shows neither box).
+            local function Has(m, part) return m == part or m == "full" end
+            local function List(rgn, part)
+                local other = (part == "first") and "last" or "first"
+                if rgn._control then rgn._control:Hide() end
+                -- 260 wide: room for the longest row label (Friendly Player
+                -- Nameplates and its translations); longer ones end in "...".
+                local dd, refresh = EllesmereUI.BuildVisOptsCBDropdown(
+                    rgn, 260, rgn:GetFrameLevel() + 2, items,
+                    function(i) return Has(sources[i].get(), part) end,
+                    function(i, on)
+                        local theirs = Has(sources[i].get(), other)
+                        -- A name always shows: unchecking the last box keeps it.
+                        if not (on or theirs) then return end
+                        sources[i].set((on and theirs) and "full" or (on and part or other))
+                        -- The other list reads the new value too.
+                        EllesmereUI:RefreshPage()
+                    end)
+                PP.Point(dd, "RIGHT", rgn, "RIGHT", -20, 0)
+                rgn._control = dd
+                rgn._lastInline = nil
+                EllesmereUI.RegisterWidgetRefresh(refresh)
+            end
+            List(row._leftRegion, "first")
+            List(row._rightRegion, "last")
+        end
+    end
 
     ---------------------------------------------------------------------------
     --  WORLD MAP (Fade Map While Moving | Show the Game Behind the Map, then
     --  Reveal Unexplored Areas with its color in the cog | Show Zone Levels,
     --  then Show Map Markers with its sets in the cog:
-    --  EllesmereUIForeverEssentials_MapTravel.lua)
+    --  EllesmereUIForeverEssentials_MapTravel.lua | Show Fishing Skill:
+    --  EllesmereUIForeverEssentials_ZoneLevels.lua, then Show Waypoints in the
+    --  World alone: EllesmereUIForeverEssentials_InGameNavigation.lua)
     ---------------------------------------------------------------------------
     local MR = EllesmereUI._MapReveal
     local ZL = EllesmereUI._ZoneLevels
@@ -191,21 +402,39 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
         MF.Apply()
     end
 
-    _, h = W:DualRow(parent, y,
+    local fadeRow
+    fadeRow, h = W:DualRow(parent, y,
         { type = "toggle", text = "Fade Map While Moving",
-          tooltip = "The world map fades while you move and comes back when you stop or hover it.",
           getValue = function() return MF.Get("enabled") end,
           setValue = function(v) SetFade("enabled", v) end },
         { type = "toggle", text = "Show the Game Behind the Map",
-          tooltip = "Lightens the black behind the maximized world map.",
+          tooltip = "Lightens the black behind the maximized map.",
           getValue = function() return MF.Get("dim") end,
-          setValue = function(v) SetFade("dim", v) end }
+          setValue = function(v)
+              SetFade("dim", v)
+              EllesmereUI:RefreshPage()  -- the cog's disabled state
+          end }
     );  y = y - h
+    do
+        EllesmereUI.BuildInlineCog(fadeRow._rightRegion, {
+            title = "Map Background Settings",
+            rows = {
+                { type = "slider", label = "Opacity", min = 0, max = 100, step = 5,
+                  get = function() return MF.Get("dimOpacity") end,
+                  set = function(v) SetFade("dimOpacity", v) end },
+                { type = "toggle", label = "Click Through",
+                  get = function() return MF.Get("dimClickThrough") == true end,
+                  set = function(v) SetFade("dimClickThrough", v) end },
+            },
+            gap = 9,
+            disabled = function() return not MF.Get("dim") end,
+            disabledTooltip = "Show the Game Behind the Map",
+        })
+    end
 
     local revealRow
     revealRow, h = W:DualRow(parent, y,
         { type = "toggle", text = "Reveal Unexplored Areas",
-          tooltip = "Shows the parts of the world map you have not explored yet. Use the cog to pick their color.",
           getValue = function() return MR.Get("enabled") end,
           setValue = function(v)
               MR.Cfg().enabled = v
@@ -213,7 +442,6 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
               EllesmereUI:RefreshPage()  -- the cog's disabled state
           end },
         { type = "toggle", text = "Show Zone Levels",
-          tooltip = "Shows the level range of the zone you hover on a continent of the world map, under its name, colored by difficulty.",
           getValue = function() return ZL.Get("enabled") end,
           setValue = function(v)
               ZL.Cfg().enabled = v
@@ -224,21 +452,38 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
     local markersRow
     markersRow, h = W:DualRow(parent, y,
         { type = "toggle", text = "Show Map Markers",
-          tooltip = "Shows boats, zeppelins, dungeon entrances, flight points and zone exits on the world map; click one to link it in chat.",
+          tooltip = "Click a marker to link it in chat.",
           getValue = function() return MT.Get("enabled") end,
           setValue = function(v)
               MT.Cfg().enabled = v
               MT.Apply()
               EllesmereUI:RefreshPage()  -- the cog's disabled state
           end },
+        { type = "toggle", text = "Show Fishing Skill",
+          tooltip = "Red: too low. Yellow: fish may escape. Green: none do.",
+          getValue = function() return ZL.Get("fishing") end,
+          setValue = function(v)
+              ZL.Cfg().fishing = v
+              ZL.Apply()
+          end }
+    );  y = y - h
+
+    -- Show Waypoints in the World. Runtime in
+    -- EllesmereUIForeverEssentials_InGameNavigation.lua.
+    local NG = EllesmereUI._InGameNavigation
+    _, h = W:DualRow(parent, y,
+        { type = "toggle", text = "Show Waypoints in the World",
+          tooltip = "Marks your tracked quest or map pin in the world.",
+          getValue = function() return NG.Get("enabled") end,
+          setValue = function(v) NG.Set(v) end },
         BLANK()
     );  y = y - h
-    if not EllesmereUI._prebuilding then
+
+    do
         EllesmereUI.BuildInlineCog(revealRow._leftRegion, {
             title = "Reveal Unexplored Areas Settings",
             rows = {
                 { type = "colorpicker", label = "Unexplored Color", hasAlpha = true,
-                  tooltip = "Tints the areas you have not explored yet. White shows them as they are.",
                   get = function()
                       local c = MR.Get("color")
                       return c.r, c.g, c.b, c.a
@@ -252,31 +497,22 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
         })
     end
 
-    -- Map Markers: one toggle; the cog picks the sets, all shown until turned
-    -- off.
-    if not EllesmereUI._prebuilding then
-        local function setRow(label, tooltip, key)
-            return { type = "toggle", label = label, tooltip = tooltip,
-                get = function() return MT.Get(key) end,
+    -- Map Markers: one toggle; the cog picks the kinds, as the map's filter
+    -- menu does, all shown until turned off.
+    do
+        local TIPS = {
+            exits = "Arrows on zone maps point to the zone beyond.",
+            flights = "Includes flight points you have not found yet.",
+        }
+        local rows = {}
+        for _, key in ipairs(MT.Kinds) do
+            rows[#rows + 1] = { type = "toggle", label = MT.Labels[key], tooltip = TIPS[key],
+                get = function() return MT.Want(key) end,
                 set = function(v)
                     MT.Cfg()[key] = v
                     MT.Apply()
                 end }
         end
-        local rows = {
-            setRow("Transports",
-                "Boats, zeppelins and the tram, from the world map down, with where each one goes when you hover it.",
-                "transports"),
-            setRow("Zone Exits",
-                "On zone maps, an arrow on each road out of the zone, pointing to the zone it leads to.",
-                "exits"),
-            setRow("Instance Entrances",
-                "Dungeon and raid entrances, on continent and zone maps; hover one for its name.",
-                "instances"),
-            setRow("Flight Points",
-                "On zone maps, the flight masters, those you have not found yet included.",
-                "flights"),
-        }
         EllesmereUI.BuildInlineCog(markersRow._leftRegion, {
             title = "Map Markers",
             rows = rows,
@@ -284,29 +520,6 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
             disabledTooltip = "Show Map Markers",
         })
     end
-
-    ---------------------------------------------------------------------------
-    --  CLASSIC WINDOWS (the vanilla spellbook and talent window)
-    ---------------------------------------------------------------------------
-    _, h = W:Spacer(parent, y, 20);  y = y - h
-    _, h = W:SectionHeader(parent, "CLASSIC WINDOWS", y);  y = y - h
-
-    _, h = W:DualRow(parent, y,
-        { type = "toggle", text = "Classic Spellbook",
-          tooltip = "Your spellbook key opens the vanilla spellbook.",
-          getValue = function() return CS.Get("enabled") end,
-          setValue = function(v)
-              CS.Cfg().enabled = v
-              CS.Apply()
-          end },
-        { type = "toggle", text = "Classic Talents",
-          tooltip = "Your talents key opens the vanilla talent window.",
-          getValue = function() return CT.Get("enabled") end,
-          setValue = function(v)
-              CT.Cfg().enabled = v
-              CT.Apply()
-          end }
-    );  y = y - h
 
     ---------------------------------------------------------------------------
     --  SIMPLIFIED STATS (item tooltips)
@@ -326,11 +539,10 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
         -- Shorten Equip Lines | Color Stats
         _, h = W:DualRow(parent, y,
             { type = "toggle", text = "Shorten Equip Lines",
-              tooltip = "Shortens Equip: and Set: stat lines on item tooltips to +X Stat.",
+              tooltip = "Turns Equip: and Set: lines into +X Stat.",
               getValue = function() return SS.Get("shorten") end,
               setValue = function(v) Set("shorten", v) end },
             { type = "toggle", text = "Color Stats",
-              tooltip = "Colors each stat name on item tooltips, enchants included, and its number per Number Color.",
               getValue = function() return SS.Get("colors") end,
               setValue = function(v) Set("colors", v) end }
         );  y = y - h
@@ -338,7 +550,7 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
         -- Merge Equal Spell Power | Number Color
         _, h = W:DualRow(parent, y,
             { type = "toggle", text = "Merge Equal Spell Power",
-              tooltip = "Shows equal spell damage and healing as one Spell Power line.",
+              tooltip = "Equal damage and healing show as one line.",
               disabled = shortenOff, disabledTooltip = "Shorten Equip Lines",
               getValue = function() return SS.Get("merge") end,
               setValue = function(v) Set("merge", v) end },
@@ -348,62 +560,6 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
               order = { "signed", "stat", "line" },
               getValue = function() return SS.Get("numColor") end,
               setValue = function(v) SS.Cfg().numColor = (v ~= "signed") and v or nil end }
-        );  y = y - h
-    end
-
-    ---------------------------------------------------------------------------
-    --  QUEST REWARDS (EllesmereUIForeverEssentials_QuestRewards.lua)
-    ---------------------------------------------------------------------------
-    local QR = EllesmereUI._QuestRewards
-    _, h = W:Spacer(parent, y, 20);  y = y - h
-    _, h = W:SectionHeader(parent, "QUEST REWARDS", y);  y = y - h
-
-    _, h = W:DualRow(parent, y,
-        { type = "toggle", text = "Most Valuable Reward",
-          tooltip = "Among a quest's reward choices, a money bag marks the one that sells for most, its count included.",
-          getValue = function() return QR.Get("enabled") end,
-          setValue = function(v)
-              QR.Cfg().enabled = v
-              QR.Apply()
-          end },
-        BLANK()
-    );  y = y - h
-
-    ---------------------------------------------------------------------------
-    --  COMPANION PETS (EllesmereUIForeverEssentials_PetSummon.lua)
-    ---------------------------------------------------------------------------
-    local PS = EllesmereUI._PetSummon
-    if PS and C_PetJournal then
-        _, h = W:Spacer(parent, y, 20);  y = y - h
-        _, h = W:SectionHeader(parent, "COMPANION PETS", y);  y = y - h
-
-        _, h = W:DualRow(parent, y,
-            { type = "toggle", text = "Auto Summon Pet",
-              tooltip = "Brings a random favorite pet back after loading screens, flights and deaths; a pet you dismiss stays away.",
-              getValue = function() return PS.Get("enabled") end,
-              setValue = function(v)
-                  PS.Cfg().enabled = v
-                  PS.Apply(v)  -- turning it on also ends an earlier dismissal
-                  EllesmereUI:RefreshPage()  -- Favorites per Character's disabled state
-              end },
-            { type = "toggle", text = "Favorites per Character",
-              tooltip = "Pick this character's favorites from a pet's right-click menu in the Pet Journal.",
-              disabled = function() return not PS.Get("enabled") end,
-              disabledTooltip = "Auto Summon Pet",
-              -- This character's own setting, read without creating its table.
-              getValue = function()
-                  local chars, guid = PS.Get("chars"), UnitGUID("player")
-                  return chars ~= nil and guid ~= nil and chars[guid] ~= nil and chars[guid].own == true
-              end,
-              setValue = function(v)
-                  local guid = UnitGUID("player")
-                  if not guid then return end
-                  local cfg = PS.Cfg()
-                  cfg.chars = cfg.chars or {}
-                  cfg.chars[guid] = cfg.chars[guid] or {}
-                  cfg.chars[guid].own = v or nil
-                  PS.RefreshJournal()
-              end }
         );  y = y - h
     end
 
@@ -425,11 +581,11 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
             or "Show Current Stance / Form"
 
         _, h = W:Spacer(parent, y, 20);  y = y - h
-        _, h = W:SectionHeader(parent, "ACTIVE STANCE, FORM, ASPECT & AURA", y);  y = y - h
+        hdr, h = W:SectionHeader(parent, "ACTIVE STANCE, FORM, ASPECT & AURA", y);  y = y - h
+        EllesmereUI.BuildSectionUnlockJump(hdr, { key = "EUI_ActiveForm", disabled = afOff, disabledTooltip = label })
 
         _, h = EllesmereUI.BuildVisibilityRow(W, parent, y, {
             leftCfg = { type = "toggle", text = label,
-                tooltip = "Shows an icon for your active stance, form, aura or aspect. Hidden while none is active.",
                 getValue = function() return not afOff() end,
                 setValue = EllesmereUI.SectionToggleSetValue(function(v) AFSet("enabled", v) end) },
             -- The table exists once it was turned on, and the row is greyed out
@@ -449,7 +605,6 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
                   getValue = function() return AF.Get("iconSize") end,
                   setValue = function(v) AFSet("iconSize", v) end },
                 { type = "slider", text = "Icon Zoom",
-                  tooltip = "Crops the icon's edges.",
                   min = 0, max = 25, step = 1, isPercent = false,
                   getValue = function() return AF.Get("zoom") end,
                   setValue = function(v) AFSet("zoom", v) end }
@@ -495,7 +650,7 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
                         local c = AF.Cfg()
                         c.borderR, c.borderG, c.borderB, c.borderA = r, g, b, a or 1
                         AF.Apply()
-                    end, true, 20)
+                    end, true, EllesmereUI.INLINE_SWATCH_SIZE)
                 swatch:SetPoint("RIGHT", rgn._lastInline or rgn._control, "LEFT", -12, 0)
                 rgn._lastInline = swatch
                 EllesmereUI.RegisterWidgetRefresh(updateSwatch)
@@ -517,100 +672,15 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
                 }
                 _, h = W:DualRow(parent, y, offL, offR);  y = y - h
             end
-        end
-    end
 
-    ---------------------------------------------------------------------------
-    --  NAME FORMAT (while a module with a Name Format is on)
-    ---------------------------------------------------------------------------
-    local sources = NameFormatSources()
-    if #sources > 0 then
-        _, h = W:Spacer(parent, y, 20);  y = y - h
-        _, h = W:SectionHeader(parent, "NAME FORMAT", y);  y = y - h
-        -- Placeholder dropdowns keep the labels, tooltips and search entries; the
-        -- checkbox dropdowns replace them (DualRow only builds plain widgets).
-        local function Slot(text, tooltip)
-            return { type = "dropdown", text = text, tooltip = tooltip,
-                values = { __placeholder = "..." }, order = { "__placeholder" },
-                getValue = function() return "__placeholder" end,
-                setValue = function() end }
+            _, h = W:DualRow(parent, y,
+                { type = "slider", text = "Opacity",
+                  min = 5, max = 100, step = 1, isPercent = false,
+                  getValue = function() return AF.Get("opacity") end,
+                  setValue = function(v) AFSet("opacity", v) end },
+                BLANK()
+            );  y = y - h
         end
-        local row
-        row, h = W:DualRow(parent, y,
-            Slot("First Name", "Checked modules show their first name. A module checked in both lists shows the full name."),
-            Slot("Last Name", "Checked modules show their last name. A module checked in both lists shows the full name."));  y = y - h
-        if not EllesmereUI._prebuilding then
-            local PP = EllesmereUI.PanelPP
-            -- A module that is switched off stays greyed out and out of "All".
-            local items = {}
-            for i = 1, #sources do
-                local src = sources[i]
-                items[i] = { key = i, label = src.text, tooltip = src.tooltip,
-                    lockedFn = src.disabled, excludeFromSummaryFn = src.disabled,
-                    lockedTooltip = src.disabled and function()
-                        return EllesmereUI.DisabledTooltip(src.disabledTooltip)
-                    end or nil }
-            end
-            -- Whether a row value shows that part of the name ("mixed" shows neither box).
-            local function Has(m, part) return m == part or m == "full" end
-            local function List(rgn, part)
-                local other = (part == "first") and "last" or "first"
-                if rgn._control then rgn._control:Hide() end
-                local dd, refresh = EllesmereUI.BuildVisOptsCBDropdown(
-                    rgn, 210, rgn:GetFrameLevel() + 2, items,
-                    function(i) return Has(sources[i].get(), part) end,
-                    function(i, on)
-                        local theirs = Has(sources[i].get(), other)
-                        -- A name always shows: unchecking the last box keeps it.
-                        if not (on or theirs) then return end
-                        sources[i].set((on and theirs) and "full" or (on and part or other))
-                        -- The other list reads the new value too.
-                        EllesmereUI:RefreshPage()
-                    end)
-                PP.Point(dd, "RIGHT", rgn, "RIGHT", -20, 0)
-                rgn._control = dd
-                rgn._lastInline = nil
-                EllesmereUI.RegisterWidgetRefresh(refresh)
-            end
-            List(row._leftRegion, "first")
-            List(row._rightRegion, "last")
-        end
-    end
-
-    ---------------------------------------------------------------------------
-    --  GATHERING (EllesmereUIForeverEssentials_GatherSkill.lua)
-    ---------------------------------------------------------------------------
-    local GS = EllesmereUI._GatherSkill
-    _, h = W:Spacer(parent, y, 20);  y = y - h
-    _, h = W:SectionHeader(parent, "GATHERING", y);  y = y - h
-
-    local gsRow
-    gsRow, h = W:DualRow(parent, y,
-        { type = "toggle", text = "Gathering Skill in Tooltips",
-          tooltip = "Adds the skill a herb or ore node needs to its tooltip, colored by your chance to raise your skill there.",
-          getValue = function() return GS.Get("enabled") end,
-          setValue = function(v)
-              GS.Cfg().enabled = v
-              GS.Apply()
-              EllesmereUI:RefreshPage()  -- the cog's disabled state
-          end },
-        BLANK()
-    );  y = y - h
-    if not EllesmereUI._prebuilding then
-        EllesmereUI.BuildInlineCog(gsRow._leftRegion, {
-            title = "Gathering Skill in Tooltips",
-            rows = {
-                { type = "toggle", label = "Minimap",
-                  tooltip = "Also adds the required skill to herb and ore names on the minimap.",
-                  get = function() return GS.Get("minimap") end,
-                  set = function(v)
-                      GS.Cfg().minimap = v
-                      GS.Apply()
-                  end },
-            },
-            disabled = function() return not GS.Get("enabled") end,
-            disabledTooltip = "Gathering Skill in Tooltips",
-        })
     end
 
     ---------------------------------------------------------------------------
@@ -635,7 +705,8 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
     end
 
     _, h = W:Spacer(parent, y, 20);  y = y - h
-    _, h = W:SectionHeader(parent, "JUNK ITEMS", y);  y = y - h
+    hdr, h = W:SectionHeader(parent, "JUNK ITEMS", y);  y = y - h
+    EllesmereUI.BuildSectionUnlockJump(hdr, { key = "EUI_JunkList", disabled = junkOff, disabledTooltip = "Junk Items Window" })
 
     _, h = EllesmereUI.BuildVisibilityRow(W, parent, y, {
         leftCfg = { type = "toggle", text = "Enable Junk Items Window",
@@ -653,25 +724,30 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
     });  y = y - h
 
     if not junkOff() then
+        -- Rare and better are never junk by quality (and need DELETE typed), so
+        -- both lists stop at Uncommon.
+        local qualityValues, qualityOrder = _G._EUI_ItemQualityValues(Enum.ItemQuality.Uncommon)
+
         _, h = W:DualRow(parent, y,
             { type = "slider", text = "Items Shown",
               min = 1, max = 6, step = 1, isPercent = false,
-              tooltip = "How many junk stacks the window lists.",
               getValue = function() return JI.Get("itemCount") end,
               setValue = function(v) JunkSet("itemCount", v) end },
-            { type = "toggle", text = "Include White Items",
-              tooltip = "Lists white stacks as well as gray ones.",
-              getValue = function() return JI.Get("includeWhite") == true end,
-              setValue = function(v) JunkSet("includeWhite", v) end }
+            { type = "dropdown", text = "Maximum Quality",
+              values = qualityValues, order = qualityOrder,
+              tooltip = "Better items show only if marked as junk in Bags.",
+              getValue = function() return tostring(JI.Get("maxQuality")) end,
+              setValue = function(v) JunkSet("maxQuality", tonumber(v)) end }
         );  y = y - h
 
         _, h = W:DualRow(parent, y,
-            { type = "toggle", text = "Skip Confirmation for White Items",
-              tooltip = "White stacks delete on the first Ctrl + Left Click instead of the second.",
-              getValue = function() return JI.Get("skipWhiteConfirm") == true end,
-              setValue = function(v) JunkSet("skipWhiteConfirm", v) end },
+            { type = "dropdown", text = "Delete Without Confirming",
+              values = qualityValues, order = qualityOrder,
+              tooltip = "Ctrl + Left Click deletes these at once; better items need a second click.",
+              getValue = function() return tostring(JI.Get("oneClickQuality")) end,
+              setValue = function(v) JunkSet("oneClickQuality", tonumber(v)) end },
             { type = "labeledButton", text = "Excluded Items", buttonText = "Clear", width = 90,
-              tooltip = "Brings back items you middle-clicked away.",
+              tooltip = "Restores items you middle-clicked away.",
               onClick = ClearJunkExclusions }
         );  y = y - h
 
@@ -699,26 +775,48 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
               setValue = function(v) JunkSet("showFreeSlots", v) end }
         );  y = y - h
 
-        -- Only Show When Bag Space Is Low, its threshold in the cog.
+        local FE = EllesmereUI._ModuleNS["EllesmereUIForeverEssentials"]
+        local function noPriceAddon()
+            return not (FE.PriceSourceLoaded("AUCTIONATOR") or FE.PriceSourceLoaded("BBB"))
+        end
+        -- Only Show When Bag Space Is Low (its threshold in the cog) | Use Auction Prices (its addon in the cog)
         local lowRow
         lowRow, h = W:DualRow(parent, y,
             { type = "toggle", text = "Only Show When Bag Space Is Low",
-              tooltip = "Shows the window only while few bag slots are free. Use the cog to set how few.",
               getValue = function() return JI.Get("onlyLowBagSpace") == true end,
               setValue = function(v)
                   JunkSet("onlyLowBagSpace", v)
                   EllesmereUI:RefreshPage()  -- the cog's disabled state
               end },
-            BLANK()
+            { type = "toggle", text = "Use Auction Prices",
+              disabled = noPriceAddon,
+              disabledTooltip = "This option requires Auctionator or BootyBayBroker to be loaded.",
+              getValue = function() return JI.Get("auctionPrices") == true end,
+              setValue = function(v)
+                  JunkSet("auctionPrices", v)
+                  EllesmereUI:RefreshPage()  -- the cog's disabled state
+              end }
         );  y = y - h
-        if not EllesmereUI._prebuilding then
+        do
+            EllesmereUI.BuildInlineCog(lowRow._rightRegion, {
+                title = "Use Auction Prices",
+                disabled = function() return noPriceAddon() or JI.Get("auctionPrices") ~= true end,
+                disabledTooltip = "Use Auction Prices",
+                rows = {
+                    { type = "dropdown", label = "Price Source",
+                      values = FE.PRICE_SOURCES, order = FE.PRICE_SOURCE_ORDER,
+                      get = function() return FE.PriceSource(JI.Get("priceSource")) end,
+                      set = function(v) JunkSet("priceSource", v) end,
+                      itemDisabled = function(v) return not FE.PriceSourceLoaded(v) end },
+                },
+            })
             EllesmereUI.BuildInlineCog(lowRow._leftRegion, {
                 title = "Only Show When Bag Space Is Low",
                 disabled = function() return JI.Get("onlyLowBagSpace") ~= true end,
                 disabledTooltip = "Only Show When Bag Space Is Low",
                 rows = {
                     { type = "slider", label = "Free-Slot Threshold", min = 1, max = 100, step = 1,
-                      tooltip = "Shows the window while fewer regular bag slots than this are free.",
+                      tooltip = "Counts regular bag slots only.",
                       get = function() return JI.Get("freeSlotThreshold") end,
                       set = function(v) JunkSet("freeSlotThreshold", v) end },
                 },
@@ -736,15 +834,25 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
     end
 
     _, h = W:Spacer(parent, y, 20);  y = y - h
-    _, h = W:SectionHeader(parent, "FISHING", y);  y = y - h
+    hdr, h = W:SectionHeader(parent, "FISHING", y);  y = y - h
+    -- The Bobber Indicator's mover exists only while the indicator can show:
+    -- the Fishing Key bound with Reel In and Bobber Indicator on (the cog's
+    -- rows), so the button names whichever of the three is missing.
+    EllesmereUI.BuildSectionUnlockJump(hdr, { key = "EUI_FishingBobber",
+        disabled = function() return FI.Get("key") == nil or not FI.Get("reel") or not FI.Get("indicator") end,
+        disabledTooltip = function()
+            if FI.Get("key") == nil then return "Fishing Key" end
+            if not FI.Get("reel") then return "Reel In With the Key" end
+            return "Bobber Indicator"
+        end })
 
     -- Fishing Key (keybind, its options in the cog) | Double-Click to Cast
     local fishKeyRow
     fishKeyRow, h = W:DualRow(parent, y,
         { type = "label", text = "Fishing Key",
-          tooltip = "One key casts your line, equipping your best fishing pole first. Use the cog for reeling in, the bobber indicator and lures." },
+          tooltip = "Casts your line, equipping your best pole first." },
         { type = "toggle", text = "Double-Click to Cast",
-          tooltip = "With a fishing pole in hand, double right-click the world to cast.",
+          tooltip = "Double right-click the world to cast.",
           disabled = function() return EllesmereUI.PadGamepadUI() end,
           disabledTooltip = "This option does not work with the Gamepad interface style.",
           getValue = function() return FI.Get("doubleClick") end,
@@ -753,19 +861,23 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
               EllesmereUI:RefreshPage()  -- the cog's disabled state
           end }
     );  y = y - h
-    if not EllesmereUI._prebuilding then
+    do
         local rgn = fishKeyRow._leftRegion
-        local kbBtn, refresh = EllesmereUI.BuildKeybindButton(rgn, {
-            w = 140, h = 30, font = 13,
+        local kbBtn
+        if not EllesmereUI._prebuilding then
+        local refresh
+        kbBtn, refresh = EllesmereUI.BuildKeybindButton(rgn, {
+            w = 140, h = 30, font = 13, wheel = true,
             get = function() return FI.Get("key") end,
             set = function(v)
                 SetFish("key", v)
                 EllesmereUI:RefreshPage()  -- the cog's disabled state
             end,
-            tooltip = "Left-click to set a keybind.\nRight-click to unbind.",
+            tooltip = "Left-click, then press a key or scroll.\nRight-click to unbind.",
         })
         EllesmereUI.PanelPP.Point(kbBtn, "RIGHT", rgn, "RIGHT", -20, 0)
         EllesmereUI.RegisterWidgetRefresh(refresh)
+        end
 
         local function fishRow(label, tooltip, key)
             return { type = "toggle", label = label, tooltip = tooltip,
@@ -777,9 +889,9 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
         EllesmereUI.BuildInlineCog(rgn, {
             title = "Fishing Key",
             rows = {
-                fishRow("Reel In With the Key", "Once the bobber bites and is on screen, the Fishing Key reels it in.", "reel"),
-                fishRow("Bobber Indicator", "Shows whether the key will reel in. Place it in Unlock Mode.", "indicator"),
-                fishRow("Apply Lure", "With no lure on your pole, the key applies your best lure first.", "lure"),
+                fishRow("Reel In With the Key", nil, "reel"),
+                fishRow("Bobber Indicator", "Shows if the key will reel in. Move it in Unlock Mode.", "indicator"),
+                fishRow("Apply Lure", "Applies your best lure if your pole has none.", "lure"),
             },
             anchorTo = kbBtn,
             disabled = function() return FI.Get("key") == nil end,
@@ -787,7 +899,7 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
         })
         EllesmereUI.BuildInlineCog(fishKeyRow._rightRegion, {
             title = "Double-Click to Cast",
-            rows = { fishRow("Apply Lure", "With no lure on your pole, a double-click applies your best lure first.", "clickLure") },
+            rows = { fishRow("Apply Lure", "Applies your best lure if your pole has none.", "clickLure") },
             disabled = function() return EllesmereUI.PadGamepadUI() or not FI.Get("doubleClick") end,
             disabledTooltip = function()
                 if EllesmereUI.PadGamepadUI() then return "This option does not work with the Gamepad interface style." end
@@ -798,7 +910,7 @@ _G._EUI_BuildForeverGeneralPage = function(pageName, parent, yOffset)
 
     _, h = W:DualRow(parent, y,
         { type = "toggle", text = "Fishing Sounds",
-          tooltip = "While you fish: music and ambience down, effects up, sound on in the background.",
+          tooltip = "Boosts sound and lowers music while you fish, even in the background.",
           getValue = function() return FI.Get("sound") end,
           setValue = function(v) SetFish("sound", v) end },
         BLANK()

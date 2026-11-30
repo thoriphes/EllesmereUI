@@ -18,7 +18,7 @@ local PoolGen = EllesmereUI._Pool.Gen
 local PP = EllesmereUI.PanelPP
 local SolidTex = EllesmereUI.SolidTex
 local MakeFont = EllesmereUI.MakeFont
-local MakeBorder = EllesmereUI.MakeBorder
+local MakeRoundedBorder = EllesmereUI.MakeRoundedBorder
 local RowBg = EllesmereUI.RowBg
 local MakeDropdownArrow = EllesmereUI.MakeDropdownArrow
 local RegisterWidgetRefresh = EllesmereUI.RegisterWidgetRefresh
@@ -160,9 +160,12 @@ end
 -- Keybind capture button: left-click arms, the next key (with its modifiers) is the
 -- chord, Escape cancels, right-click unbinds. set(chord) writes, set(nil) unbinds;
 -- the caller anchors it. opts: w, h, pp (default PanelPP), level, font, get, set,
--- tooltip, disabled + disabledTip (string, or fn returning one), mouse (armed clicks bind mouse chords),
+-- tooltip (nil = the standard click hint; hint = true puts that hint on a line
+-- under the caller's own tooltip), disabled + disabledTip (string, or fn returning one), mouse (armed clicks bind mouse chords),
 -- plainMouse (with mouse: an armed bare left/right click binds too, so unbind
 -- is a right-click from rest), canArm (returns false to refuse arming).
+-- wheel (while armed, a wheel tick over the button binds MOUSEWHEELUP / MOUSEWHEELDOWN with its
+-- modifiers; the wheel is taken only while armed, so the page scrolls over the button at rest).
 -- Returns btn, refresh.
 function EllesmereUI.BuildKeybindButton(parent, opts)
     local btn = CreateFrame("Button", nil, parent)
@@ -176,7 +179,7 @@ function EllesmereUI.BuildKeybindButton(parent, opts)
     end
     local bg = SolidTex(btn, "BACKGROUND", DD_BG_R, DD_BG_G, DD_BG_B, DD_BG_A)
     bg:SetAllPoints()
-    btn._border = MakeBorder(btn, 1, 1, 1, DD_BRD_A, pp)
+    btn._border = MakeRoundedBorder(btn, 1, 1, 1, DD_BRD_A, bg)
     local lbl = MakeFont(btn, opts.font or 12, nil, 1, 1, 1)
     lbl:SetAlpha(DD_TXT_A)
     lbl:SetPoint("CENTER")
@@ -186,9 +189,13 @@ function EllesmereUI.BuildKeybindButton(parent, opts)
     -- Controller buttons: padArmed while they are captured; padHeld is the button
     -- whose press ended capture, kept captured until its release.
     local padArmed, padWired, padHeld = false, false, nil
+    local OnWheel  -- opts.wheel: set below, on the button only while armed
     local function Stop()
         listening = false
         btn:EnableKeyboard(false)
+        -- Setting a wheel script takes the wheel by itself (Blizzard's own key
+        -- binding capture turns it on and off this way), so clear it as well.
+        if OnWheel then btn:SetScript("OnMouseWheel", nil); btn:EnableMouseWheel(false) end
         if padArmed and not padHeld then padArmed = false; btn:EnableGamePadButton(false) end
         -- OnLeave keeps the hover look while armed; drop it once capture ends.
         if not btn:IsMouseOver() then
@@ -202,7 +209,10 @@ function EllesmereUI.BuildKeybindButton(parent, opts)
         for mod in key:gmatch("(%u+)%-") do
             parts[#parts + 1] = mod:sub(1, 1) .. mod:sub(2):lower()
         end
-        parts[#parts + 1] = key:match("[^%-]+$") or key
+        local base = key:match("[^%-]+$") or key
+        if base == "MOUSEWHEELUP" then base = EllesmereUI.L("Wheel Up")
+        elseif base == "MOUSEWHEELDOWN" then base = EllesmereUI.L("Wheel Down") end
+        parts[#parts + 1] = base
         return table.concat(parts, " + ")
     end
     local function Refresh()
@@ -238,6 +248,7 @@ function EllesmereUI.BuildKeybindButton(parent, opts)
         if button ~= "LeftButton" or listening then return end
         if opts.canArm and not opts.canArm() then return end
         listening = true
+        if OnWheel then self:SetScript("OnMouseWheel", OnWheel); self:EnableMouseWheel(true) end
         lbl:SetText(EllesmereUI.L("Press a key..."))
         self:EnableKeyboard(true)
         -- Controller in use: its buttons are captured too, only while armed (Stop turns it off).
@@ -250,6 +261,10 @@ function EllesmereUI.BuildKeybindButton(parent, opts)
                 -- is consumed down AND up (padHeld): a controller cursor clicks on release, so
                 -- a loose release would click this button again (re-arm, or unbind).
                 self:SetScript("OnGamePadButtonDown", function(s, key)
+                    -- SetPropagateKeyboardInput is blocked in combat on every
+                    -- frame: the key and pad handlers stand aside there, as the
+                    -- popup helpers' do (every host closes as combat starts).
+                    if InCombatLockdown() then return end
                     if not listening then
                         s:SetPropagateKeyboardInput(true)
                         return
@@ -271,6 +286,7 @@ function EllesmereUI.BuildKeybindButton(parent, opts)
                     Commit(CreateKeyChordStringUsingMetaKeyState(k))
                 end)
                 self:SetScript("OnGamePadButtonUp", function(s, key)
+                    if InCombatLockdown() then return end
                     if key ~= padHeld then
                         s:SetPropagateKeyboardInput(true)
                         return
@@ -285,6 +301,7 @@ function EllesmereUI.BuildKeybindButton(parent, opts)
         end
     end)
     btn:SetScript("OnKeyDown", function(self, key)
+        if InCombatLockdown() then return end
         -- Bare modifiers pass through so they can be held for the chord.
         if not listening or IsKeyPressIgnoredForBinding(key) then
             self:SetPropagateKeyboardInput(true)
@@ -294,6 +311,13 @@ function EllesmereUI.BuildKeybindButton(parent, opts)
         if key == "ESCAPE" then Stop(); Refresh(); return end
         Commit(CreateKeyChordStringUsingMetaKeyState(key))
     end)
+    if opts.wheel then
+        OnWheel = function(_, delta)
+            if InCombatLockdown() or not listening or delta == 0 then return end
+            if disabled and disabled() then return end
+            Commit(CreateKeyChordStringUsingMetaKeyState(delta > 0 and "MOUSEWHEELUP" or "MOUSEWHEELDOWN"))
+        end
+    end
     btn:SetScript("OnEnter", function(self)
         if disabled and disabled() then
             local tip = opts.disabledTip
@@ -303,7 +327,10 @@ function EllesmereUI.BuildKeybindButton(parent, opts)
         end
         bg:SetColorTexture(DD_BG_R, DD_BG_G, DD_BG_B, DD_BG_HA)
         btn._border:SetColor(1, 1, 1, 0.3)
-        ShowWidgetTooltip(self, opts.tooltip or EllesmereUI.L("Left-click to set a keybind.\nRight-click to unbind."))
+        local hint = EllesmereUI.L("Left-click to set, right-click to unbind.")
+        local tip = opts.tooltip
+        if tip and opts.hint then tip = EllesmereUI.L(tip) .. "\n" .. hint end
+        ShowWidgetTooltip(self, tip or hint)
     end)
     btn:SetScript("OnLeave", function()
         HideWidgetTooltip()
@@ -455,7 +482,7 @@ function WidgetFactory:DualRow(parent, yOffset, leftCfg, rightCfg)
             local defaultTrackW = isRussian and 120 or 160
             local scfg = PixelizeSliderCfg(cfg)
             local trackFrame, valBox, _, slThumb = BuildSliderCore(region, cfg.trackWidth or defaultTrackW, 4, 14, 40, 26, 13, SL.INPUT_A,
-                scfg.min, scfg.max, scfg.step, scfg.getValue, scfg.setValue, true, cfg.snapPoints)
+                scfg.min, scfg.max, scfg.step, scfg.getValue, scfg.setValue, true, cfg.snapPoints, cfg.valueSnap)
             PP.Point(valBox, "RIGHT", region, "RIGHT", -SIDE_PAD, 0)
             PP.Point(trackFrame, "RIGHT", valBox, "LEFT", -12, 0)
             controlFrame = nil  -- slider owns its disabled state; keep the generic handler off its mouse
@@ -594,16 +621,22 @@ function WidgetFactory:DualRow(parent, yOffset, leftCfg, rightCfg)
             ApplyDisabledState()
 
         elseif t == "labeledButton" then
-            -- Standard left label, button anchored right
+            -- Standard left label, button anchored right. buttonText may be a
+            -- function: the page refresh reads it again (a label that swaps).
             local btn = CreateFrame("Button", nil, region)
             PP.Size(btn, cfg.width or 180, 32)
             PP.Point(btn, "RIGHT", region, "RIGHT", -SIDE_PAD, 0)
             btn:SetFrameLevel(frame:GetFrameLevel() + 2)
-            MakeStyledButton(btn, cfg.buttonText or cfg.text or "", 13, RB_COLOURS, cfg.onClick)
+            local textFn = type(cfg.buttonText) == "function" and cfg.buttonText or nil
+            local text0 = textFn and (textFn() or "") or (cfg.buttonText or cfg.text or "")
+            local _, _, btnLbl = MakeStyledButton(btn, text0, 13, RB_COLOURS, cfg.onClick)
             controlFrame = btn
             controlAnchor = btn
             AddControlDisabledTooltip(btn, cfg)
-            RegisterWidgetRefresh(function() ApplyDisabledState() end)
+            RegisterWidgetRefresh(function()
+                if textFn then btnLbl:SetText(EllesmereUI.L(textFn() or "")) end
+                ApplyDisabledState()
+            end)
             ApplyDisabledState()
 
         elseif t == "multiSwatch" then
@@ -611,11 +644,21 @@ function WidgetFactory:DualRow(parent, yOffset, leftCfg, rightCfg)
             local SWATCH_SZ = 24
             local SWATCH_GAP = 8
             local swatches = cfg.swatches or {}
+            EllesmereUI._RegisterGradientSearch(region, swatches)
             local anchorX = -SIDE_PAD
             local leftmostSwatch
+            local gsc = EllesmereUI.GradientOf(swatches)
             for i = #swatches, 1, -1 do
                 local sc = swatches[i]
-                local swatch, updateSwatch = BuildColorSwatch(region, frame:GetFrameLevel() + 2, sc.getValue, sc.setValue, sc.hasAlpha)
+                -- sc.gradientPicker: a gradient swatch (EllesmereUI_Widgets_Gradient.lua);
+                -- while it is on the other swatches dim and a click on one turns it off.
+                local swatch, updateSwatch
+                if sc.gradientPicker then
+                    swatch, updateSwatch = EllesmereUI.BuildGradientSwatch(region, frame:GetFrameLevel() + 2, sc)
+                else
+                    swatch, updateSwatch = BuildColorSwatch(region, frame:GetFrameLevel() + 2,
+                        sc.getValue, sc.setValue, sc.hasAlpha, nil, sc.bindPicker)
+                end
                 PP.Point(swatch, "RIGHT", region, "RIGHT", anchorX, 0)
                 anchorX = anchorX - SWATCH_SZ - SWATCH_GAP
                 leftmostSwatch = swatch
@@ -624,6 +667,8 @@ function WidgetFactory:DualRow(parent, yOffset, leftCfg, rightCfg)
                     swatch._eabOrigClick = swatch:GetScript("OnClick")
                     swatch:SetScript("OnClick", sc.onClick)
                 end
+                local refreshAlpha = sc.refreshAlpha
+                if gsc and sc ~= gsc then refreshAlpha = EllesmereUI.GradientSibling(region, swatch, sc, gsc) end
                 -- Effective disabled = row-level cfg.disabled OR per-swatch sc.disabled
                 local function SwatchEffectiveDisabled()
                     if cfg.disabled and cfg.disabled() then return true end
@@ -666,8 +711,8 @@ function WidgetFactory:DualRow(parent, yOffset, leftCfg, rightCfg)
                     end)
                 end
                 -- Per-swatch alpha refresh (dim inactive, bright active)
-                if sc.refreshAlpha then
-                    local _sw, _ra = swatch, sc.refreshAlpha
+                if refreshAlpha then
+                    local _sw, _ra = swatch, refreshAlpha
                     local function UpdateAlpha()
                         -- The disabled handler owns alpha while disabled
                         if SwatchEffectiveDisabled() then return end
@@ -699,16 +744,22 @@ function WidgetFactory:DualRow(parent, yOffset, leftCfg, rightCfg)
             local boxBg = box:CreateTexture(nil, "BACKGROUND")
             boxBg:SetAllPoints()
             if isPopupStyle then
+                -- cfg.inputJustify == "CENTER" centers the text and placeholder (default left).
+                local centered = cfg.inputJustify == "CENTER"
                 box:SetFont(EXPRESSWAY or "Fonts\\FRIZQT__.TTF", 11, "")
-                box:SetJustifyH("LEFT")
+                box:SetJustifyH(centered and "CENTER" or "LEFT")
                 box:SetTextInsets(10, 10, 0, 0)
                 boxBg:SetColorTexture(0, 0, 0, 0.5)
-                MakeBorder(box, 1, 1, 1, 0.2)
+                MakeRoundedBorder(box, 1, 1, 1, 0.2, boxBg)
                 if cfg.placeholder then
                     local ph = box:CreateFontString(nil, "ARTWORK")
                     ph:SetFont(EXPRESSWAY or "Fonts\\FRIZQT__.TTF", 11, "")
                     ph:SetTextColor(0.7, 0.7, 0.7, 0.45)
-                    ph:SetPoint("LEFT", box, "LEFT", 10, 0)
+                    if centered then
+                        ph:SetPoint("CENTER", box, "CENTER", 0, 0)
+                    else
+                        ph:SetPoint("LEFT", box, "LEFT", 10, 0)
+                    end
                     ph:SetText(EllesmereUI.L(cfg.placeholder))
                     box:SetScript("OnTextChanged", function(self)
                         ph:SetShown((self:GetText() or "") == "")
@@ -719,6 +770,7 @@ function WidgetFactory:DualRow(parent, yOffset, leftCfg, rightCfg)
                 box:SetJustifyH("CENTER")
                 box:SetTextInsets(4, 4, 0, 0)
                 boxBg:SetColorTexture(0.12, 0.12, 0.12, 0.85)
+                EllesmereUI.RoundBody(box, boxBg)
             end
             local function RefreshInput()
                 if box:HasFocus() then return end
@@ -903,7 +955,7 @@ function WidgetFactory:TripleRow(parent, yOffset, leftCfg, midCfg, rightCfg, spl
             local defaultTrackW = isRussian and 100 or 130
             local scfg = PixelizeSliderCfg(cfg)
             local trackFrame, valBox, _, slThumb = BuildSliderCore(region, cfg.trackWidth or defaultTrackW, 4, 14, 40, 26, 13, SL.INPUT_A,
-                scfg.min, scfg.max, scfg.step, scfg.getValue, scfg.setValue, true, cfg.snapPoints)
+                scfg.min, scfg.max, scfg.step, scfg.getValue, scfg.setValue, true, cfg.snapPoints, cfg.valueSnap)
             PP.Point(valBox, "RIGHT", region, "RIGHT", -SIDE_PAD, 0)
             PP.Point(trackFrame, "RIGHT", valBox, "LEFT", -12, 0)
             RegisterWidgetRefresh(function()
@@ -988,8 +1040,8 @@ function WidgetFactory:TripleRow(parent, yOffset, leftCfg, midCfg, rightCfg, spl
                     local off = cfg.disabled()
                     label:SetAlpha(1)
                     -- Gray the button label when the current value is disabled,
-                    -- through the text colour's alpha (the label's resting alpha);
-                    -- _valueDimA keeps the hover colours on that alpha too.
+                    -- through the text color's alpha (the label's resting alpha);
+                    -- _valueDimA keeps the hover colors on that alpha too.
                     if cfg.disabledValues then
                         local curVal = cfg.getValue()
                         local dimA = cfg.disabledValues(curVal) and 0.15 or nil
@@ -1040,6 +1092,9 @@ function WidgetFactory:TripleRow(parent, yOffset, leftCfg, midCfg, rightCfg, spl
 
             local box, check, boxBorder, cbApply = BuildCheckboxControl(btn, frame:GetFrameLevel() + 2)
             box:SetPoint("LEFT", btn, "LEFT", SIDE_PAD, 0)
+            -- Relaxed Animations: a box built while the feature is on keeps its fill
+            -- for the click's pop (nil while off).
+            if EllesmereUI._widgetInternals._motion then btn._mCheck = check end
 
             local cbLabel = MakeFont(btn, 14, nil, TEXT_WHITE_R, TEXT_WHITE_G, TEXT_WHITE_B)
             cbLabel:SetPoint("LEFT", box, "RIGHT", 10, 0)
@@ -1067,6 +1122,9 @@ function WidgetFactory:TripleRow(parent, yOffset, leftCfg, midCfg, rightCfg, spl
                 -- (page reuse): that dress painted itself.
                 if PoolGen(btn) ~= gen then return end
                 ApplyCBVisual()
+                -- Relaxed Animations: the fill pops in on the click that turned it on.
+                local WI = EllesmereUI._widgetInternals
+                if WI._motion and v and btn._mCheck and cfg.getValue() then WI.PopCheck(btn._mCheck) end
             end)
             btn:SetScript("OnEnter", function() isHovering = true; ApplyCBVisual() end)
             btn:SetScript("OnLeave", function() isHovering = false; ApplyCBVisual() end)
@@ -1290,7 +1348,7 @@ function WidgetFactory:DropdownWithOffsets(parent, yOffset, dropdownCfg, xSlider
         axisLabel:SetText(EllesmereUI.L(slCfg.text or ""))
 
         local trackFrame, valBox, _, slThumb = BuildSliderCore(rightRegion, MINI_TRACK_W, 4, 12, MINI_VALBOX_W, SLIDER_H, 11, SL.INPUT_A,
-            slCfg.min, slCfg.max, slCfg.step, slCfg.getValue, slCfg.setValue, true, slCfg.snapPoints)
+            slCfg.min, slCfg.max, slCfg.step, slCfg.getValue, slCfg.setValue, true, slCfg.snapPoints, slCfg.valueSnap)
 
         if isLeft then
             PP.Point(axisLabel, "LEFT", rightRegion, "LEFT", 4, 0)
@@ -1423,8 +1481,8 @@ function WidgetFactory:WideDropdown(parent, title, yOffset, values, getValue, se
     ddBtn:SetFrameLevel(frame:GetFrameLevel() + 1)
     local bg = SolidTex(ddBtn, "BACKGROUND", DD_BG_R, DD_BG_G, DD_BG_B, DD_BG_A)
     bg:SetAllPoints()
-    local brd = MakeBorder(ddBtn, 1, 1, 1, DD_BRD_A, PP)
-    -- Resting alpha on the text colour, the channel the hover colours write.
+    local brd = MakeRoundedBorder(ddBtn, 1, 1, 1, DD_BRD_A, bg)
+    -- Resting alpha on the text color, the channel the hover colors write.
     local ddLbl = MakeFont(ddBtn, 13, nil, 1, 1, 1, DD_TXT_A)
     ddLbl:SetPoint("LEFT", ddBtn, "LEFT", 14, 0)
     local arrow = MakeDropdownArrow(ddBtn, 14, PP)
@@ -1440,7 +1498,7 @@ function WidgetFactory:WideDropdown(parent, title, yOffset, values, getValue, se
         ddLbl:SetText(DDResolveLabel(values, order, getValue()))
         if disabledValuesFn then
             -- A disabled current value rests greyed; _valueDimA keeps the
-            -- hover colours on that alpha too.
+            -- hover colors on that alpha too.
             local dimA = disabledValuesFn(getValue()) and 0.15 or nil
             ddBtn._valueDimA = dimA
             ddLbl:SetTextColor(1, 1, 1, dimA or DD_TXT_A)

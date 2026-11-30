@@ -2,7 +2,7 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 -------------------------------------------------------------------------------
 --  EUI_Style_Options.lua
 --
---  Global Settings > Style: per-module choice between the EllesmereUI look
+--  Appearance > Style: per-module choice between the EllesmereUI look
 --  and two stock looks that keep every EllesmereUI feature: Blizzard Style
 --  (the current stock art) and Classic WoW UI (the vanilla art). The page
 --  assigns modules with one checkbox dropdown under each look card, written
@@ -37,7 +37,7 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 --  the Forever flags.
 -------------------------------------------------------------------------------
 
-local GLOBAL_KEY     = "_EUIGlobal"
+local APPEARANCE_KEY = EllesmereUI.APPEARANCE_KEY
 local PAGE_STYLE     = "Style"
 
 -- Options page pool (EllesmereUI_FramePool.lua): frames made here on a pool
@@ -259,9 +259,9 @@ Register("minimap",      "EllesmereUIMinimap",         "Minimap",
     -- Either stock style, at each switch (the controls stay the user's
     -- afterwards): the Omnium Folio on the ring's bottom right spot (WoW
     -- Forever builds no folio), and the clock inside the map at the top,
-    -- 10px down, or, on a square (the WoW Forever look's Forever Square or
-    -- Blizzard Style's Square on the Forever client, each its Border Style
-    -- default there), at the map's bottom with no offset, its title bar
+    -- 10px down, or, on a square (the WoW Forever look's Forever Square, its
+    -- default there, or Slim Square, or Blizzard Style's Square on the Forever
+    -- client, its default there), at the map's bottom with no offset, its title bar
     -- holding the zone name up top. The Border Style rows move the clock the
     -- same way when a pick changes. Classic WoW UI also centres the zone text
     -- in the banner's text slot (its X/Y offsets back to 0).
@@ -269,7 +269,11 @@ Register("minimap",      "EllesmereUIMinimap",         "Minimap",
         if not EllesmereUI.IS_FOREVER then p.omniumFolioCorner = "BOTTOMRIGHT" end
         local square
         if isForever then
-            square = p.foreverBorder ~= "circle" and EllesmereUI.ForeverHeavyOK()
+            if p.foreverBorder == "slim" then
+                square = EllesmereUI.ForeverBorderOK()
+            else
+                square = p.foreverBorder ~= "circle" and EllesmereUI.ForeverHeavyOK()
+            end
         else
             square = styleKey == "blizzard" and EllesmereUI.IS_FOREVER and p.blizzBorder ~= "circle"
         end
@@ -332,15 +336,61 @@ BY_KEY.threatmeter.enableName = "Forever Essentials"
 end
 Register("questtracker", "EllesmereUIQuestTracker",    "Quest Tracker",
     QTProfile, "useBlizzardStyle", "useClassicStyle", "QT_Style")
+-- WoW Forever: a switch to the EllesmereUI look or the WoW Forever look turns
+-- our own quest tracker on (owner 2026-11-29: "EUI enable quest tracker should
+-- be on by default if a user activates the wow forever or ellesmereui theme"),
+-- through its toggle's own write, which the toggle can turn off again later.
+-- Blizzard Style and Classic WoW UI leave the pick as it is.
+if IS_FOREVER then
+    BY_KEY.questtracker.onSwitch = function(p, to)
+        local n = NS("EllesmereUIQuestTracker")
+        if (to == "eui" or to == "forever") and n and n.SetCustomTrackerWanted then
+            n.SetCustomTrackerWanted(p, true)
+        end
+    end
+end
 Register("chat",         "EllesmereUIChat",            "Chat",
     ChatProfile, "useBlizzardStyle", "useClassicStyle", "ChatStyle")
+-- Bags has only the Forever art so far. While a profile has no Bags style
+-- picked, Bags follows the look most of its modules use (the Bags ns'
+-- BagsForeverWanted), so the first-install look reaches it with no write and
+-- ApplyAll leaves it out; a pick here is saved either way (false = the
+-- EllesmereUI style), so it holds against that majority.
+if IS_FOREVER then
+    local function BagsProfile()
+        local db = EllesmereUI._bagsDB
+        return db and db.profile
+    end
+    local bags = {
+        key = "bags", folder = "EllesmereUIBags", display = "Bags",
+        styles = { eui = true, forever = true },
+        firstInstall = false,
+        profile = BagsProfile,
+        foreverFlag = "useForeverStyle", foreverLatch = "BagsForever",
+        get = function()
+            local p = BagsProfile()
+            local n = p and NS("EllesmereUIBags")
+            return (n and n.BagsForeverWanted(p)) and "forever" or "eui"
+        end,
+        set = function(styleKey)
+            local p = BagsProfile()
+            if p then p.useForeverStyle = (styleKey == "forever") end
+        end,
+        active = function()
+            local n = NS("EllesmereUIBags")
+            return n and n.BagsForever and n.BagsForever() and "blizzard" or "eui"
+        end,
+    }
+    MODULES[#MODULES + 1] = bags
+    BY_KEY.bags = bags
+end
 -- One row covers raid, party (in its Raid Frames layout), Friendly Boss and
 -- Extra Frames, on both clients (WoW Forever draws Blizzard Style here).
 -- Either stock style's first visit seeds the stock raid fill (the 12.1 flat
 -- fill, or Classic's Blizzard Raid Bar), flush spacing, the stock role icons
 -- and absorb looks (the module's own seed; it also runs at enable for a
 -- profile that arrives already switched).
-Register("raidframes",   "EllesmereUIRaidFrames",      "Raid Frames",
+Register("raidframes",   "EllesmereUIRaidFrames",      "Raid & Party Frames",
     RFProfile, "useBlizzardStyle", "useClassicStyle", "RF_Style",
     function(p, styleKey)
         local rf = NS("EllesmereUIRaidFrames")
@@ -413,6 +463,7 @@ local SLOT_KEYS = {
                               "general.classicBorderAllSepSize", "general.classicBorderAllSepR",
                               "general.classicBorderAllSepG", "general.classicBorderAllSepB" },
                      seededBy = function(key)
+                         if key == "swingTimer.texture" then return "swingTimer.classicTextureSeeded" end
                          if key == "splitTex" or key:find("barTexture", 1, true) then
                              return "general.classicTextureSeeded"
                          end
@@ -457,6 +508,11 @@ if EllesmereUI.IS_FOREVER then
             if key == "appearance.colors.bgAlpha" then return "blizzBgAlphaSeeded" end
             return "classicSeeded"
         end }
+    -- The Swing Timer follows the Resource Bars row: its texture (the Classic
+    -- seed's, under a stamp of its own) rides that row's slots.
+    local rb = SLOT_KEYS.resourcebars
+    rb.keys[#rb.keys + 1] = "swingTimer.texture"
+    rb.stamps[#rb.stamps + 1] = "swingTimer.classicTextureSeeded"
 end
 -- WoW Forever's own seeds (the Nameplates Left Text its level box stands in
 -- for and the Elite/Rare Indicator box it starts unchecked, the Unit Frames
@@ -651,6 +707,8 @@ local function SwitchModuleStyle(m, to)
     if fvKeep then
         for i = 1, #fvKeep do PathSet(p, fvKeep[i], fvKeepVals[i]) end
     end
+    -- What a module does on every switch, after the flags (m.onSwitch).
+    if p and m.onSwitch then m.onSwitch(p, to) end
 end
 
 -- The stock style most loaded modules use ("blizzard" on a tie or none):
@@ -677,9 +735,14 @@ local BlizzStyle = {}
 EllesmereUI.BlizzStyle = BlizzStyle
 
 local STYLE_VALUES = { eui = "EllesmereUI Style", blizzard = "Blizzard Style", classic = "Classic WoW UI" }
--- The WoW Forever variant exists on the Forever client only.
+-- The WoW Forever variant exists on the Forever client only. Named as a
+-- style, so a requirement tooltip never reads as the game client.
 if IS_FOREVER then
-    STYLE_VALUES.forever = "WoW Forever"
+    STYLE_VALUES.forever = "WoW Forever Style"
+end
+
+local function SupportsStyle(m, styleKey)
+    return not m.styles or m.styles[styleKey]
 end
 
 -- The style the module currently RENDERS (its session latch, not the profile
@@ -716,6 +779,58 @@ end
 -- unknown keys and for disabled modules.
 function BlizzStyle.Get(key)
     return BlizzStyle.Active(key) ~= "eui"
+end
+-- True while any loaded module renders a stock look this session (the
+-- Appearance header then says that fonts and colors reach every style).
+function BlizzStyle.AnyStock()
+    for i = 1, #MODULES do
+        local m = MODULES[i]
+        if NS(m.folder) ~= nil and m.active() ~= "eui" then return true end
+    end
+    return false
+end
+-- The style the module's PROFILE picks ("eui", "blizzard", "classic" or
+-- "forever"): what its next load renders, a switch waiting for its reload
+-- included. "eui" for unknown keys and for disabled modules.
+function BlizzStyle.ProfileStyle(key)
+    local m = BY_KEY[key]
+    return m and m.get() or "eui"
+end
+-- True when the module keeps keys per look (its slots), so a texture there
+-- may be one of them. False for unknown keys and for a spec that swaps only
+-- across the WoW Forever variant (its other looks share one slot).
+function BlizzStyle.HasSlots(key)
+    local m = BY_KEY[key]
+    local spec = m and m.slots
+    return spec ~= nil and not spec.foreverOnly
+end
+-- The EllesmereUI look's saved slot of a module whose profile picks another
+-- style: the table its next switch back loads. nil while the profile picks
+-- EllesmereUI Style, or when the slot does not exist (never made here: a
+-- partial slot would clear every key it does not hold at that switch).
+-- Read raw. The Appearance themes write a Bar Texture into it.
+function BlizzStyle.EuiSlot(key)
+    local m = BY_KEY[key]
+    local spec = m and m.slots
+    if not (spec and m.profile) or spec.foreverOnly or m.get() == "eui" then return nil end
+    local p = m.profile()
+    local slots = type(p) == "table" and rawget(p, spec.store or "_styleSlots")
+    local s = type(slots) == "table" and rawget(slots, "eui")
+    if type(s) == "table" then return s end
+    return nil
+end
+-- True when `path` (dotted, from the module's style profile) is one of the
+-- keys its style slots keep.
+function BlizzStyle.IsSlotKey(key, path)
+    local m = BY_KEY[key]
+    local spec = m and m.slots
+    if not spec or spec.foreverOnly or type(path) ~= "string" then return false end
+    local keys = spec.keys
+    if type(keys) == "function" then keys = keys() end
+    for i = 1, #(keys or {}) do
+        if keys[i] == path then return true end
+    end
+    return false
 end
 -- A style chosen for the whole UI at once (the first-install picker, Apply to
 -- All) also swaps the global font through per-style slots in the per-profile
@@ -795,7 +910,7 @@ local function ApplyWholeUIWindows(styleKey, legacy)
     if prof then prof.windowSkinLook = styleKey end
 end
 
--- Every loaded module to one style at once, no prompt: the first-install
+-- Every loaded module taking part in first-install, no prompt: the first-install
 -- style picker (EllesmereUI_StyleChoicePopup.lua) writes the flags and
 -- reloads itself, and on the Forever client so does the module picker (the
 -- WoW Forever look a fresh install starts on, written as its reload is
@@ -808,7 +923,9 @@ function BlizzStyle.ApplyAll(styleKey)
     local legacy = InferredStockStyle()
     for i = 1, #MODULES do
         local m = MODULES[i]
-        if m.profile() then SwitchModuleStyle(m, styleKey) end
+        if m.firstInstall ~= false and SupportsStyle(m, styleKey) and m.profile() then
+            SwitchModuleStyle(m, styleKey)
+        end
     end
     ApplyWholeUIFont(styleKey, legacy)
     ApplyWholeUIWindows(styleKey, legacy)
@@ -838,7 +955,6 @@ function BlizzStyle.ClassicBorderSizeCfg(get, set, opts)
     local CF = EllesmereUI.ClassicFrame
     local def = (CF and CF.BORDER_DEFAULT) or 60
     return { type = "slider", text = "Border Size", min = 25, max = 100, step = 5,
-      tooltip = "Size of the Classic frame around the bar.",
       disabled = opts and opts.disabled,
       disabledTooltip = opts and opts.disabledTooltip,
       getValue = function() return get() or def end,
@@ -925,7 +1041,7 @@ function BlizzStyle.Note(parent, y, key)
     btn:SetPoint("RIGHT", row, "RIGHT", -20, 0)
     btn:SetFrameLevel(row:GetFrameLevel() + 2)
     EllesmereUI.MakeStyledButton(btn, "Open Style", 11, EllesmereUI.WB_COLOURS, function()
-        EllesmereUI:NavigateToElementSettings(GLOBAL_KEY, PAGE_STYLE)
+        EllesmereUI:NavigateToElementSettings(APPEARANCE_KEY, PAGE_STYLE)
     end)
     return y - ROW_H
 end
@@ -965,13 +1081,13 @@ local function PromptStyleChanges(changes, wholeUIStyle)
         end,
     })
 end
--- Apply to All's batch for `styleKey`: every loaded module whose flag differs
--- (disabled modules have no profile to write; matching ones need no reload).
+-- Apply to All's batch for `styleKey`: every loaded module that supports it
+-- and whose flag differs.
 local function StyleChangesFor(styleKey)
     local changes = {}
     for i = 1, #MODULES do
         local m = MODULES[i]
-        if NS(m.folder) ~= nil and m.get() ~= styleKey then
+        if SupportsStyle(m, styleKey) and NS(m.folder) ~= nil and m.get() ~= styleKey then
             changes[#changes + 1] = { m = m, key = styleKey }
         end
     end
@@ -979,7 +1095,7 @@ local function StyleChangesFor(styleKey)
 end
 
 -------------------------------------------------------------------------------
---  Page builder (dispatched from the Global Settings module registration)
+--  Page builder (dispatched from the Appearance module registration)
 -------------------------------------------------------------------------------
 
 function _G._EUI_BuildStylePage(pageName, parent, yOffset)
@@ -1002,7 +1118,7 @@ function _G._EUI_BuildStylePage(pageName, parent, yOffset)
     local HERO_H = BTN_TOP + BTN_H + 4
     local hasHero = EllesmereUI.BuildStyleCards ~= nil
     if hasHero and not EllesmereUI._prebuilding then
-        local FONT = EllesmereUI._font or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\Expressway.ttf"
+        local FONT = EllesmereUI._font or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\EUI Highway.ttf"
         local EG = EllesmereUI.ELLESMERE_GREEN
         local host = CreateFrame("Frame", nil, parent)
         PP.Size(host, parent:GetWidth() - EllesmereUI.CONTENT_PAD * 2, HERO_H)
@@ -1040,15 +1156,14 @@ function _G._EUI_BuildStylePage(pageName, parent, yOffset)
         })
         if cards then
             local function RefreshCards()
-                local loaded = 0
-                for i = 1, #MODULES do
-                    if NS(MODULES[i].folder) ~= nil then loaded = loaded + 1 end
-                end
                 for key, handle in pairs(cards) do
-                    local differ = 0
+                    local loaded, differ = 0, 0
                     for i = 1, #MODULES do
                         local m = MODULES[i]
-                        if NS(m.folder) ~= nil and m.get() ~= key then differ = differ + 1 end
+                        if SupportsStyle(m, key) and NS(m.folder) ~= nil then
+                            loaded = loaded + 1
+                            if m.get() ~= key then differ = differ + 1 end
+                        end
                     end
                     local inUse = loaded > 0 and differ == 0
                     local pickable = differ > 0 or FontPending(key)
@@ -1093,15 +1208,17 @@ function _G._EUI_BuildStylePage(pageName, parent, yOffset)
                 local items = {}
                 for i = 1, #MODULES do
                     local m = MODULES[i]
-                    local function Off() return not Loaded(m) end
-                    items[i] = { key = m.key, label = m.display, excludeFromSummaryFn = Off,
-                        lockedFn = function() return Off() or PickOf(m) == styleKey end,
-                        -- Only a disabled module explains itself; a checked one
-                        -- just reads as fixed here.
-                        lockedTooltip = function()
-                            if not Off() then return nil end
-                            return EllesmereUI.Lf("Enable %1$s to change its style.", EllesmereUI.L(m.enableName or m.display))
-                        end }
+                    if SupportsStyle(m, styleKey) then
+                        local function Off() return not Loaded(m) end
+                        items[#items + 1] = { key = m.key, label = m.display, excludeFromSummaryFn = Off,
+                            lockedFn = function() return Off() or PickOf(m) == styleKey end,
+                            -- Only a disabled module explains itself; a checked one
+                            -- just reads as fixed here.
+                            lockedTooltip = function()
+                                if not Off() then return nil end
+                                return EllesmereUI.Lf("Enable %1$s to change its style.", EllesmereUI.L(m.enableName or m.display))
+                            end }
+                    end
                 end
                 local dd, ddRefresh = EllesmereUI.BuildVisOptsCBDropdown(
                     host, handle.card:GetWidth(), host:GetFrameLevel() + 3, items,

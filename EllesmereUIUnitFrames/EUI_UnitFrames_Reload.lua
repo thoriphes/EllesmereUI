@@ -30,6 +30,32 @@ local GetCastbarColor, ApplyUnitFrameCastColor, IsKickCastbarUnit, UpdateUnitFra
     I.GetCastbarColor, I.ApplyUnitFrameCastColor, I.IsKickCastbarUnit, I.UpdateUnitFrameKickTick
 local db
 I.dbSetters[#I.dbSetters + 1] = function(v) db = v end
+-- Relaxed Animations (EllesmereUI_Motion.lua); nil while the feature is off.
+-- While its Bar Fill is on (M.ease), every health bar eases as Smooth
+-- Health Bars eases one; turning it on or off puts each built frame's choice
+-- back (nothing before they exist).
+local M
+EllesmereUI.Motion.setters[#EllesmereUI.Motion.setters + 1] = function(v)
+    M = v
+    if not db then return end
+    local SBI = Enum.StatusBarInterpolation
+    for unit, frame in pairs(frames) do
+        if type(unit) == "string" and unit:sub(1, 1) ~= "_" and type(frame) == "table" and frame.Health then
+            local s = GetSettingsForUnit(unit)
+            frame.Health.smoothing = ((s and s.smoothBars) or (v and v.ease)) and SBI.ExponentialEaseOut or SBI.Immediate
+        end
+    end
+end
+
+-- Detached portrait click overlays on the settled geometry; true while any
+-- frame wants one.
+local function SyncPortraitClicks()
+    local any = false
+    for _, frame in pairs(frames) do
+        if type(frame) == "table" and frame.Portrait and ns.UF_SyncPortraitClick(frame) then any = true end
+    end
+    return any
+end
 
 -- Blizzard Style: the per-unit geometry re-applies inside a reload each run
 -- the stock pass from UpdateBordersForScale's tail, only for the re-anchors
@@ -51,8 +77,6 @@ ReloadFramesBody = function()
     if InCombatLockdown() then
         return
     end
-
-    ApplyEnemyColors()
 
     -- Normalize opacity values: old profiles stored 0-1 floats, new format is 0-100 integers
     do
@@ -81,6 +105,109 @@ ReloadFramesBody = function()
     local castbarColor = GetCastbarColor()
     local castbarOpacity = profile.castbarOpacity
     local enabled = profile.enabledFrames
+
+    -- A frame's castbar pass (focus, and the pet when it has one): size, icon,
+    -- border, colors and text from the unit's settings.
+    local function ApplyUnitCastbar(frame, unit, settings)
+        if frame.Castbar then
+            local castbarBg = frame.Castbar:GetParent()
+            if castbarBg then
+                if settings.showCastbar ~= false then
+                    if not frame:IsElementEnabled("Castbar") then
+                        frame:EnableElement("Castbar")
+                    end
+                    local cbW3 = settings.castbarWidth or 181
+                    local cbH3 = settings.castbarHeight or 14
+                    PP.Size(castbarBg, cbW3, cbH3)
+                    if castbarBg._bgTex then
+                        local cbg = settings.castBgColor
+                        castbarBg._bgTex:SetColorTexture(cbg and cbg.r or 0, cbg and cbg.g or 0, cbg and cbg.b or 0, settings.castBgAlpha or 0.5)
+                    end
+                    local fIconOffX, fIconOffY = CastIconOffsets(unit, settings)
+                    LayoutCastbarIcon(frame.Castbar, CastIconInWidth(unit, settings), settings.castbarHeight or 14, CastIconOnRight(unit, settings), fIconOffX, fIconOffY, CastIconShown(unit, settings), settings.castbarStockBorderScale,
+                        ns.UF_CastIconPortrait(frame.Castbar, frame, settings, unit))
+                    ns.UF_ApplyCastBorder(frame.Castbar, settings, nil, unit)
+                    if frame.Castbar._iconFrame then
+                        PP.Size(frame.Castbar._iconFrame, cbH3, cbH3)
+                        if not frame.Castbar:IsShown() then
+                            frame.Castbar._iconFrame:Hide()
+                        elseif settings.showCastIcon == false then
+                            frame.Castbar._iconFrame:Hide()
+                        else
+                            frame.Castbar._iconFrame:Show()
+                        end
+                    end
+                    -- Position owned by centralized unlock system
+                    -- Respect hide-while-not-casting: only show bg if inactive hiding is off or cast is active
+                    if settings.castbarHideWhenInactive and not frame.Castbar:IsShown() then
+                        castbarBg:Hide()
+                    else
+                        castbarBg:Show()
+                    end
+                else
+                    if frame:IsElementEnabled("Castbar") then
+                        frame:DisableElement("Castbar")
+                    end
+                    frame.Castbar:Hide()
+                    castbarBg:Hide()
+                end
+            end
+            -- Store per-unit settings for PostCastStart
+            frame.Castbar._eufSettings = settings
+            -- A glow already showing takes new Important Cast Glow settings now.
+            if frame.Castbar._impGlowActive then ns.UpdateUnitFrameImportantGlow(frame.Castbar) end
+            -- Resolve per-unit fill color
+            local fCbColor = castbarColor
+            if settings.castbarFillColor then
+                fCbColor = settings.castbarFillColor
+            end
+            -- Fill Opacity below 100: tint layer carries the visible
+            -- fill; zero the base so it cannot bleed through.
+            frame.Castbar:SetStatusBarColor(fCbColor.r, fCbColor.g, fCbColor.b,
+                ((settings.castFillOpacity or 100) < 100) and 0 or castbarOpacity)
+            ns.ApplyCastFillOpacity(frame.Castbar, settings)
+            if frame.Castbar:IsShown() then
+                ApplyUnitFrameCastColor(frame.Castbar)
+                UpdateUnitFrameKickTick(frame.Castbar)
+            end
+            -- Apply cast bar text settings
+            if frame.Castbar.Text then
+                local snSz = settings.castSpellNameSize or 11
+                SetFSFont(frame.Castbar.Text, snSz)
+                local snC = settings.castSpellNameColor or { r=1, g=1, b=1 }
+                frame.Castbar.Text:SetTextColor(snC.r, snC.g, snC.b)
+            end
+            if frame.Castbar.Time then
+                local dtSz = settings.castDurationSize or 10
+                SetFSFont(frame.Castbar.Time, dtSz)
+                local dtC = settings.castDurationColor or { r=1, g=1, b=1 }
+                frame.Castbar.Time:SetTextColor(dtC.r, dtC.g, dtC.b)
+                frame.Castbar._showDuration = settings.showCastDuration ~= false
+                frame.Castbar._durationSize = dtSz
+                if frame.Castbar._showDuration and frame.Castbar:IsShown() then
+                    frame.Castbar.Time:Show()
+                elseif not frame.Castbar._showDuration then
+                    frame.Castbar.Time:Hide()
+                end
+            end
+            if frame.Castbar.Target then
+                local tsSz = settings.castSpellTargetSize or 11
+                SetFSFont(frame.Castbar.Target, tsSz)
+                local tsC = settings.castSpellTargetColor or { r=1, g=1, b=1 }
+                frame.Castbar.Target:SetTextColor(tsC.r, tsC.g, tsC.b)
+                frame.Castbar._showTarget = settings.showCastTarget ~= false
+                frame.Castbar._nameSide = settings.castSpellNameSide or "left"
+                frame.Castbar._tgtSide  = settings.castSpellTargetSide or "right"
+                frame.Castbar._durSide  = settings.castDurationSide or "right"
+                if not frame.Castbar._showTarget then
+                    frame.Castbar.Target:Hide()
+                end
+                if frame.Castbar._layoutTextZones then
+                    frame.Castbar:_layoutTextZones()
+                end
+            end
+        end
+    end
 
     -- Apply frame strata to all spawned unit frames
     local ufStrata = profile.frameStrata or "MEDIUM"
@@ -143,7 +270,7 @@ ReloadFramesBody = function()
 
     -- Uses global font
     local donorFontPath = EllesmereUI.GetFontPath("unitFrames")
-        or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\Expressway.TTF"
+        or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\EUI Highway.ttf"
 
     -- Live enable/disable frames without reload
     local function ToggleFrame(unit, frame)
@@ -345,6 +472,8 @@ ReloadFramesBody = function()
                 else
                     frame.Portrait.backdrop:SetFrameLevel(frame:GetFrameLevel() + 1)
                 end
+                -- Rested Indicator on the portrait: follows its show / hide and level.
+                if frame._restFollowPortrait then frame._restFollowPortrait() end
             end
 
             if unit == "player" or unit == "target" then
@@ -483,32 +612,6 @@ ReloadFramesBody = function()
 
                         -- Update power bar border (detached only; lazily created)
                         ns.UpdatePowerBorder(frame.Power, settings)
-
-                        -- Gray out power bar background for generic melee NPCs
-                        if ppPos ~= "none" and (ppPos == "below" or ppPos == "above") then
-                            local shouldGray = false
-                            if unit ~= "player" and UnitExists(unit) and UnitCanAttack("player", unit) and not UnitIsPlayer(unit) then
-                                local cls = UnitClassification(unit)
-                                local isBoss = (cls == "worldboss")
-                                local isElite = (cls == "elite" or cls == "rareelite")
-                                local lvl = UnitLevel(unit)
-                                local pLvl = UnitLevel("player")
-                                local lvlOk = lvl and not (issecretvalue and issecretvalue(lvl))
-                                local pLvlOk = pLvl and not (issecretvalue and issecretvalue(pLvl))
-                                local isMB = isElite and lvlOk and (lvl == -1 or (pLvlOk and lvl >= pLvl + 1))
-                                local isCst = UnitClassBase and UnitClassBase(unit); if issecretvalue(isCst) then isCst = nil end; isCst = (isCst == "PALADIN")
-                                if not isBoss and not isMB and not isCst then shouldGray = true end
-                            end
-                            if shouldGray then
-                                frame.Power._grayedOut = true
-                                if frame.Power.bg then
-                                    frame.Power.bg:SetColorTexture(0.25, 0.25, 0.25, 1)
-                                    frame.Power.bg:SetAlpha(1)
-                                end
-                            else
-                                frame.Power._grayedOut = false
-                            end
-                        end
                     end
                     if frame.Castbar then
                         local castbarBg = frame.Castbar:GetParent()
@@ -689,7 +792,7 @@ ReloadFramesBody = function()
                                 btb.bg:SetColorTexture(bgc.r, bgc.g, bgc.b, bga)
                             end
                             if btb._applyBTBTextTags then
-                                btb._applyBTBTextTags(settings.btbLeftContent or "none", settings.btbRightContent or "none", settings.btbCenterContent or "none")
+                                btb._applyBTBTextTags(settings)
                             end
                             if btb._applyBTBTextPositions then
                                 btb._applyBTBTextPositions(settings)
@@ -698,7 +801,7 @@ ReloadFramesBody = function()
                             btb:Show()
                         end
                     elseif frame.BottomTextBar then
-                        frame.BottomTextBar:Hide()
+                        ns.UF_HideBottomTextBar(frame.BottomTextBar)
                     end
 
                     UpdateBordersForScale(frame, unit)
@@ -804,32 +907,6 @@ ReloadFramesBody = function()
 
                         -- Update power bar border (detached only; lazily created)
                         ns.UpdatePowerBorder(frame.Power, settings)
-
-                        -- Gray out power bar background for generic melee NPCs
-                        if ppPos ~= "none" and (ppPos == "below" or ppPos == "above") then
-                            local shouldGray = false
-                            if unit ~= "player" and UnitExists(unit) and UnitCanAttack("player", unit) and not UnitIsPlayer(unit) then
-                                local cls = UnitClassification(unit)
-                                local isBoss = (cls == "worldboss")
-                                local isElite = (cls == "elite" or cls == "rareelite")
-                                local lvl = UnitLevel(unit)
-                                local pLvl = UnitLevel("player")
-                                local lvlOk = lvl and not (issecretvalue and issecretvalue(lvl))
-                                local pLvlOk = pLvl and not (issecretvalue and issecretvalue(pLvl))
-                                local isMB = isElite and lvlOk and (lvl == -1 or (pLvlOk and lvl >= pLvl + 1))
-                                local isCst = UnitClassBase and UnitClassBase(unit); if issecretvalue(isCst) then isCst = nil end; isCst = (isCst == "PALADIN")
-                                if not isBoss and not isMB and not isCst then shouldGray = true end
-                            end
-                            if shouldGray then
-                                frame.Power._grayedOut = true
-                                if frame.Power.bg then
-                                    frame.Power.bg:SetColorTexture(0.25, 0.25, 0.25, 1)
-                                    frame.Power.bg:SetAlpha(1)
-                                end
-                            else
-                                frame.Power._grayedOut = false
-                            end
-                        end
                     end
 
                     -- Reposition name and health text
@@ -874,7 +951,7 @@ ReloadFramesBody = function()
                                 btb.bg:SetColorTexture(bgc.r, bgc.g, bgc.b, bga)
                             end
                             if btb._applyBTBTextTags then
-                                btb._applyBTBTextTags(settings.btbLeftContent or "none", settings.btbRightContent or "none", settings.btbCenterContent or "none")
+                                btb._applyBTBTextTags(settings)
                             end
                             if btb._applyBTBTextPositions then
                                 btb._applyBTBTextPositions(settings)
@@ -883,7 +960,7 @@ ReloadFramesBody = function()
                             btb:Show()
                         end
                     elseif frame.BottomTextBar then
-                        frame.BottomTextBar:Hide()
+                        ns.UF_HideBottomTextBar(frame.BottomTextBar)
                     end
 
                     -- Castbar (target)
@@ -1152,7 +1229,7 @@ ReloadFramesBody = function()
                             btb.bg:SetColorTexture(bgc.r, bgc.g, bgc.b, bga)
                         end
                         if btb._applyBTBTextTags then
-                            btb._applyBTBTextTags(settings.btbLeftContent or "none", settings.btbRightContent or "none", settings.btbCenterContent or "none")
+                            btb._applyBTBTextTags(settings)
                         end
                         if btb._applyBTBTextPositions then
                             btb._applyBTBTextPositions(settings)
@@ -1161,108 +1238,11 @@ ReloadFramesBody = function()
                         btb:Show()
                     end
                 elseif frame.BottomTextBar then
-                    frame.BottomTextBar:Hide()
+                    ns.UF_HideBottomTextBar(frame.BottomTextBar)
                 end
 
                 -- Castbar (focus)
-                if frame.Castbar then
-                    local castbarBg = frame.Castbar:GetParent()
-                    if castbarBg then
-                        if settings.showCastbar ~= false then
-                            if not frame:IsElementEnabled("Castbar") then
-                                frame:EnableElement("Castbar")
-                            end
-                            local cbW3 = settings.castbarWidth or 181
-                            local cbH3 = settings.castbarHeight or 14
-                            PP.Size(castbarBg, cbW3, cbH3)
-                            if castbarBg._bgTex then
-                                local cbg = settings.castBgColor
-                                castbarBg._bgTex:SetColorTexture(cbg and cbg.r or 0, cbg and cbg.g or 0, cbg and cbg.b or 0, settings.castBgAlpha or 0.5)
-                            end
-                            local fIconOffX, fIconOffY = CastIconOffsets("focus", settings)
-                            LayoutCastbarIcon(frame.Castbar, CastIconInWidth("focus", settings), settings.castbarHeight or 14, CastIconOnRight("focus", settings), fIconOffX, fIconOffY, CastIconShown("focus", settings), settings.castbarStockBorderScale,
-                                ns.UF_CastIconPortrait(frame.Castbar, frame, settings, "focus"))
-                            ns.UF_ApplyCastBorder(frame.Castbar, settings, nil, "focus")
-                            if frame.Castbar._iconFrame then
-                                PP.Size(frame.Castbar._iconFrame, cbH3, cbH3)
-                                if not frame.Castbar:IsShown() then
-                                    frame.Castbar._iconFrame:Hide()
-                                elseif settings.showCastIcon == false then
-                                    frame.Castbar._iconFrame:Hide()
-                                else
-                                    frame.Castbar._iconFrame:Show()
-                                end
-                            end
-                            -- Position owned by centralized unlock system
-                            -- Respect hide-while-not-casting: only show bg if inactive hiding is off or cast is active
-                            if settings.castbarHideWhenInactive and not frame.Castbar:IsShown() then
-                                castbarBg:Hide()
-                            else
-                                castbarBg:Show()
-                            end
-                        else
-                            if frame:IsElementEnabled("Castbar") then
-                                frame:DisableElement("Castbar")
-                            end
-                            frame.Castbar:Hide()
-                            castbarBg:Hide()
-                        end
-                    end
-                    -- Store per-unit settings for PostCastStart
-                    frame.Castbar._eufSettings = settings
-                    -- A glow already showing takes new Important Cast Glow settings now.
-                    if frame.Castbar._impGlowActive then ns.UpdateUnitFrameImportantGlow(frame.Castbar) end
-                    -- Resolve per-unit fill color
-                    local fCbColor = castbarColor
-                    if settings.castbarFillColor then
-                        fCbColor = settings.castbarFillColor
-                    end
-                    -- Fill Opacity below 100: tint layer carries the visible
-                    -- fill; zero the base so it cannot bleed through.
-                    frame.Castbar:SetStatusBarColor(fCbColor.r, fCbColor.g, fCbColor.b,
-                        ((settings.castFillOpacity or 100) < 100) and 0 or castbarOpacity)
-                    ns.ApplyCastFillOpacity(frame.Castbar, settings)
-                    if frame.Castbar:IsShown() then
-                        ApplyUnitFrameCastColor(frame.Castbar)
-                        UpdateUnitFrameKickTick(frame.Castbar)
-                    end
-                    -- Apply cast bar text settings
-                    if frame.Castbar.Text then
-                        local snSz = settings.castSpellNameSize or 11
-                        SetFSFont(frame.Castbar.Text, snSz)
-                        local snC = settings.castSpellNameColor or { r=1, g=1, b=1 }
-                        frame.Castbar.Text:SetTextColor(snC.r, snC.g, snC.b)
-                    end
-                    if frame.Castbar.Time then
-                        local dtSz = settings.castDurationSize or 10
-                        SetFSFont(frame.Castbar.Time, dtSz)
-                        local dtC = settings.castDurationColor or { r=1, g=1, b=1 }
-                        frame.Castbar.Time:SetTextColor(dtC.r, dtC.g, dtC.b)
-                        frame.Castbar._showDuration = settings.showCastDuration ~= false
-                        frame.Castbar._durationSize = dtSz
-                        if frame.Castbar._showDuration and frame.Castbar:IsShown() then
-                            frame.Castbar.Time:Show()
-                        elseif not frame.Castbar._showDuration then
-                            frame.Castbar.Time:Hide()
-                        end
-                    end
-                    if frame.Castbar.Target then
-                        local tsSz = settings.castSpellTargetSize or 11
-                        SetFSFont(frame.Castbar.Target, tsSz)
-                        local tsC = settings.castSpellTargetColor or { r=1, g=1, b=1 }
-                        frame.Castbar.Target:SetTextColor(tsC.r, tsC.g, tsC.b)
-                        frame.Castbar._showTarget = settings.showCastTarget ~= false
-                        frame.Castbar._nameSide = settings.castSpellNameSide or "left"
-                        frame.Castbar._tgtSide  = settings.castSpellTargetSide or "right"
-                        frame.Castbar._durSide  = settings.castDurationSide or "right"
-                        if not frame.Castbar._showTarget then
-                            frame.Castbar.Target:Hide()
-                        end
-                        if frame.Castbar._layoutTextZones then
-                            frame.Castbar:_layoutTextZones()
-                        end
-                    end
-                end
+                ApplyUnitCastbar(frame, "focus", settings)
 
                 UpdateBordersForScale(frame, unit)
                 ReparentBarsToClip(frame, ns.UF_PowerPos(settings), settings)
@@ -1270,9 +1250,9 @@ ReloadFramesBody = function()
             elseif unit == "pet" or unit == "targettarget" or unit == "focustarget" then
                 -- Pet, ToT and FoT all share the same simple-frame layout:
                 -- optional portrait on either side, health bar filling the rest.
-                -- A WoW Forever pet adds its own power bar (built at spawn): an
-                -- attached bar grows the stack and the portrait squares off it.
-                local miniPower = (unit == "pet" and ns.UF_PetHasPower and not ns.UF_Blizz()) and frame.Power or nil
+                -- An EUI mini power bar (built at spawn), when attached, grows
+                -- the stack and the portrait squares off it.
+                local miniPower = (ns.UF_MiniHasPower(unit) and not ns.UF_Blizz()) and frame.Power or nil
                 local miniPpPos = miniPower and (settings.powerPosition or "below") or "none"
                 local miniPowerH = (miniPpPos == "below" or miniPpPos == "above") and (settings.powerHeight or 6) or 0
                 local miniAboveOff = (miniPpPos == "above") and miniPowerH or 0
@@ -1337,6 +1317,7 @@ ReloadFramesBody = function()
                     end
                 end
 
+                if unit == "pet" and frame.Castbar then ApplyUnitCastbar(frame, unit, settings) end
                 UpdateBordersForScale(frame, unit)
                 ReparentBarsToClip(frame, ns.UF_PowerPos(settings), settings)
 
@@ -1414,30 +1395,6 @@ ReloadFramesBody = function()
                         frame.Power:Show()
                     end
                     if frame.Power._applyPowerPercentText then frame.Power._applyPowerPercentText(settings) end
-
-                    -- Gray out power bar background for generic melee NPCs
-                    if bPpPos ~= "none" and (bPpPos == "below" or bPpPos == "above") then
-                        local shouldGray = false
-                        if UnitExists(unit) and UnitCanAttack("player", unit) and not UnitIsPlayer(unit) then
-                            local cls = UnitClassification(unit)
-                            local isBoss = (cls == "worldboss")
-                            local isElite = (cls == "elite" or cls == "rareelite")
-                            local lvl = UnitLevel(unit)
-                            local pLvl = UnitLevel("player")
-                            local isMB = isElite and (lvl == -1 or (pLvl and lvl >= pLvl + 1))
-                            local isCst = UnitClassBase and UnitClassBase(unit); if issecretvalue(isCst) then isCst = nil end; isCst = (isCst == "PALADIN")
-                            if not isBoss and not isMB and not isCst then shouldGray = true end
-                        end
-                        if shouldGray then
-                            frame.Power._grayedOut = true
-                            if frame.Power.bg then
-                                frame.Power.bg:SetColorTexture(0.25, 0.25, 0.25, 1)
-                                frame.Power.bg:SetAlpha(1)
-                            end
-                        else
-                            frame.Power._grayedOut = false
-                        end
-                    end
                 end
 
                 -- Castbar (boss)
@@ -1576,17 +1533,16 @@ ReloadFramesBody = function()
             ApplyDarkTheme(frame.Health, unit)  -- re-anchors health.bg for the new axis
             UpdateAbsorbBarReverseFill(frame, settings.healthReverseFill and true or false, settings)
             ns.UF_HealPredApply(frame, unit, settings)
+            ns.UF_MaxHpApply(frame, unit)
             ns.UF_AbsorbGlowApply(frame, unit)
-            -- Smooth bar interpolation (live toggle without /reload)
-            if settings.smoothBars then
+            -- Smooth bar interpolation (live toggle without /reload; Relaxed
+            -- Animations' Bar Fill eases it too)
+            if settings.smoothBars or (M and M.ease) then
                 frame.Health.smoothing = Enum and Enum.StatusBarInterpolation
                     and Enum.StatusBarInterpolation.ExponentialEaseOut
             else
                 frame.Health.smoothing = Enum and Enum.StatusBarInterpolation
                     and Enum.StatusBarInterpolation.Immediate
-            end
-            if frame.Health.ForceUpdate then
-                frame.Health:ForceUpdate()
             end
 
             -- Apply power bar opacity
@@ -1610,27 +1566,40 @@ ReloadFramesBody = function()
                     if not s2 then return end
                     local useP = s2.powerPercentPowerColor ~= false
                     local bR, bG, bB
+                    -- PLAIN stand-ins for bR
+                    local haveBase, baseSecret = false, false
                     if not useP then
                         local cf = s2.customPowerFillColor
                         if cf then bR, bG, bB = cf.r, cf.g, cf.b else bR, bG, bB = 0, 0, 1 end
+                        haveBase = true
                     else
-                        -- Secret-safe per-unit power color (player via token,
-                        -- non-player via the clean integer type), so custom power
-                        -- colors apply on EVERY unit independent of oUF's sync.
-                        bR, bG, bB = EllesmereUI.ResolveUnitPowerColor(unit)
+                        if s2.powerClassColored then
+                            haveBase, bR, bG, bB = ns.UF_PowerClassColor(unit)
+                            baseSecret = haveBase and issecretvalue(bR)
+                        end
+                        if not haveBase then
+                            -- Secret-safe per-unit power color (player via token,
+                            -- non-player via the clean integer type), so custom power
+                            -- colors apply on EVERY unit independent of oUF's sync.
+                            bR, bG, bB = EllesmereUI.ResolveUnitPowerColor(unit)
+                            haveBase = bR ~= nil
+                        end
                     end
-                    if s2.powerGradientEnabled and bR then
+                    if s2.powerGradientEnabled and haveBase and not baseSecret then
                         local gc = s2.powerGradientColor
                         local ga = s2.powerBarOpacity or 100
                         if ga > 1.0 then ga = ga / 100 end
+                        local er, eg, eb = gc and gc.r or 0.20, gc and gc.g or 0.20, gc and gc.b or 0.80
+                        -- End mode (powerGradientEndMode; unset = the picked end color).
+                        local endMode = s2.powerGradientEndMode
+                        if endMode then er, eg, eb = ns.UF_GradientEndRGB(endMode, unit, unit, er, eg, eb, self._euiPTok) end
                         ApplyBarGradient(self:GetStatusBarTexture(), s2.powerGradientDir or "HORIZONTAL",
-                            bR, bG, bB, ga,
-                            gc and gc.r or 0.20, gc and gc.g or 0.20, gc and gc.b or 0.80, ga)
+                            bR, bG, bB, ga, er, eg, eb, ga)
                     elseif not useP then
                         local cf = s2.customPowerFillColor
                         if cf then self:SetStatusBarColor(cf.r, cf.g, cf.b) else self:SetStatusBarColor(0, 0, 1) end
-                    elseif bR then
-                        -- Power-color mode (no gradient): explicitly paint the bar so it
+                    elseif haveBase then
+                        -- Power/class-color mode (no gradient): explicitly paint the bar so it
                         -- doesn't depend on oUF's colors.power being synced.
                         self:SetStatusBarColor(bR, bG, bB)
                     end
@@ -1640,8 +1609,10 @@ ReloadFramesBody = function()
                         local pr, pg, pb = EllesmereUI.ResolveUnitPowerColor(unit)
                         if pr then
                             local f = EllesmereUI.GetPowerBgDarkenFactor()
-                            self.bg:SetColorTexture(pr * f, pg * f, pb * f, 1)
+                            ns.UF_PaintPowerBg(self.bg, s2, pr * f, pg * f, pb * f, nil, unit)
                         end
+                    elseif s2.powerBgGradientEndMode and self.bg then
+                        ns.UF_PowerBgFollowEnd(self, s2, unit)
                     end
                     -- Keep the power-percent text color in sync with this unit
                     -- (per-unit power color; set up in CreatePowerBar). Gated on
@@ -1655,18 +1626,22 @@ ReloadFramesBody = function()
                     local btb = frame.BottomTextBar
                     if btb and btb._applyBTBPowerColors then btb._applyBTBPowerColors(s2) end
                 end
+                -- Forced: the Textured Background swap above (ApplyHealthBarTexture)
+                -- may have reset the texture under an unchanged Gradient.
                 local customBg = settings.customPowerBgColor
                 if customBg and frame.Power.bg then
-                    frame.Power.bg:SetColorTexture(customBg.r, customBg.g, customBg.b, 1)
+                    ns.UF_PaintPowerBg(frame.Power.bg, settings, customBg.r, customBg.g, customBg.b, true, unit)
                 elseif frame.Power.bg then
-                    frame.Power.bg:SetColorTexture(17/255, 17/255, 17/255, 1)
+                    ns.UF_PaintPowerBg(frame.Power.bg, settings, 17/255, 17/255, 17/255, true, unit)
                 end
+                -- The repaint above clears any gray: the pass's closing repaint
+                -- (ApplyEnemyColors) grays an ordinary enemy's bar again.
+                frame.Power._grayedOut = false
                 frame.Power:SetReverseFill(settings.powerReverseFill and true or false)
                 -- Reverse-fill direction is only final here; re-derive Fill Opacity state
                 -- (ApplyPowerBarAlpha above ran before this SetReverseFill, so a direction
                 -- change would otherwise leave the bg anchored to the wrong side).
                 ApplyPowerBarAlpha(frame.Power, UnitToSettingsKey(unit))
-                if frame.Power.ForceUpdate then frame.Power:ForceUpdate() end
                 if unit == "player" then
                     ns.UF_SetupPowerCost(frame.Power, settings)
                     ns.UF_PowerValSync(frame)
@@ -1698,26 +1673,29 @@ ReloadFramesBody = function()
 
             if frame.unifiedBorder then
                 frame.unifiedBorder:ClearAllPoints()
-                -- Mini frames (ToT/Focus Target/Pet) may override ONLY the border
-                -- size per frame (settings.borderSizeOverride); color and texture
-                -- still inherit from the donor. nil = inherit the donor size.
+                -- Mini frames (ToT/Focus Target/Pet) may override the border size
+                -- (settings.borderSizeOverride) and its Width / Height Offset
+                -- (ns.UF_BorderOffsets) per frame; color and texture still inherit
+                -- from the donor. nil = inherit the donor's.
                 -- Boss frames paint from ns.UF_BossBorderSettings: the donor's
                 -- border until the boss Border Style leaves Inherit.
                 -- ns.UF_FrameBorderPad mirrors this apply for size matching: change the two together.
+                local boss = unit:match("^boss%d$")
                 local bsrc = donorSettings
-                if unit:match("^boss%d$") then bsrc = ns.UF_BossBorderSettings() end
+                if boss then bsrc = ns.UF_BossBorderSettings() end
                 local bs = settings.borderSizeOverride or bsrc.borderSize or 1
                 local bc = bsrc.borderColor or { r = 0, g = 0, b = 0 }
                 local btex = bsrc.borderTexture or "solid"
-                -- The donor's exact size rides along only while the size IS the
-                -- donor's own; a per-frame override is a substitute step (legacy path).
-                local bpx = nil
-                if not settings.borderSizeOverride then
-                    bpx = EllesmereUI.BorderPx(bsrc.borderSizePx, bs, btex)
-                end
+                -- The donor's exact size applies while the step matches its own (BorderPx checks).
+                local bpx = EllesmereUI.BorderPx(bsrc.borderSizePx, bs, btex)
+                local box, boy = ns.UF_BorderOffsets(UnitToSettingsKey(unit), settings, bsrc)
                 PP.Point(frame.unifiedBorder, "TOPLEFT", frame, "TOPLEFT", 0, 0)
                 PP.Point(frame.unifiedBorder, "BOTTOMRIGHT", frame, "BOTTOMRIGHT", 0, 0)
-                EllesmereUI.ApplyBorderStyle(frame.unifiedBorder, bs, bc.r, bc.g, bc.b, bsrc.borderAlpha or 1, btex, bsrc.borderTextureOffset, bsrc.borderTextureOffsetY, bsrc.borderTextureShiftX, bsrc.borderTextureShiftY, "unitframes", bs, nil, bpx)
+                EllesmereUI.ApplyBorderStyle(frame.unifiedBorder, bs, bc.r, bc.g, bc.b, bsrc.borderAlpha or 1, btex, box, boy, bsrc.borderTextureShiftX, bsrc.borderTextureShiftY, "unitframes", bs, nil, bpx,
+                    ns.UF_KeepBorderGradient(bsrc, unit, frame))
+                if not boss then
+                    ns.UF_ApplyBorderGradient(frame.unifiedBorder, bsrc, unit, frame)
+                end
             end
             -- Boss Hover/Target border: the border was just restyled to its normal
             -- color above, so re-apply the hover/target recolor (both default off,
@@ -1728,11 +1706,12 @@ ReloadFramesBody = function()
                 ns.ApplyBossBorderState(frame)
             end
 
-            -- Helper: set font on a FontString, using donor font for mini frames
+            -- Helper: set font on a FontString, using donor font for mini frames.
+            -- A font family, as SetFSFont gives.
             local function SetMiniFont(fs, sz)
                 if not fs or not fs.SetFont then return end
                 if isMiniFrame then
-                    EllesmereUI.ApplyModuleFont(fs, donorFontPath, sz or 12, "unitFrames")
+                    EllesmereUI.ApplyModuleFontFamily(fs, donorFontPath, sz or 12, "unitFrames")
                 else
                     SetFSFont(fs, sz)
                 end
@@ -1900,6 +1879,10 @@ ReloadFramesBody = function()
     -- on the geometry the sweep just settled (returns at once everywhere else).
     ns.UF_ApplyForeverComboArc()
 
+    -- Detached portrait click overlays, and once more next frame (anchors still
+    -- resolving) only while a frame uses one.
+    if SyncPortraitClicks() then C_Timer.After(0, SyncPortraitClicks) end
+
     -- Rounded corners (EllesmereUI_RoundedCorners.lua), on the settled
     -- geometry. The radius rides with the border source, like the border; a
     -- detached power bar rounds on its own with the same radius. An attached
@@ -1912,6 +1895,10 @@ ReloadFramesBody = function()
             local src = isBoss and ns.UF_BossBorderSettings()
                 or (isMini and GetMiniDonorSettings(unit)) or GetSettingsForUnit(unit)
             local us = GetSettingsForUnit(unit)
+            if frame._euiBorderColorSource or (src and (src.borderClassColored or ns.UF_ClassificationBorderEnabled(src, unit)
+                or ns.UF_KeepBorderGradient(src, unit))) then
+                ns.UF_SyncBorderColor(frame, unit, src)
+            end
             local radius = (not frame._blizzArtFrame and src and src.cornerRadius) or 0
             local corners = src and src.cornerMask
             local power = frame.Power
@@ -1952,6 +1939,9 @@ ReloadFramesBody = function()
                     EllesmereUI.RoundCorners(power, 0)
                 end
             end
+            -- The cast bar's own Corner Radius, after every texture and border
+            -- pass of the sweep (nothing while unset and never rounded).
+            if frame.Castbar then ns.UF_RoundCastBar(frame.Castbar, us, unit) end
         end
     end
 
@@ -1966,12 +1956,18 @@ ReloadFramesBody = function()
     -- Reload-all also SWEEPS stale bar ids (a previous profile's bars must
     -- park on swap -- field report).
     if ns.PAB_ReloadAllCustomBars then ns.PAB_ReloadAllCustomBars() end
+    ns.UF_PlayerPortraitChanged()
     -- Size matching: the unified borders were just applied, so report each
     -- frame's border pad; only a pad that really changed re-pushes its matches.
     if EllesmereUI.MatchPadChanged then
         local padKeys = ns.UF_PAD_KEYS
         for i = 1, #padKeys do EllesmereUI.MatchPadChanged(padKeys[i]) end
     end
+    -- Last: its ForceAll repaint must follow the per-frame ApplyDarkTheme, or turning
+    -- Dark Mode off left the class-colored fill dark until the next health event.
+    -- The same repaint grays the power bar of an ordinary enemy again, whose
+    -- background the pass above repainted.
+    ApplyEnemyColors()
 end
 
 -- The unit frames whose unified border can reach outside the frame (the
@@ -1979,12 +1975,12 @@ end
 -- the three cast bars (a Custom Border Style border, the Classic frame; the
 -- cast bar pass runs inside the same reload sweep).
 ns.UF_PAD_KEYS = { "player", "target", "focus", "pet", "targettarget", "focustarget",
-    "playerCastbar", "targetCastbar", "focusCastbar" }
+    "playerCastbar", "targetCastbar", "focusCastbar", "petCastbar" }
 
 -- Size matching: the width and height the unit frame's textured border draws
 -- OUTSIDE the frame, from exactly what the reload sweep's unified border apply
 -- passes (the paint that lands last: the minis take the donor's border, and a
--- per-frame Border Size override drops the donor's exact size). The border
+-- per-frame Border Size at another step drops the donor's exact size). The border
 -- wraps the frame getSize measures. nil for a solid border, under the stock
 -- looks (no EllesmereUI border), for the class resource bar and the boss
 -- stack. Reads settings only. Change together with the sweep.
@@ -1997,11 +1993,9 @@ function ns.UF_FrameBorderPad(k)
     local btex = d.borderTexture or "solid"
     if btex == "solid" then return nil end
     local bs = settings.borderSizeOverride or d.borderSize or 1
-    local bpx = nil
-    if not settings.borderSizeOverride then
-        bpx = EllesmereUI.BorderPx(d.borderSizePx, bs, btex)
-    end
-    return EllesmereUI.BorderMatchPad(bs, btex, d.borderTextureOffset, d.borderTextureOffsetY,
+    local bpx = EllesmereUI.BorderPx(d.borderSizePx, bs, btex)
+    local ox, oy = ns.UF_BorderOffsets(k, settings, d)
+    return EllesmereUI.BorderMatchPad(bs, btex, ox, oy,
         d.borderTextureShiftX, d.borderTextureShiftY, "unitframes", bs, bpx, nil, d.borderAlpha or 1)
 end
 

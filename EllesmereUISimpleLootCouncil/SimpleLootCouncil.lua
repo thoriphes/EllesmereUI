@@ -1,4 +1,5 @@
-if EUI_CLIENT_BLOCKED then return end if select(2, ...).slcInert then return end 
+if EUI_CLIENT_BLOCKED then return end if ... == "SimpleLootCouncil" and SimpleLootCouncil and SimpleLootCouncil.EDITION == "eui" then return end if (select(2, ...)).slcInert then return end
+
 
 
 local ADDON_NAME = ...
@@ -7,12 +8,13 @@ local ADDON_NAME = ...
 SimpleLootCouncil = SimpleLootCouncil or {}
 local addon = SimpleLootCouncil
 local T = addon.Locale.Text
+local Ambiguate = addon.Ambiguate
 
 
 addon.VERSION = addon.VERSION or "dev"
 
 
-addon.DEV_TOOLS = false
+addon.DEV_TOOLS = true
 
 
 
@@ -29,12 +31,17 @@ local OnAddOnLoaded, OnPlayerLogin
 local boot = CreateFrame("Frame")
 boot:RegisterEvent("ADDON_LOADED")
 boot:RegisterEvent("PLAYER_LOGIN")
-local loggedIn = false
+boot:RegisterEvent("PLAYER_LOGOUT")
+local dbReady, loggedIn = false, false
 boot:SetScript("OnEvent", function(self, event, name)
     if event == "ADDON_LOADED" then
         if name ~= ADDON_NAME then return end
         self:UnregisterEvent("ADDON_LOADED")
-        OnAddOnLoaded()
+
+        if addon.EDITION ~= "eui" or IsLoggedIn() then
+            dbReady = true
+            OnAddOnLoaded()
+        end
 
         if not loggedIn and IsLoggedIn() then
             loggedIn = true
@@ -44,33 +51,69 @@ boot:SetScript("OnEvent", function(self, event, name)
     elseif event == "PLAYER_LOGIN" and not loggedIn then
         loggedIn = true
         self:UnregisterEvent("PLAYER_LOGIN")
+        if not dbReady then
+            dbReady = true
+            OnAddOnLoaded()
+        end
         OnPlayerLogin()
+    elseif event == "PLAYER_LOGOUT" and addon.db then
+
+        addon.db.savedAt = GetServerTime()
     end
 end)
 
 
+local STANDALONE_SV = "SimpleLootCouncilDB"
+local svName = STANDALONE_SV
 
-local svName = "SimpleLootCouncilDB"
+local function Trace(e)
+    local stack = debugstack and debugstack(2, 6, 0)
+    return tostring(e) .. (stack and ("\n" .. tostring(stack)) or "")
+end
+
+local function Step(label, fn, ...)
+    local args, count = { ... }, select("#", ...)
+    local result
+    local ok, err = xpcall(function() result = fn(unpack(args, 1, count)) end, Trace)
+    if not ok then
+        addon.Log:Bug("Core", "load step " .. label .. " failed: " .. tostring(err))
+    end
+    return ok, result
+end
 
 function OnAddOnLoaded()
-    svName = addon.SAVED_VARIABLES or "SimpleLootCouncilDB"
-    if addon.AdoptSavedVariables then addon.AdoptSavedVariables() end
-    _G[svName] = _G[svName] or {}
-    local db = _G[svName]
+    svName = addon.SAVED_VARIABLES or STANDALONE_SV
+    local db = type(_G[svName]) == "table" and _G[svName] or {}
+    if svName ~= STANDALONE_SV then
+
+        local mirror = type(_G[STANDALONE_SV]) == "table" and _G[STANDALONE_SV] or nil
+        local reconciled, merged = Step("Reconcile", addon.SharedSaved.Reconcile, db, mirror)
+        if reconciled and type(merged) == "table" then
+            db = merged
+            local standalone = C_AddOns.IsAddOnLoaded and select(2, C_AddOns.IsAddOnLoaded("SimpleLootCouncil"))
+            if mirror or standalone then _G[STANDALONE_SV] = db end
+        end
+    end
+    Step("Expire", addon.SharedSaved.Expire, db)
+    Step("Compact", addon.SharedSaved.Compact, db)
+    _G[svName] = db
 
 
 
     if db.pseudoLocale then addon.Locale.Pseudo(true) end
 
 
-    pendingNotices = addon.RunMigrations(db)
-    addon.ApplyDefaults(db, addon.defaults)
+    local migrated, notices = Step("RunMigrations", addon.RunMigrations, db)
+    pendingNotices = migrated and type(notices) == "table" and notices or {}
+    Step("ApplyDefaults", addon.ApplyDefaults, db, addon.defaults)
 
     addon.db = db
 
 
-    addon.Log:Init(db)
-    addon.Log:I("Core", "loaded", addon.VERSION, "schema", db.schemaVersion)
+    Step("Log:Init", addon.Log.Init, addon.Log, db)
+
+    addon.Log:I("Core", "loaded", addon.VERSION, "schema", db.schemaVersion,
+        "edition", addon.EDITION == "eui" and "eui" or "sa", "saved", svName)
     for _, rejected in ipairs(addon.Locale.rejected) do
         addon.Log:W("Locale", "rejected", rejected.key, rejected.reason)
     end
@@ -87,7 +130,19 @@ local function ModuleName(module)
     return "?"
 end
 
+
+local initCost = {}
+local function Clock()
+    local ms = debugprofilestop and debugprofilestop()
+    return type(ms) == "number" and ms or 0
+end
+local function Heap()
+    local kb = collectgarbage("count")
+    return type(kb) == "number" and kb or 0
+end
+
 local function Init(module, ...)
+    local started, heap = Clock(), Heap()
     local args, count = { ... }, select("#", ...)
     local ok, err = xpcall(function() module:Init(unpack(args, 1, count)) end, function(e)
         local stack = debugstack and debugstack(2, 6, 0)
@@ -96,9 +151,25 @@ local function Init(module, ...)
     if not ok then
         addon.Log:Bug("Core", "Init failed for " .. ModuleName(module) .. ": " .. tostring(err))
     end
+    initCost[#initCost + 1] = { module = module, ms = Clock() - started,
+        kb = Heap() - heap }
     return ok
 end
 addon.GuardedInit = Init
+
+local function LogLoginCost()
+    local ms, kb = 0, 0
+    for _, cost in ipairs(initCost) do ms, kb = ms + cost.ms, kb + cost.kb end
+    table.sort(initCost, function(a, b) return a.ms > b.ms end)
+    local parts = {}
+    for i = 1, math.min(6, #initCost) do
+        local cost = initCost[i]
+        parts[i] = ("%s %.1fms %dKB"):format(ModuleName(cost.module), cost.ms, cost.kb)
+    end
+    addon.Log:I("Core", ("login init %d modules %.1fms %dKB, slowest: %s"):format(
+        #initCost, ms, kb, table.concat(parts, ", ")))
+    initCost = {}
+end
 
 function OnPlayerLogin()
 
@@ -136,6 +207,7 @@ function OnPlayerLogin()
 
     Init(addon.Wishlist)
     Init(addon.Loot)
+    Init(addon.AutoStart)
     Init(addon.Trade)
 
     Init(addon.BagShare)
@@ -163,7 +235,8 @@ function OnPlayerLogin()
     Init(addon.Pixel)
 
 
-    if not addon.Style.rounded then
+
+    if not addon.Style.rounded and addon.EDITION ~= "eui" then
         addon.Log:W("UI", "rounded corner art did not load; frames will be square")
     end
 
@@ -189,7 +262,11 @@ function OnPlayerLogin()
     Init(addon.UI.VersionFrame)
     Init(addon.UI.ConfigShareFrame)
     Init(addon.UI.SessionPanel)
+    Init(addon.UI.MinimapButton)
     Init(addon.UI.Options)
+    LogLoginCost()
+
+    C_Timer.After(5, function() addon.SettleGC(1500) end)
 
 
 
@@ -203,18 +280,17 @@ function OnPlayerLogin()
     end
 
 
-    print(addon.Locale.Format(T["|cff478cebSimpleLootCouncil|r v%s loaded.  |cff73716C/slc|r for options."],
-        tostring(addon.VERSION)))
+    addon.Chat.Raw(T["|cff478cebSimpleLootCouncil|r loaded.  |cff73716C/slc|r for options."])
 
     for _, notice in ipairs(pendingNotices) do
-        print(addon.Log.CHAT_PREFIX.accent .. notice)
+        addon.Chat.Print(notice)
     end
     pendingNotices = {}
 
 
 
     if addon.Locale.IsPseudo() then
-        print(addon.Log.CHAT_PREFIX.error .. T["the pseudo-locale test mode is ON - every string is wrapped in guillemets, announcements included. /slc pseudo off turns it off."])
+        addon.Chat.Error(T["the pseudo-locale test mode is ON - every string is wrapped in guillemets, announcements included. /slc pseudo off turns it off."])
     end
 end
 
@@ -245,7 +321,7 @@ end
 function AutoClose:AfterHide(decide)
     local swept, generation = sweeping, sweepGeneration
     C_Timer.After(0, function()
-        decide(swept or sweepGeneration ~= generation)
+        decide(swept or sweepGeneration ~= generation or not UIParent:IsShown())
     end)
 end
 
@@ -262,18 +338,24 @@ end
 
 
 
-addon.Comms:Register("ping", "any", function(args, sender)
+if addon.DEV_TOOLS then
+    addon.Comms:Register("ping", "any", function(args, sender)
 
 
-    if not (addon.Player:IsSelf(sender)
-        or (type(args) == "table" and type(args.to) == "string" and addon.Player:IsSelf(args.to))) then
-        return
-    end
-    local size = args and args.size or 0
-    print((addon.Log.CHAT_PREFIX.accent .. "ping from %s, %d bytes intact=%s")
-        :format(tostring(sender), size,
-            tostring(args and args.blob and #args.blob == size)))
-end)
+        if type(args) ~= "table" then return end
+        if not (addon.Player:IsSelf(sender)
+            or (type(args.to) == "string" and addon.Player:IsSelf(args.to))) then
+            return
+        end
+        local size, blob = args.size, args.blob
+        if type(size) ~= "number" or not (size >= 0 and size <= 1000000) or size ~= math.floor(size) then
+            return
+        end
+        addon.Chat.Print(("ping from %s, %d bytes intact=%s")
+            :format(tostring(sender), size,
+                tostring(type(blob) == "string" and #blob == size)))
+    end)
+end
 
 
 
@@ -395,7 +477,7 @@ local function ShowDump(title, text, count)
 end
 
 local function Print(msg)
-    print(addon.Log.CHAT_PREFIX.accent .. msg)
+    addon.Chat.Print(msg)
 end
 
 
@@ -417,8 +499,93 @@ function addon.ShowHistoryCSV(scope)
             one = "History CSV - %d row",
             other = "History CSV - %d rows",
         }
-    ShowDump(addon.Locale.Format(title, count, count),
-        addon.History:ToCSV(scope))
+    title = addon.Locale.Format(title, count, count)
+    local S = addon.Style
+    if S.PrideActive() then title = S.PrideText(title) end
+    ShowDump(title, addon.History:ToCSV(scope))
+end
+
+
+local function HandGameMasterLoot(unit, name)
+    if not addon.GetGameMasterLooter() then return end
+    name = addon.Player:DisplayName(name)
+    if addon.SetGameMasterLooter(unit) then
+        Print(addon.Locale.Format(T["%s is now the group's Master Looter."], name))
+    else
+        Print(addon.Locale.Format(T["could not make %s the group's Master Looter - set it from your portrait's Loot Method menu."], name))
+    end
+end
+
+
+
+function addon.PromoteLootMaster(record)
+    addon.db.lootMaster = record.guid
+    addon.db.lootMasterKept = { guid = record.guid, name = record.fullName, classFile = record.classFile }
+    addon.InvalidateMasterLooter()
+
+
+    addon.Config:ClearShared("promotion changed")
+    addon.Council:ForgetPromoteHeard()
+    addon.Council:Broadcast(true)
+    Print(addon.Locale.Format(T["Loot Master set to %s for this raid"],
+        addon.Player:DisplayName(record.fullName)))
+    HandGameMasterLoot(addon.Player:UnitFor(record.guid), record.fullName)
+end
+
+
+
+function addon.ClearLootMasterPromotion()
+    if not addon.CanAssignMasterLooter() then
+        Print(T["only the group leader can set the Loot Master"])
+        return false
+    end
+    addon.db.lootMaster = nil
+    addon.db.lootMasterKept = nil
+    addon.InvalidateMasterLooter()
+    addon.Config:ClearShared("promotion cleared")
+    addon.Council:ForgetPromoteHeard()
+    HandGameMasterLoot("player", addon.Player:GetFullName("player") or "?")
+
+    addon.Council:Broadcast(true)
+    Print(addon.Locale.Format(T["Loot Master reset to the group leader: %s"],
+        tostring(addon.Player:DisplayName(addon.Player:GetFullName("player")
+            or addon.GetMasterLooter()))))
+    return true
+end
+
+
+
+function addon.PromoteLootMasterByName(who)
+    who = type(who) == "string" and who:match("^%s*(.-)%s*$") or ""
+    if who == "" then
+        Print(addon.IsForever and T["usage: /slc lootmaster <Name>  ||  /slc lootmaster clear"]
+            or T["usage: /slc lootmaster <Name-Realm>  ||  /slc lootmaster clear"])
+        return false
+    end
+
+    if not addon.CanAssignMasterLooter() then
+        Print(T["only the group leader can set the Loot Master"])
+        return false
+    end
+
+    local record = addon.Player:Get(who)
+    if not record.guid then
+        Print(addon.Locale.Format(addon.IsForever
+            and T["could not resolve %s - they must be in your group"]
+            or T["could not resolve %s - use Name-Realm, and they must be in your group"],
+            who))
+        return false
+    end
+
+
+    if not addon.GetCandidates()[record.fullName] then
+        Print(addon.Locale.Format(T["%s is not in your group"],
+            addon.Player:DisplayName(record.fullName)))
+        return false
+    end
+
+    addon.PromoteLootMaster(record)
+    return true
 end
 
 SLASH_SIMPLELOOTCOUNCIL1 = "/slc"
@@ -486,9 +653,14 @@ end
 
 
 
-local HELP_TITLE = "|cff478cebSimpleLootCouncil|r %s"
+local HELP_TITLE = "|cff478cebSimpleLootCouncil|r"
 local HELP_HEADER = "|cff96c2fa%s|r"
 local HELP_LINE = "  |cff478ceb%s|r - %s"
+
+local SHORT_COMMANDS = { l = "log", e = "end", s = "start" }
+local LOG_SHORT = { h = "history" }
+local SHORT_OF = {}
+for short, full in pairs(SHORT_COMMANDS) do SHORT_OF[full] = short end
 
 local function HelpSections(dev)
     if dev then
@@ -496,37 +668,41 @@ local function HelpSections(dev)
             { T["Testing"],
                 { T["test [<count> / <link> [from [heroic] <boss>], ...]"], addon.IsForever
                     and addon.Locale.Format(
-                        T["simulated run; a count of 1-%d draws at random from %d rare dungeon boss drops, no argument gives 3; a link is attributed to the boss 'from' names"],
+                        T["simulated session; a count of 1-%d draws at random from %d rare dungeon boss drops, no argument gives 3; a link is attributed to the boss 'from' names"],
                         addon.TestLoot.MAX, addon.TestLoot:Count())
                     or addon.Locale.Format(
-                        T["simulated run; a count of 1-%d draws at random from %d classic raid items, no argument gives 3; a link is attributed to its boss and difficulty from the Adventure Guide and its upgrade track, 'from' overrides (any case, partial name)"],
+                        T["simulated session; a count of 1-%d draws at random from %d classic raid items, no argument gives 3; a link is attributed to its boss and difficulty from the Adventure Guide and its upgrade track, 'from' overrides (any case, partial name)"],
                         addon.TestLoot.MAX, addon.TestLoot:Count()) },
+                { T["activetest / at [on / off]"], T["allow a session solo or in a party (nothing automatic)"] },
                 { T["ftest [<count>]"], addon.Locale.Format(
-                    T["simulated run of 1-%d items from %d rare dungeon boss drops that WoW: Forever serves; no argument gives 3"],
-                    addon.TestLoot.MAX, addon.TestLoot:DungeonCount()) },
-                { T["testcoin [Name-Realm] [session]"], T["fake a coin result"], retailOnly = true },
-                { T["stress [<raiders> [<items> [<seconds>]] / stop]"], T["replay a raid's answers"] },
-                { T["pseudo [on / off]"], T["localisation test mode"] },
+                    T["simulated session of 1-%d items from %d rare dungeon boss drops that WoW: Forever serves; no argument gives 3"],
+                    addon.TestLoot.MAX, addon.TestLoot:DungeonCount()), devTools = true },
+                { T["fakecoins [<count>] [Name-Realm] [#item] / clear"], T["fake coin history at each queued item's boss, and a live coin on #item"], retailOnly = true, devTools = true },
+                { T["stress [<raiders> [<items> [<seconds>]] / stop]"], T["replay a raid's answers"], devTools = true },
+                { T["pseudo [on / off]"], T["localisation test mode"], devTools = true },
+                { T["prompt <lootmaster / raider / guard>"], T["show a group question, answers do nothing"], devTools = true },
             },
             { T["State"],
-                { "show", T["current run state"] },
+                { "show", T["current session state"], devTools = true },
                 { "status", T["restrictions, queue depth, leader"] },
-                { "boss", T["current boss and encounter log"] },
-                { "coins", T["recent bonus-roll results"], retailOnly = true },
-                { "guild", T["the guild-group gate"] },
-                { "names", T["what the name APIs return here"] },
-                { T["item <link>"], T["why the funnel takes an item"] },
-                { "set", T["equipped set facts"] },
-                { "taint", T["blocked-action counts"] },
+                { "boss", T["current boss and encounter log"], devTools = true },
+                { "coins", T["recent bonus-roll results"], retailOnly = true, devTools = true },
+                { "guild", T["the guild-group gate"], devTools = true },
+                { "names", T["what the name APIs return here"], devTools = true },
+                { "localecheck", T["which locale files loaded"], devTools = true },
+                { T["item / why <link>"], T["why the funnel takes an item"], devTools = true },
+                { "set", T["equipped set facts"], devTools = true },
+                { "taint", T["blocked-action counts"], devTools = true },
             },
             { T["Comms and logs"],
                 { T["ping [bytes]"], T["comms round-trip test"], devTools = true },
                 { T["comms [reset]"], T["addon message counters"], devTools = true },
                 { T["snapshotsize <candidates> <items>"], T["recovery sizes"], devTools = true },
-                { T["perf [start [label] / stop / all]"], T["CPU profiler"] },
+                { T["perf [start [label] / stop / all]"], T["CPU profiler"], devTools = true },
                 { T["log history"], T["the log across sessions"] },
+                { T["log level [quiet / normal / verbose]"], T["how much the log records"] },
                 { "dump", T["saved variables as Lua"] },
-                { "debug", T["toggle log echo to chat"] },
+                { "debug", T["toggle log echo to chat"], devTools = true },
             },
         }
     end
@@ -536,70 +712,120 @@ local function HelpSections(dev)
             { T["on / off"], T["use SLC for this group, or stop"] },
             { T["council [add / remove <name>]"], T["manage the council"] },
             { "resend", T["push the council and settings again"] },
-            { T["lootmaster [<name> / clear]"], T["delegate loot (alt. lm)"] },
+            { T["lootmaster / lm / ml [<name> / clear]"], T["promote loot"] },
             { T["alt [<alt> <main> / remove <alt>]"], T["link an alt to its main"] },
         },
         { T["Running loot"],
             { T["additem <link>"], T["queue an item"] },
-            { "queue", T["staging window (alt. q)"] },
-            { "start", T["start a run on the queued items"] },
-            { "vote", T["reopen the council window (alt. v)"] },
-            { "response", T["reopen your response window (alt. r)"] },
-            { "session", T["your view of the run (alt. sess)"] },
+            { T["queue / q"], T["staging window"] },
+            { "start", T["start a session on the queued items"] },
+            { T["vote / v"], T["reopen the council window"] },
+            { T["response / r"], T["reopen your response window"] },
+            { T["session / sess"], T["your view of the session"] },
             { T["roll [ask / random / clear]"], T["rolls on unawarded items"] },
-            { T["whisper [text]"], T["the whisper fallback (alt. w)"] },
-            { "end", T["end the run"] },
+            { T["whisper / w [text]"], T["the whisper fallback"] },
+            { "raidguide", T["send the response guide to the raid"] },
+            { "end", T["end the session"] },
             { "clear", T["discard the staged items"] },
-            { "clearframe", T["remove loot roll frames left on screen"] },
-            { T["test [<count>]"], T["simulated run; /slc help dev for more"] },
+            { "simc", T["SimC lines for the session's items, to copy"], retailOnly = true },
+            { T["test [<count>]"], T["simulated session; /slc help dev for more"] },
         },
         { T["Trades and history"],
             { T["bags [add <n> / add all]"], T["your tradeable items"] },
             { "held", T["items you owe or hold"] },
             { T["trade [name]"], T["trade someone you owe"] },
             { "trades", T["the Loot to Trade window"] },
-            { "history", T["loot history browser (alt. h)"] },
-            { T["import [addon]"], T["import another addon's history"] },
+            { T["minimap / mm"], T["show or hide the minimap button"] },
+            { T["history / h"], T["loot history browser"] },
             { T["csv [slc] [comma / semicolon]"], T["export history"] },
-            { T["team [season [date / clear]]"], T["raid team loot (alt. t)"] },
-            { T["attendance [name / nights]"], T["attendance (alt. att)"] },
-            { "version", T["who runs which build (alt. ver)"] },
+            { T["team / t [season [date / clear]]"], T["raid team loot"] },
+            { T["attendance / att [name / nights]"], T["attendance"] },
+            { T["version / ver"], T["the Raid versions window"] },
             { "log", T["the diagnostic log, copyable"] },
         },
     }
 end
 
 local function HelpLine(command, text)
-    print(HELP_LINE:format(command, text))
+    addon.Chat.Raw(HELP_LINE:format(command, text))
 end
 
 local function PrintHelp(dev)
-    local version = addon.Locale.Format(dev and T["v%s - developer commands"] or T["v%s"], addon.VERSION)
-    print(HELP_TITLE:format(version))
+    addon.Chat.Raw(dev and addon.Locale.Format(T["%s - developer commands"], HELP_TITLE) or HELP_TITLE)
     for _, section in ipairs(HelpSections(dev)) do
-        print(HELP_HEADER:format(section[1]))
+        addon.Chat.Raw(HELP_HEADER:format(section[1]))
         for i = 2, #section do
 
             if not (addon.IsForever and section[i].retailOnly)
                 and (addon.DEV_TOOLS or not section[i].devTools) then
-                HelpLine(section[i][1], section[i][2])
+                local command = section[i][1]
+                if SHORT_OF[command] then
+                    command = command .. " / " .. SHORT_OF[command]
+                elseif command == T["log history"] then
+                    command = command .. " / " .. SHORT_OF.log .. " " .. next(LOG_SHORT)
+                end
+                HelpLine(command, section[i][2])
             end
         end
     end
     if not dev then
-        print(" ")
+        addon.Chat.Raw(" ")
         HelpLine(T["help dev"], T["developer and diagnostic commands"])
     end
 end
 
+local DEV_COMMANDS = {
+    ping = true, comms = true, snapshotsize = true, perf = true, stress = true,
+    ftest = true, fakecoins = true, pseudo = true, debug = true, names = true,
+    taint = true, show = true, boss = true, coins = true, guild = true,
+    item = true, why = true, set = true, localecheck = true, prompt = true,
+}
+
+
+
+function SimpleLootCouncil_OnCompartmentClick()
+    local slash = SlashCmdList["SIMPLELOOTCOUNCIL"]
+    if slash then slash("") end
+end
+
+function SimpleLootCouncil_OnCompartmentEnter(_, button)
+    GameTooltip:SetOwner(button, "ANCHOR_LEFT")
+    GameTooltip:AddLine("SimpleLootCouncil")
+    GameTooltip:AddLine(T["Open settings"], 1, 1, 1)
+    GameTooltip:Show()
+end
+
+function SimpleLootCouncil_OnCompartmentLeave()
+    GameTooltip:Hide()
+end
+
 SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
-    local cmd = (input or ""):lower():match("^(%S*)")
-    if not addon.DEV_TOOLS and (cmd == "ping" or cmd == "comms" or cmd == "snapshotsize") then
-        Print(addon.Locale.Format(T["unknown command '%s' - /slc help for the list"], cmd))
+    input = input or ""
+    local cmd = input:lower():match("^(%S*)")
+
+    local full = SHORT_COMMANDS[cmd]
+    if full then
+        local rest = input:match("^%S+%s*(.*)$")
+        local word = full == "log" and rest:lower():match("^(%S+)")
+        if word and LOG_SHORT[word] then rest = LOG_SHORT[word] .. rest:sub(#word + 1) end
+        input = rest ~= "" and (full .. " " .. rest) or full
+        cmd = full
+    end
+    if not addon.DEV_TOOLS and DEV_COMMANDS[cmd] then
+        Print(addon.Locale.Format(T["unknown command '%s' - /slc help for the list"], (cmd:gsub("|", "||"))))
         return
     end
 
-    if cmd == "log" then
+    if cmd == "log" and input:lower():match("^log%s+level") then
+        local mode = input:lower():match("^log%s+level%s+(%S+)")
+        if mode == "quiet" or mode == "normal" or mode == "verbose" then
+            addon.db.logDetail = addon.Log:SetDetail(mode)
+            if addon.UI and addon.UI.Options and addon.UI.Options.Refresh then addon.UI.Options:Refresh() end
+        end
+        Print(addon.Locale.Format(T["log detail is %s - /slc log level quiet||normal||verbose changes it"],
+            addon.Log:GetDetail()))
+
+    elseif cmd == "log" then
 
         local wantAll = input:lower():find("history") or input:lower():find("all")
         local entries = wantAll and addon.Log:GetEntries()
@@ -610,11 +836,14 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
             return
         end
 
-        local count = ("%d lines"):format(#entries)
+        local level = addon.Log:GetDetail()
+        local count = ("%d lines - %s"):format(#entries, level:sub(1, 1):upper() .. level:sub(2))
         if wantAll then
-            ShowDump("Log - full history", table.concat(entries, "\n"), count)
+            ShowDump(addon.Style.PrideActive() and "Gay log - full history" or "Log - full history",
+                table.concat(entries, "\n"), count)
         else
-            ShowDump("Log - this session (/slc log history for all)",
+            ShowDump(addon.Style.PrideActive() and "Gay log - this session"
+                or "Log - this session (/slc log history for all)",
                 table.concat(entries, "\n"), count)
         end
 
@@ -655,7 +884,7 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
 
     elseif cmd == "ping" then
 
-        local size = tonumber(input:match("%s(%d+)")) or 1200
+        local size = math.max(1, math.min(tonumber(input:match("%s(%d+)")) or 1200, 60000))
         local chars = {}
         for i = 1, size do
             chars[i] = string.char(math.random(33, 126))
@@ -812,7 +1041,8 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
             local any = false
             for alt, main in pairs(mains) do
                 any = true
-                Print(addon.Locale.Format(T["  %s -> %s"], alt, main))
+                Print(addon.Locale.Format(T["  %s -> %s"],
+                    addon.Player:DisplayName(alt), addon.Player:DisplayName(main)))
             end
             if not any then Print(T["no alts linked"]) end
             Print(T["usage: /slc alt <Alt-Realm> <Main-Realm>  ||  /slc alt remove <Alt-Realm>"])
@@ -832,8 +1062,8 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
                     local ok, reason = addon.Player:SetMain(alt, main)
                     if ok then
                         Print(addon.Locale.Format(T["linked %s as an alt of %s"],
-                            addon.Player:CanonicalName(alt),
-                            addon.Player:CanonicalName(main)))
+                            addon.Player:DisplayName(addon.Player:CanonicalName(alt)),
+                            addon.Player:DisplayName(addon.Player:CanonicalName(main))))
                     else
                         Print(addon.Locale.Format(T["could not link %s to %s: %s"],
                             alt, main, reason or T["unknown"]))
@@ -850,64 +1080,20 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
 
             Print(addon.Locale.Format(addon.GetGameMasterLooter()
                 and T["Loot Master: %s (the group's Master Looter)"]
-                or addon.IsLootDelegated() and T["Loot Master: %s (delegated)"]
-                or T["Loot Master: %s (group leader)"], tostring(current)))
+                or addon.IsLootPromoted() and T["Loot Master: %s (promoted)"]
+                or T["Loot Master: %s (group leader)"], tostring(addon.Player:DisplayName(current))))
             Print(addon.IsForever and T["usage: /slc lootmaster <Name>  ||  /slc lootmaster clear"]
                 or T["usage: /slc lootmaster <Name-Realm>  ||  /slc lootmaster clear"])
-            Print(T["a delegation lasts for this raid - it is forgotten when you leave the group"])
+            Print(T["a promotion is remembered after you leave - when you lead a raid with them in it, you are asked to promote again"])
             return
-        end
-
-        if not addon.CanAssignMasterLooter() then
-            Print(T["only the group leader can set the Loot Master"])
-            return
-        end
-
-
-        local onMasterLoot = addon.GetGameMasterLooter() ~= nil
-        local function HandGameMasterLoot(unit, name)
-            if addon.SetGameMasterLooter(unit) then
-                Print(addon.Locale.Format(T["%s is now the group's Master Looter."], name))
-            else
-                Print(addon.Locale.Format(T["could not make %s the group's Master Looter - set it from your portrait's Loot Method menu."], name))
-            end
         end
 
         if who:lower() == "clear" then
-            addon.db.lootMaster = nil
-            addon.InvalidateMasterLooter()
-            if onMasterLoot then
-                HandGameMasterLoot("player", addon.Player:GetFullName("player") or "?")
-            end
-            addon.Council:Broadcast()
-            Print(addon.Locale.Format(T["Loot Master reset to the group leader: %s"],
-                tostring(addon.Player:GetFullName("player") or addon.GetMasterLooter())))
+            addon.ClearLootMasterPromotion()
             return
         end
 
-        local record = addon.Player:Get(who)
-        if not record.guid then
-            Print(addon.Locale.Format(addon.IsForever
-                and T["could not resolve %s - they must be in your group"]
-                or T["could not resolve %s - use Name-Realm, and they must be in your group"],
-                who))
-            return
-        end
-
-
-        if not addon.GetCandidates()[record.fullName] then
-            Print(addon.Locale.Format(T["%s is not in your group"], record.fullName))
-            return
-        end
-
-        addon.db.lootMaster = record.guid
-        addon.InvalidateMasterLooter()
-        addon.Council:Broadcast()
-        Print(addon.Locale.Format(T["Loot Master set to %s for this raid"],
-            record.fullName))
-        if onMasterLoot then
-            HandGameMasterLoot(addon.Player:UnitFor(record.guid), record.fullName)
-        end
+        addon.PromoteLootMasterByName(who)
 
     elseif cmd == "additem" then
 
@@ -926,8 +1112,13 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
 
         if addon.Session:IsRunning() and not addon.PlayerIsMasterLooter() then
             Print(addon.Locale.Format(
-                T["could not queue %s - a run is in progress, and only the Loot Master can add to it."],
+                T["could not queue %s - a session is in progress, and only the Loot Master can add to it."],
                 link))
+            return
+        end
+        local refusal = addon.Session:StageRefusal()
+        if refusal then
+            Print(addon.BagShare.RefusalText(refusal, link))
             return
         end
 
@@ -937,10 +1128,10 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
         local index = addon.Session:AddItem(link, addon.Player:GetFullName("player"),
             boss, encounterID)
         Print(index and (boss
-            and addon.Locale.Format(T["added as session %d: %s (boss: %s)"],
+            and addon.Locale.Format(T["added as item %d: %s (boss: %s)"],
                 index, link, boss)
             or addon.Locale.Format(
-                T["added as session %d: %s (no encounter in progress - asking the Adventure Guide)"],
+                T["added as item %d: %s (no encounter in progress - asking the Adventure Guide)"],
                 index, link)) or T["could not add"])
 
         if index then addon.Callbacks:Fire("SessionChanged", index, "item") end
@@ -950,11 +1141,11 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
         if started then
             local count = #addon.Session:GetItems()
             Print(addon.Locale.Format(addon.Locale.Plural{
-                one = "run started with %d item", other = "run started with %d items",
+                one = "session started with %d item", other = "session started with %d items",
             }, count, count))
         elseif why == "empty" then
             Print(T["nothing to start - the staging queue is empty."])
-        elseif why ~= "emptied" then
+        elseif why ~= "emptied" and why ~= "blocked" and why ~= "raid" then
 
             Print(T["could not start - see /slc log"])
         end
@@ -1046,15 +1237,15 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
 
         local function StartNow()
             local ok, countOrWhy = addon.Session:StartTest(links, count,
-                anySource and sources or nil)
+                anySource and sources or nil, true)
             if not ok then
-                Print(addon.Locale.Format(T["could not start simulated run - %s"],
+                Print(addon.Locale.Format(T["could not start simulated session - %s"],
                     tostring(countOrWhy)))
                 return
             end
             Print(addon.Locale.Format(addon.Locale.Plural{
-                one = "simulated run started with %d item; awards will not be saved or traded",
-                other = "simulated run started with %d items; awards will not be saved or traded",
+                one = "simulated session started with %d item; awards will not be saved or traded",
+                other = "simulated session started with %d items; awards will not be saved or traded",
             }, countOrWhy, countOrWhy))
             for i = 1, #links do
                 local source = sources[i]
@@ -1089,7 +1280,7 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
 
 
         if addon.Session:IsRunning() then
-            Print(T["could not start simulated run - a run is already active"])
+            Print(T["could not start simulated session - a session is already active"])
             return
         end
 
@@ -1099,11 +1290,15 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
         }, #wanting, #wanting))
         local outstanding = #wanting
         for _, i in ipairs(wanting) do
-            addon.Encounter:JournalBossForLink(links[i], function(boss, detail, encounterID)
+            addon.Encounter:JournalBossForLink(links[i], function(boss, detail, encounterID, journalDifficulty)
                 if boss then
                     sources[i] = sources[i] or {}
                     sources[i].boss = boss
                     sources[i].encounterID = encounterID
+
+                    if not sources[i].difficultyID and journalDifficulty then
+                        sources[i].difficultyID = journalDifficulty
+                    end
                     origin[i] = T["from the Adventure Guide"]
                     anySource = true
                 else
@@ -1118,12 +1313,12 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
 
     elseif cmd == "vote" or cmd == "v" then
         if not addon.Session:IsRunning() then
-            Print(T["no run is active."])
+            Print(T["no session is active."])
             return
         end
         local me = addon.Player:GetFullName("player")
         if not addon.PlayerIsMasterLooter() and not addon.Council:Contains(me) then
-            Print(T["you are not on the council for this run - /slc response reopens your loot response window."])
+            Print(T["you are not on the council for this session - /slc response reopens your loot response window."])
             return
         end
         addon.UI.MLFrame:Open()
@@ -1132,11 +1327,12 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
 
     elseif cmd == "response" or cmd == "r" then
         if not addon.Session:IsRunning() then
-            Print(T["no run is active."])
+            Print(T["no session is active."])
             return
         end
-        if not addon.UI.VoterFrame:Open() then
-            Print(T["nothing in this run is waiting for your answer."])
+        local shown = addon.UI.VoterFrame:Toggle()
+        if shown ~= "closed" and not shown then
+            Print(T["nothing in this session is waiting for your answer."])
         end
 
 
@@ -1158,6 +1354,11 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
             Print(line)
         end
 
+    elseif cmd == "raidguide" then
+        if not addon.Whisper:SendRaidGuide() then
+            Print(T["only the Loot Master, in a group, can send the response guide to the raid."])
+        end
+
     elseif cmd == "show" then
         local items = addon.Session:GetItems()
         if #items == 0 then Print("no items") return end
@@ -1177,7 +1378,7 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
 
 
         if not addon.Session:IsRunning() then
-            Print(T["no run is active."])
+            Print(T["no session is active."])
             return
         end
 
@@ -1242,55 +1443,42 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
 
     elseif cmd == "end" then
         if not addon.Session:IsRunning() then
-            Print(T["no run is active."])
+            Print(T["no session is active."])
             return
         end
         if addon.Session:End() then
 
-            Print(T["run ended - undo an award from Loot to Trade if you need to."])
+            Print(T["session ended - undo an award from Loot to Trade if you need to."])
         else
-            Print(T["only the Loot Master can end the run."])
+            Print(T["only the Loot Master can end the session."])
         end
 
 
     elseif cmd == "clear" then
         if addon.Session:IsRunning() then
             Print(addon.PlayerIsMasterLooter()
-                and T["a run is active - /slc end ends it for everyone first."]
-                or T["a run is active - only the Loot Master can end it."])
+                and T["a session is active - /slc end ends it for everyone first."]
+                or T["a session is active - only the Loot Master can end it."])
             return
         end
         addon.Session:Clear()
         Print(T["cleared"])
 
 
-    elseif cmd == "clearframe" then
-        local cleared, open = addon.Loot:ClearRollFrames()
-        if not cleared then
-            Print(T["loot roll frames cannot be cleared during combat - run /slc clearframe after it."])
+    elseif cmd == "simc" then
+        local text, reason
+        if addon.SimC and addon.SimC.ExportText then text, reason = addon.SimC:ExportText() end
+        if type(text) ~= "string" or text == "" then
+            Print(type(reason) == "string" and reason or T["nothing to export for SimC."])
             return
         end
-        if cleared > 0 then
-            Print(addon.Locale.Format(addon.Locale.Plural{
-                one = "cleared %d loot roll frame.", other = "cleared %d loot roll frames.",
-            }, cleared, cleared))
-        elseif open == 0 then
-            Print(T["nothing to clear - no loot roll frame is left on screen."])
-        else
-            Print(T["nothing to clear - every loot roll frame on screen is still open."])
-        end
-        if open > 0 then
-            Print(addon.Locale.Format(addon.Locale.Plural{
-                one = "%d loot roll is still open and was left alone.",
-                other = "%d loot rolls are still open and were left alone.",
-            }, open, open))
-        end
+        ShowDump(T["SimC - this session's items"], text)
 
 
 
     elseif cmd == "on" or cmd == "off" then
-        if not IsInGroup() then
-            Print(T["you are not in a group."])
+        if not IsInRaid() then
+            Print(T["you are not in a raid."])
             return
         end
         if not addon.PlayerIsMasterLooter() then
@@ -1313,12 +1501,17 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
         local items = addon.Storage:GetTradeableItems()
 
 
-        local eligible, filtered, owed = {}, {}, {}
+
+        local eligible, filtered, owed, won, untimed = {}, {}, {}, {}, {}
         for _, entry in ipairs(items) do
             if not entry.eligible then
                 filtered[#filtered + 1] = entry
             elseif entry.owed then
                 owed[#owed + 1] = entry
+            elseif entry.won then
+                won[#won + 1] = entry
+            elseif addon.BagShare.Untimed(entry) then
+                untimed[#untimed + 1] = entry
             else
                 eligible[#eligible + 1] = entry
             end
@@ -1332,33 +1525,48 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
                 Print(T["only the Loot Master can add items"])
                 return
             end
-            if #eligible == 0 then
-                Print(#owed > 0
+            local me = addon.Player:GetFullName("player")
+            local picks, skipped, _, old = addon.BagShare.FreeToStage(items, me)
+            local kept = 0
+            for _, entry in ipairs(owed) do
+                if entry.kept then kept = kept + 1 end
+            end
+            local staged = #eligible + #owed - kept - #picks - skipped
+            local function SayUntimed()
+                if old == 0 then return end
+                Print(addon.Locale.Format(addon.Locale.Plural{
+                    one = "skipped %d BoE item outside its six-hour window - click it in the bags panel to queue it anyway.",
+                    other = "skipped %d BoE items outside their six-hour window - click one in the bags panel to queue it anyway.",
+                }, old, old))
+            end
+            if #picks == 0 then
+                Print(skipped > 0
                     and T["nothing eligible in bags - every eligible copy is already owed to a winner in Loot to Trade."]
+                    or staged > 0 and T["nothing to add - every eligible item in your bags is already queued or in the session."]
                     or T["nothing eligible in bags"])
+                SayUntimed()
                 return
             end
 
 
             local count
             if wantAdd == "all" then
-                count = #eligible
+                count = #picks
             else
                 count = tonumber(wantAdd)
                 if not count or count < 1 then
                     Print(T["usage: /slc bags add <number>  ||  /slc bags add all"])
                     return
                 end
-                count = math.min(count, #eligible)
+                count = math.min(count, #picks)
             end
 
-            local me = addon.Player:GetFullName("player")
             local links, bosses, encounterIDs = {}, {}, {}
             for i = 1, count do
-                links[i] = eligible[i].link
+                links[i] = picks[i].link
 
                 bosses[i], encounterIDs[i] =
-                    addon.Encounter:ForTradeableItem(eligible[i].secondsLeft)
+                    addon.Encounter:ForTradeableItem(picks[i].secondsLeft)
             end
 
             local added = #addon.Session:AddItems(links, me, bosses, encounterIDs)
@@ -1374,12 +1582,19 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
                     other = "added %d items to the queue",
                 }, added, added))
             end
-            if #owed > 0 then
+            if skipped > 0 then
                 Print(addon.Locale.Format(addon.Locale.Plural{
                     one = "skipped %d copy already owed to a winner in Loot to Trade - click it in the bags panel to queue it anyway.",
                     other = "skipped %d copies already owed to winners in Loot to Trade - click one in the bags panel to queue it anyway.",
-                }, #owed, #owed))
+                }, skipped, skipped))
             end
+            if staged > 0 then
+                Print(addon.Locale.Format(addon.Locale.Plural{
+                    one = "skipped %d item already queued or in the session",
+                    other = "skipped %d items already queued or in the session",
+                }, staged, staged))
+            end
+            SayUntimed()
             if addon.UI.QueueFrame then addon.UI.QueueFrame:Refresh() end
             return
         end
@@ -1394,9 +1609,14 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
         }, #eligible, #eligible))
         for i, entry in ipairs(eligible) do
 
-            Print(entry.boe and addon.Locale.Format(T["  %d. %s  |cff808080BoE|r"], i, entry.link)
+            Print(entry.boe and addon.Locale.Format(T["  %d. %s  |cff808080BoE, %dm left|r"],
+                    i, entry.link, math.floor(entry.boeLeft / 60))
                 or addon.Locale.Format(T["  %d. %s  |cff808080%dm left|r"],
                     i, entry.link, math.floor(entry.secondsLeft / 60)))
+        end
+        for _, entry in ipairs(untimed) do
+            Print(addon.Locale.Format(T["  -  %s  |cff73716CBoE, not added automatically|r"],
+                entry.link))
         end
         for _, entry in ipairs(owed) do
             local owedTo = entry.owedTo and Ambiguate(entry.owedTo, "short") or T["unknown"]
@@ -1404,6 +1624,10 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
                     entry.link, owedTo)
                 or addon.Locale.Format(T["  -  %s  |cff73716C%dm left, owed to %s|r"],
                     entry.link, math.floor(entry.secondsLeft / 60), owedTo))
+        end
+        for _, entry in ipairs(won) do
+            Print(addon.Locale.Format(T["  -  %s  |cff73716C%dm left,|r |cff96C2FAawarded to you|r"],
+                entry.link, math.floor((entry.secondsLeft or 0) / 60)))
         end
         for _, entry in ipairs(filtered) do
             Print(addon.Locale.Format(T["  -  %s  |cff73716C%dm left, filtered out|r"],
@@ -1421,8 +1645,8 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
             local imported = addon.HistoryImport:Count()
             Print(addon.Locale.Format(T["%d entries recorded, %d imported"], count, imported))
             if count + imported == 0 then return end
-            local mine = addon.History:GetForWinner(addon.Player:GetFullName("player"))
-            Print(addon.Locale.Format(T["%d awarded to you"], #mine))
+            local mine = addon.History:CountForWinner(addon.Player:GetFullName("player"))
+            Print(addon.Locale.Format(T["%d awarded to you"], mine))
             Print(T["/slc csv for the full log"])
         else
             addon.UI.HistoryFrame:Toggle()
@@ -1442,11 +1666,11 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
                 local season = tostring(addon.db.raidTeam and addon.db.raidTeam.seasonId)
                 Print(start
                     and addon.Locale.Format(T["season %s, started %s"],
-                        season, date("!%Y/%m/%d", start))
+                        season, addon.DateText(start, true))
                     or addon.Locale.Format(
                         T["season %s, |cffE57373start date not known|r - the raid team view counts everything until it is"],
                         season))
-                Print(T["  /slc team season 2026-08-01  - set it"])
+                Print(T["  /slc team season 01/08/2026  - set it"])
                 Print(T["  /slc team season clear       - forget it"])
                 return
             end
@@ -1459,7 +1683,7 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
 
             local epoch = addon.RaidTeam:ParseDate(value)
             if not epoch then
-                Print(T["could not read that date - use 2026-08-01"])
+                Print(T["could not read that date - use 01/08/2026"])
                 return
             end
 
@@ -1470,7 +1694,7 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
 
             addon.RaidTeam:SetSeasonStart(epoch)
             Print(addon.Locale.Format(T["season start set to %s"],
-                date("!%Y/%m/%d", epoch)))
+                addon.DateText(epoch, true)))
             return
         end
 
@@ -1568,7 +1792,7 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
             for i = math.max(1, #nights - 19), #nights do
                 local n = nights[i]
                 Print(addon.Locale.Format(T["  %s  %d pull(s), %d kill(s)"],
-                    date("!%Y/%m/%d", n.startedAt or 0), n.pulls or 0, n.kills or 0))
+                    addon.DateText(n.startedAt or 0, true), n.pulls or 0, n.kills or 0))
             end
             return
         end
@@ -1590,7 +1814,7 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
             or T["%s: %d/%d nights (%d/%d pulls), first seen %s"],
             Ambiguate(name, "short"), att.attended, att.nights,
             att.pullsAttended, att.pulls,
-            date("!%Y/%m/%d", att.firstSeen or 0)))
+            addon.DateText(att.firstSeen or 0, true)))
 
 
 
@@ -1606,20 +1830,55 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
                 now - (entry.epoch or now)))
         end
 
-        Print("pre-run buffer (last " .. addon.BonusRoll.RECENT_WINDOW / 60
+        Print("pre-session buffer (last " .. addon.BonusRoll.RECENT_WINDOW / 60
             .. " minutes):")
         for _, entry in ipairs(addon.BonusRoll:GetRecent()) do PrintCoin(entry) end
 
         if addon.Session:IsRunning() then
             local coins = addon.Session:GetCoins()
             if #coins > 0 then
-                Print("this run:")
+                Print("this session:")
                 for _, entry in ipairs(coins) do PrintCoin(entry) end
             end
         end
 
         if printed == 0 then
             Print("no bonus roll results reported.")
+        end
+
+
+    elseif cmd == "activetest" or cmd == "at" then
+        local arg = (input:match("^%S+%s*(.*)$") or ""):lower():match("^%s*(%S*)")
+        if IsInRaid() then
+            if addon.GroupTestActive() then addon.SetGroupTest(false) end
+            Print(T["/slc activetest needs a party or no group: a raid is already active."])
+            return
+        end
+        if not addon.PlayerIsMasterLooter() then
+            Print(T["only the Loot Master can turn the active test on or off."])
+            return
+        end
+        local on
+        if arg == "on" then on = true
+        elseif arg == "off" then on = false
+        else on = not addon.GroupTestActive() end
+        local grouped = IsInGroup()
+        if on then
+            addon.SetGroupTest(true)
+            if grouped then addon.Loot:SetHandling(true)
+            else addon.Loot:ApplyHandling(true, addon.Player:GetFullName("player"), false, true) end
+            Print(T["active test is on: sessions work here. Nothing starts by itself. /slc activetest off turns it off."])
+        else
+            if grouped then addon.Loot:SetHandling(false)
+            else addon.Loot:ApplyHandling(false, addon.Player:GetFullName("player"), false, true) end
+            addon.SetGroupTest(false)
+            Print(T["active test is off."])
+        end
+
+    elseif cmd == "prompt" then
+        local kind = (input:match("^%S+%s+(%S+)") or ""):lower()
+        if not addon.UI.RaidPrompt:Preview(kind) then
+            Print(T["usage: /slc prompt lootmaster / raider / guard"])
         end
 
 
@@ -1641,38 +1900,70 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
         local links, sources = addon.TestLoot:PickDungeon(count)
         local ok, countOrWhy = addon.Session:StartTest(links, nil, sources)
         if not ok then
-            Print(addon.Locale.Format(T["could not start simulated run - %s"],
+            Print(addon.Locale.Format(T["could not start simulated session - %s"],
                 tostring(countOrWhy)))
             return
         end
         Print(addon.Locale.Format(addon.Locale.Plural{
-            one = "simulated run started with %d item; awards will not be saved or traded",
-            other = "simulated run started with %d items; awards will not be saved or traded",
+            one = "simulated session started with %d item; awards will not be saved or traded",
+            other = "simulated session started with %d items; awards will not be saved or traded",
         }, countOrWhy, countOrWhy))
 
 
-    elseif cmd == "testcoin" then
+
+    elseif cmd == "fakecoins" then
         if addon.IsForever then
             Print(T["WoW: Forever has no bonus rolls."])
             return
         end
-
-
-        local args = (input:match("^%S+%s*(.*)$") or ""):trim()
-        local who, session = addon.BonusRoll:ParseTestCoinArgs(args)
-
-        local item = addon.Session:GetItems()[session]
-        if not item then
-            Print(addon.Locale.Format(T["no item at session %d - /slc test first, or pass a session number: /slc testcoin [Name-Realm] [session]"], session))
+        local parsed = addon.BonusRoll:ParseFakeCoinArgs(input:match("^%S+%s*(.*)$"))
+        if parsed.clear then
+            local removed = addon.BonusRoll:ClearTestHistory()
+            Print(addon.Locale.Format(addon.Locale.Plural{
+                one = "removed %d fake coin row", other = "removed %d fake coin rows",
+            }, removed, removed))
+            return
+        end
+        if #addon.Session:GetItems() == 0 then
+            Print(T["no items in the session - /slc test first, then /slc fakecoins [count] [Name-Realm] [#item]"])
+            return
+        end
+        local session = parsed.session
+        local item = session and addon.Session:GetItem(session)
+        if session and not item then
+            Print(addon.Locale.Format(T["no item number %d - /slc fakecoins [count] [Name-Realm] [#item]"], session))
             return
         end
 
-        local name = who or addon.Player:GetFullName("player")
+
+        local name = parsed.name
+            and (addon.BonusRoll:FindCandidate(parsed.name, session)
+                or addon.Player:Qualify(parsed.name) or parsed.name)
+            or addon.Player:GetFullName("player")
         if not name then
-            Print(addon.Locale.Format(T["could not resolve %s"], tostring(who)))
+            Print(addon.Locale.Format(T["could not resolve %s"], tostring(parsed.name)))
             return
         end
+        local seeded, skipped = addon.BonusRoll:SeedTestHistory(name, parsed.count, session)
+        local rows = 0
+        for _, line in ipairs(seeded) do
+            rows = rows + line.count
+            Print(addon.Locale.Format(addon.Locale.Plural{
+                one = "item %d: %s (difficulty %d) - %d fake coin for %s",
+                other = "item %d: %s (difficulty %d) - %d fake coins for %s",
+            }, line.count, line.session, line.boss, line.difficultyID, line.count,
+                Ambiguate(name, "short")))
+        end
+        for _, line in ipairs(skipped) do
+            Print(addon.Locale.Format(T["item %d skipped: %s"], line.session,
+                line.why == "boss" and T["no boss yet"]
+                or T["no difficulty known - add it with 'from heroic <boss>'"]))
+        end
+        Print(addon.Locale.Format(
+            T["fake coin history added - rows: %d, bosses: %d. /slc fakecoins clear removes it."],
+            rows, #seeded))
 
+        if not session then return end
 
 
         local ok, boss, candidate = addon.BonusRoll:TestCoin(name, session)
@@ -1681,7 +1972,7 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
                 Print(addon.Locale.Format(T["could not match %s to a candidate on item %d; use the Name-Realm shown in the council table."],
                     tostring(name), session))
             else
-                Print(T["only the Loot Master can simulate a coin in an active run."])
+                Print(T["only the Loot Master can simulate a coin in an active session."])
             end
             return
         end
@@ -1689,11 +1980,25 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
             Ambiguate(candidate, "short"), item.link, tostring(boss)))
 
     elseif cmd == "guild" then
+        local sub, scenario = input:match("^%S+%s+(%S+)%s*(%S*)")
+        if sub == "sim" then
+            if not addon.Loot.Simulate(scenario:lower()) then
+                Print("/slc guild sim <" .. table.concat(addon.Loot.SimulationNames(), "|")
+                    .. "|clear>")
+                return
+            end
+            Print("guild guard simulation: " .. scenario:lower())
+        end
+        if addon.Loot.IsSimulating() then
+            Print("|cffFFD54FSIMULATED inputs - /slc guild sim clear to go live|r")
+        end
 
         Print("in a group: " .. tostring(IsInGroup())
-            .. ", in a guild: " .. tostring(IsInGuild()))
+            .. ", in a guild: " .. tostring(IsInGuild())
+            .. ", in an instance: " .. tostring(addon.Loot.InInstance()))
+        local state = addon.Loot.GuildGroupState()
         Print("gate says guild group: "
-            .. tostring(addon.Loot.IsGuildGroup())
+            .. (state == nil and "unknown (held, not asked)" or tostring(state))
             .. " (funnel.guildGroupOnly is "
             .. ((addon.db.funnel and addon.db.funnel.guildGroupOnly)
                 and "on" or "off") .. ")")
@@ -1717,34 +2022,6 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
         end
         Print(("InGuildParty(): %d of %d present are guild members, %d required"):format(present, GetNumGroupMembers(), required))
 
-    elseif cmd == "import" then
-
-        local Import = addon.HistoryImport
-
-
-        local want = input:match("^%S+%s+(%S+)")
-        local keys = {}
-        if want then
-            keys[1] = want:lower()
-        else
-            for _, source in ipairs(Import:Available()) do keys[#keys + 1] = source.key end
-        end
-        if #keys == 0 then
-            local names = {}
-            for _, source in ipairs(Import.SOURCES) do
-                names[#names + 1] = addon.Locale.Format(T["%s (%s)"], source.label, source.key)
-            end
-            Print(addon.Locale.Format(
-                T["No supported loot addon's history is loaded. Supported: %s."],
-                table.concat(names, ", ")))
-        else
-            for _, result in ipairs(Import:FromSources(keys)) do
-                Print(addon.Locale.Format(T["%s: %s"], result.label,
-                    result.stats and Import:Describe(result.stats)
-                        or (result.error or T["import failed"])))
-            end
-        end
-
     elseif cmd == "csv" then
 
 
@@ -1767,17 +2044,15 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
 
 
     elseif cmd == "session" or cmd == "sess" then
-
         local result = addon.UI.SessionPanel:Toggle()
         if result == "norun" then
 
             if addon.Session:IsRunning() then
-                Print(T["you are not in this run - there is nothing to show you."])
+                Print(T["you are not in this session - there is nothing to show you."])
             else
-                Print(T["no run is active."])
+                Print(T["no session is active."])
             end
         end
-
 
     elseif cmd == "trades" then
 
@@ -1786,6 +2061,11 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
 
     elseif cmd == "config" or cmd == "options" then
         addon.UI.Options:Toggle()
+
+    elseif cmd == "minimap" or cmd == "mm" then
+        local button = addon.UI.MinimapButton
+        button:SetShown(not button:IsShown())
+        Print(button:IsShown() and T["minimap button shown."] or T["minimap button hidden."])
 
     elseif cmd == "trade" then
         local who = input:match("^%S+%s+(.+)$")
@@ -1821,6 +2101,11 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
                     math.floor(remaining / 60)) or T["no timer"]))
         end
 
+    elseif cmd == "localecheck" then
+        local files, count = addon.Locale.Loaded()
+        Print(("client locale %s  files run: %s  strings installed: %d"):format(
+            addon.Locale.clientLocale, table.concat(files, ", "), count))
+
 
     elseif cmd == "names" then
         local P = addon.Player
@@ -1848,13 +2133,18 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
             if UnitExists(unit) then
                 local guid = UnitGUID(unit)
                 local full = P:GetFullName(unit)
-                local short = full and Ambiguate(full, "none")
+                local short
+                if not addon.IsSecret(full) and full then short = Ambiguate(full, "none") end
+                local same = "<secret>"
+                if not addon.IsSecret(guid, full) then
+                    local known = full ~= nil and P:Get(full).guid
+                    same = addon.IsSecret(known) and "<secret>" or tostring(full ~= nil and known == guid)
+                end
                 line(("%s  UnitName %s  UnitFullName %s  GetUnitName %s"):format(unit,
                     show(UnitName(unit)), show(UnitFullName(unit)), show(GetUnitName(unit, true))))
                 line(("  byGUID %s  slc %s  Ambiguate %s  UnitExists(that) %s  Get=same %s"):format(
                     show(select(6, GetPlayerInfoByGUID(guid))), show(full), show(short),
-                    tostring(short and UnitExists(short)),
-                    tostring(full ~= nil and P:Get(full).guid == guid)))
+                    tostring(short and UnitExists(short)), same))
             end
         end
         if IsInRaid() then
@@ -1870,7 +2160,7 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
                 addon.Restrictions:GetQueueDepth(),
                 tostring(addon.GetGroupLeader()),
                 tostring(addon.GetMasterLooter()),
-                addon.IsLootDelegated() and " (delegated)" or "",
+                addon.IsLootPromoted() and " (promoted)" or "",
                 tostring(addon.PlayerIsMasterLooter()),
                 (function()
                     local n = 0
@@ -1879,27 +2169,7 @@ SlashCmdList["SIMPLELOOTCOUNCIL"] = function(input)
                 end)()))
 
     elseif cmd == "version" or cmd == "ver" then
-
-        addon.Version:Poll()
-
-        Print(addon.Locale.Format(T["you are on v%s; newest seen in the group is v%s"],
-            addon.Version.OWN, addon.Version:Highest()))
-
-        local rows = addon.Version:Survey()
-        if #rows == 0 then
-            Print(T["no candidates resolved yet."])
-        end
-        for _, row in ipairs(rows) do
-            local short = Ambiguate(row.name, "short")
-            if not row.version then
-
-                Print(addon.Locale.Format(T["  %s - |cff808080no reply yet|r"], short))
-            elseif row.behind then
-                Print(addon.Locale.Format(T["  %s - |cffff8040v%s (behind)|r"], short, row.version))
-            else
-                Print(addon.Locale.Format(T["  %s - v%s"], short, row.version))
-            end
-        end
+        addon.UI.VersionFrame:Toggle()
 
     elseif cmd == "taint" then
         local counts = addon.Log:GetBlockedCounts()

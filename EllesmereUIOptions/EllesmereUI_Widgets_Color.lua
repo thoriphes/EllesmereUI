@@ -17,14 +17,12 @@ local PoolGen = EllesmereUI._Pool.Gen
 local PoolIsIdle = EllesmereUI._Pool.IsIdle
 local PP = EllesmereUI.PanelPP
 local MakeFont = EllesmereUI.MakeFont
-local MakeBorder = EllesmereUI.MakeBorder
 local RowBg = EllesmereUI.RowBg
 local RegisterWidgetRefresh = EllesmereUI.RegisterWidgetRefresh
 local EXPRESSWAY = EllesmereUI.EXPRESSWAY
 local CONTENT_PAD = EllesmereUI.CONTENT_PAD
 local TEXT_WHITE = EllesmereUI.TEXT_WHITE
 local MEDIA_PATH = EllesmereUI.MEDIA_PATH
-local CS = EllesmereUI.CS
 local TEXT_DIM_R = EllesmereUI.TEXT_DIM_R
 local TEXT_DIM_G = EllesmereUI.TEXT_DIM_G
 local TEXT_DIM_B = EllesmereUI.TEXT_DIM_B
@@ -139,6 +137,12 @@ local function BuildColorPickerPopup()
     local BASE_W_NO_ALPHA = PAD + SV_SIZE + BAR_GAP + BAR_W + RIGHT_GAP + RIGHT_W + PAD_RIGHT
     -- Extra RIGHT COLUMN height when the picker has an alpha slider, so OK/Cancel clear the Opacity input inserted below Hex#. Popup height and the left-side favorites/recent rows are NOT affected.
     local OPACITY_BLOCK_H = 50
+    -- The color area's height (the SV pad, hue and alpha bars): SV_SIZE, or a
+    -- session's own (info.padHeight, the gradient picker's shorter area).
+    local padH = SV_SIZE
+    -- popup:SetEditLocked: the color under edit takes no input (a gradient stop
+    -- that follows a mode); its text is the hover tooltip of the dimmed area.
+    local lockOn, lockTip = false, nil
 
     local currentH, currentS, currentV, currentA = 0, 1, 1, 1
     local prevR, prevG, prevB, prevA = 1, 1, 1, 1
@@ -156,12 +160,17 @@ local function BuildColorPickerPopup()
     popup:EnableMouse(true)
     popup:Hide()
 
+    -- A session's Reset to Default (info.reset) and its panel above the popup
+    -- (built on first need; see UpdateResetBar below).
+    local resetInfo, resetBar
+
     -- Click-off close via GLOBAL_MOUSE_DOWN (non-blocking: preserves hover/click on every other frame)
     local clickOffFrame = CreateFrame("Frame")
     clickOffFrame:Hide()
     clickOffFrame:SetScript("OnEvent", function(_, event)
         if event == "GLOBAL_MOUSE_DOWN" then
-            if popup:IsShown() and not popup:IsMouseOver() then
+            if popup:IsShown() and not popup:IsMouseOver()
+                and not (resetBar and resetBar:IsShown() and resetBar:IsMouseOver()) then
                 if cancelFunc then cancelFunc() end
                 popup:Hide()
             end
@@ -184,7 +193,7 @@ local function BuildColorPickerPopup()
     local bg = popup:CreateTexture(nil, "BACKGROUND")
     bg:SetAllPoints(); bg:SetColorTexture(0.077, 0.068, 0.058, 1)
 
-    MakeBorder(popup, BORDER_R, BORDER_G, BORDER_B, 0.15, PP)
+    EllesmereUI.MakeRoundedBorder(popup, BORDER_R, BORDER_G, BORDER_B, 0.15, bg)
 
     -- Title bar (draggable)
     local titleBar = CreateFrame("Frame", nil, popup)
@@ -201,14 +210,17 @@ local function BuildColorPickerPopup()
     closeBtn:SetSize(25, 25)
     closeBtn:SetPoint("TOPRIGHT", popup, "TOPRIGHT", -13, -12)
     closeBtn:SetFrameLevel(popup:GetFrameLevel() + 5)
+    -- The rounded outline around the plain X (the old art had a square box drawn in).
+    local closeBrd = EllesmereUI.MakeRoundedBorder(closeBtn, 1, 1, 1, 0.40)
     local closeIcon = closeBtn:CreateTexture(nil, "ARTWORK")
-    closeIcon:SetAllPoints()
-    closeIcon:SetTexture(MEDIA_PATH .. "icons/close-popup-4.png")
+    closeIcon:SetPoint("TOPLEFT", 7, -7)
+    closeIcon:SetPoint("BOTTOMRIGHT", -7, 7)
+    closeIcon:SetTexture(MEDIA_PATH .. "icons/eui-close.png")
     closeIcon:SetAlpha(0.40)
     closeIcon:SetSnapToPixelGrid(false)
     closeIcon:SetTexelSnappingBias(0)
-    closeBtn:SetScript("OnEnter", function() closeIcon:SetAlpha(0.50) end)
-    closeBtn:SetScript("OnLeave", function() closeIcon:SetAlpha(0.40) end)
+    closeBtn:SetScript("OnEnter", function() closeIcon:SetAlpha(0.50); closeBrd:SetColor(1, 1, 1, 0.50) end)
+    closeBtn:SetScript("OnLeave", function() closeIcon:SetAlpha(0.40); closeBrd:SetColor(1, 1, 1, 0.40) end)
     closeBtn:SetScript("OnClick", function()
         if cancelFunc then cancelFunc() end
         popup:Hide()
@@ -223,6 +235,7 @@ local function BuildColorPickerPopup()
     local UpdateSVPadHue, UpdateSVCrosshair, UpdateHueIndicator
     local UpdateAlphaBar, UpdateHexInput, UpdateOpacityInput
     local newPreviewTex, prevPreviewTex
+    local UpdateResetBar
 
     local function FireCallbacks()
         if swatchFunc then swatchFunc() end
@@ -241,6 +254,7 @@ local function BuildColorPickerPopup()
         if UpdateHexInput then UpdateHexInput(r, g, b) end
         if UpdateOpacityInput then UpdateOpacityInput(currentA) end
         if newPreviewTex then newPreviewTex:SetColorTexture(r, g, b, currentA) end
+        if UpdateResetBar then UpdateResetBar() end
         updating = false
     end
 
@@ -260,7 +274,17 @@ local function BuildColorPickerPopup()
     svBlack:SetAllPoints(); svBlack:SetColorTexture(0, 0, 0, 1)
     svBlack:SetGradient("VERTICAL", CreateColor(0, 0, 0, 1), CreateColor(0, 0, 0, 0))
 
-    MakeBorder(svPad, 1, 1, 1, 0.06, PP)
+    -- Opaque: white at 6% over the popup's background, so it reads as before.
+    local EDGE_R, EDGE_G, EDGE_B = 0.077 * 0.94 + 0.06, 0.068 * 0.94 + 0.06, 0.058 * 0.94 + 0.06
+    -- The three layers stay square: a mask on each let the hue show through
+    -- the partly drawn gradients at the edge (a red rim). The cover in the
+    -- popup's color rounds them, and they fill the outline's whole-pixel
+    -- seat, so no part of an edge pixel lies outside it.
+    local svEdge = EllesmereUI.MakeRoundedBorder(svPad, EDGE_R, EDGE_G, EDGE_B, 1)
+    svEdge:SetCover(0.077, 0.068, 0.058)
+    svHue:SetAllPoints(svEdge._frame)
+    svWhite:SetAllPoints(svEdge._frame)
+    svBlack:SetAllPoints(svEdge._frame)
 
     local ARM = 6
     local chT = svPad:CreateTexture(nil, "OVERLAY", nil, 7); chT:SetSize(1, ARM); chT:SetColorTexture(1,1,1,0.9)
@@ -274,7 +298,7 @@ local function BuildColorPickerPopup()
     end
     UpdateSVCrosshair = function(s, v)
         local x = s * SV_SIZE
-        local y = -(1 - v) * SV_SIZE
+        local y = -(1 - v) * padH
         chT:ClearAllPoints(); chT:SetPoint("BOTTOM", svPad, "TOPLEFT", x, y + 2)
         chB:ClearAllPoints(); chB:SetPoint("TOP", svPad, "TOPLEFT", x, y - 2)
         chL:ClearAllPoints(); chL:SetPoint("RIGHT", svPad, "TOPLEFT", x - 2, y)
@@ -288,7 +312,7 @@ local function BuildColorPickerPopup()
         cx, cy = cx / scale, cy / scale
         local left, bottom = svPad:GetLeft(), svPad:GetBottom()
         local s = math.max(0, math.min(1, (cx - left) / SV_SIZE))
-        local v = math.max(0, math.min(1, (cy - bottom) / SV_SIZE))
+        local v = math.max(0, math.min(1, (cy - bottom) / padH))
         return s, v
     end
     svPad:SetScript("OnMouseDown", function(self, btn)
@@ -314,28 +338,38 @@ local function BuildColorPickerPopup()
         {1,0,0}, {1,1,0}, {0,1,0}, {0,1,1}, {0,0,1}, {1,0,1}, {1,0,0},
     }
     local segH = SV_SIZE / 6
+    local hueMask
+    local hueSegs = {}   -- laid out again for a session's own height (LayoutPads)
     for i = 1, 6 do
         local seg = hueBar:CreateTexture(nil, "BACKGROUND")
+        hueSegs[i] = seg
         seg:SetSize(BAR_W, segH); seg:SetPoint("TOPLEFT", hueBar, "TOPLEFT", 0, -(i-1)*segH)
         seg:SetColorTexture(1,1,1,1)
         local top, bot = HUE_COLORS[i], HUE_COLORS[i+1]
         seg:SetGradient("VERTICAL", CreateColor(bot[1],bot[2],bot[3],1), CreateColor(top[1],top[2],top[3],1))
+        -- One rounded mask over the whole bar for all six segments.
+        if hueMask then
+            seg:AddMaskTexture(hueMask)
+        else
+            hueMask = EllesmereUI.RoundBody(hueBar, seg)
+            if hueMask then hueMask:ClearAllPoints(); hueMask:SetAllPoints(hueBar) end
+        end
     end
-    MakeBorder(hueBar, 1, 1, 1, 0.06, PP)
+    EllesmereUI.MakeRoundedBorder(hueBar, EDGE_R, EDGE_G, EDGE_B, 1)
 
     local hueInd = hueBar:CreateTexture(nil, "OVERLAY", nil, 7)
     hueInd:SetSize(BAR_W + 4, 2); hueInd:SetColorTexture(1,1,1,1)
 
     UpdateHueIndicator = function(h)
         hueInd:ClearAllPoints()
-        hueInd:SetPoint("CENTER", hueBar, "TOPLEFT", BAR_W/2, -(h/360)*SV_SIZE)
+        hueInd:SetPoint("CENTER", hueBar, "TOPLEFT", BAR_W/2, -(h/360)*padH)
     end
 
     local hueDragging = false
     local function HueFromCursor()
         local _, cy = GetCursorPosition()
         cy = cy / hueBar:GetEffectiveScale()
-        return math.max(0, math.min(1, (hueBar:GetTop() - cy) / SV_SIZE)) * 360
+        return math.max(0, math.min(1, (hueBar:GetTop() - cy) / padH)) * 360
     end
     hueBar:SetScript("OnMouseDown", function(self, btn)
         if btn == "LeftButton" then
@@ -353,24 +387,31 @@ local function BuildColorPickerPopup()
     alphaBar:SetPoint("TOPLEFT", hueBar, "TOPRIGHT", BAR_GAP, 0)
     alphaBar:EnableMouse(true)
 
+    local alphaGrad = alphaBar:CreateTexture(nil, "ARTWORK")
+    alphaGrad:SetAllPoints(); alphaGrad:SetColorTexture(1,0,0,1)
+    -- The gradient's rounded mask covers the whole bar; the checkerboard shares it.
+    local alphaMask = EllesmereUI.RoundBody(alphaBar, alphaGrad)
+
     local CK = 10  -- coarse checkerboard cell: 2 cols x 20 rows = 40 textures
     local ckCols = math.ceil(BAR_W / CK)
     local ckRows = math.ceil(SV_SIZE / CK)
+    local ckRowTex = {}  -- per row, its cells: rows below a shorter area hide (LayoutPads)
     for row = 0, ckRows - 1 do
+        local cells = {}
+        ckRowTex[row + 1] = cells
         for col = 0, ckCols - 1 do
             local c = ((row + col) % 2 == 0) and 0.3 or 0.15
             local ck = alphaBar:CreateTexture(nil, "BACKGROUND")
+            cells[col + 1] = ck
             ck:SetSize(CK, CK); ck:SetPoint("TOPLEFT", alphaBar, "TOPLEFT", col * CK, -row * CK)
             ck:SetColorTexture(c, c, c, 1)
+            if alphaMask then ck:AddMaskTexture(alphaMask) end
         end
     end
 
-    local alphaGrad = alphaBar:CreateTexture(nil, "ARTWORK")
-    alphaGrad:SetAllPoints(); alphaGrad:SetColorTexture(1,0,0,1)
-
     local alphaInd = alphaBar:CreateTexture(nil, "OVERLAY", nil, 7)
     alphaInd:SetSize(BAR_W+4, 2); alphaInd:SetColorTexture(1,1,1,1)
-    MakeBorder(alphaBar, 1, 1, 1, 0.06, PP)
+    EllesmereUI.MakeRoundedBorder(alphaBar, EDGE_R, EDGE_G, EDGE_B, 1)
 
     -- Reused CreateColor objects: no per-frame allocation during drag
     local alphaColorBot = CreateColor(0, 0, 0, 0)
@@ -381,14 +422,14 @@ local function BuildColorPickerPopup()
         alphaColorTop.r, alphaColorTop.g, alphaColorTop.b, alphaColorTop.a = r, g, b, 1
         alphaGrad:SetGradient("VERTICAL", alphaColorBot, alphaColorTop)
         alphaInd:ClearAllPoints()
-        alphaInd:SetPoint("CENTER", alphaBar, "TOPLEFT", BAR_W/2, -(1-a)*SV_SIZE)
+        alphaInd:SetPoint("CENTER", alphaBar, "TOPLEFT", BAR_W/2, -(1-a)*padH)
     end
 
     local alphaDragging = false
     local function AlphaFromCursor()
         local _, cy = GetCursorPosition()
         cy = cy / alphaBar:GetEffectiveScale()
-        return 1 - math.max(0, math.min(1, (alphaBar:GetTop() - cy) / SV_SIZE))
+        return 1 - math.max(0, math.min(1, (alphaBar:GetTop() - cy) / padH))
     end
     alphaBar:SetScript("OnMouseDown", function(self, btn)
         if btn == "LeftButton" then
@@ -402,7 +443,7 @@ local function BuildColorPickerPopup()
     alphaBar:SetScript("OnMouseUp", function(self) alphaDragging = false; self:SetScript("OnUpdate", nil) end)
 
     -- Controller cursor: the three pads read the pointer position, which its presses
-    -- do not move, so they are skipped (Hex#, Opacity and the swatches set colours);
+    -- do not move, so they are skipped (Hex#, Opacity and the swatches set colors);
     -- the drag bar is no stop, and Cancel clicks the close button.
     if EllesmereUI.PadCP() then
         EllesmereUI.PadHint(svPad, "nodeignore")
@@ -425,11 +466,13 @@ local function BuildColorPickerPopup()
     newPreviewTex = rightCol:CreateTexture(nil, "ARTWORK")
     newPreviewTex:SetSize(RIGHT_W, 26); newPreviewTex:SetPoint("TOPLEFT", rightCol, "TOPLEFT", 0, -14)
     newPreviewTex:SetColorTexture(1,1,1,1)
+    EllesmereUI.RoundBody(rightCol, newPreviewTex)
 
     -- Prev preview sits directly below New
     local prevPrev = rightCol:CreateTexture(nil, "ARTWORK")
     prevPrev:SetSize(RIGHT_W, 26); prevPrev:SetPoint("TOPLEFT", newPreviewTex, "BOTTOMLEFT", 0, -4)
     prevPrev:SetColorTexture(1,1,1,1)
+    EllesmereUI.RoundBody(rightCol, prevPrev)
     prevPreviewTex = prevPrev
 
     -- Clicking the prev swatch restores the previous color
@@ -437,6 +480,7 @@ local function BuildColorPickerPopup()
     prevBtn:SetAllPoints(prevPrev)
     prevBtn:SetFrameLevel(rightCol:GetFrameLevel() + 5)
     prevBtn:SetScript("OnClick", function()
+        if lockOn then return end
         currentH, currentS, currentV = RGBtoHSV(prevR, prevG, prevB)
         currentA = hasOpacity and prevA or 1
         UpdateAllControls(); FireCallbacks()
@@ -455,7 +499,7 @@ local function BuildColorPickerPopup()
     hexBox:SetJustifyH("CENTER")
     local hbg = hexBox:CreateTexture(nil, "BACKGROUND")
     hbg:SetAllPoints(); hbg:SetColorTexture(0.213, 0.204, 0.196, 0.5)
-    MakeBorder(hexBox, 1, 1, 1, 0.04, PP)
+    EllesmereUI.MakeRoundedBorder(hexBox, 1, 1, 1, 0.04, hbg)
 
     local lastValidHex = "FFFFFF"
     local lastHexR, lastHexG, lastHexB = -1, -1, -1
@@ -488,7 +532,14 @@ local function BuildColorPickerPopup()
     hexBox:SetScript("OnEditFocusLost", function()
         if not hexEscaping then CommitHex() end
     end)
-    hexBox:SetScript("OnEditFocusGained", function() hexBox:HighlightText() end)
+    hexBox:SetScript("OnEditFocusGained", function()
+        -- Locked: no typing (the focus goes, nothing is committed).
+        if lockOn then
+            hexEscaping = true; hexBox:ClearFocus(); hexEscaping = false
+            return
+        end
+        hexBox:HighlightText()
+    end)
     hexBox:SetScript("OnTextChanged", function(self, userInput)
         if not self:HasFocus() then return end
         local txt = self:GetText():upper():gsub("[^%dA-F]", "")
@@ -510,7 +561,7 @@ local function BuildColorPickerPopup()
     opacityBox:SetNumeric(true); opacityBox:SetJustifyH("CENTER")
     local obg = opacityBox:CreateTexture(nil, "BACKGROUND")
     obg:SetAllPoints(); obg:SetColorTexture(0.213, 0.204, 0.196, 0.5)
-    MakeBorder(opacityBox, 1, 1, 1, 0.04, PP)
+    EllesmereUI.MakeRoundedBorder(opacityBox, 1, 1, 1, 0.04, obg)
 
     local lastOpacityPct = -1
     UpdateOpacityInput = function(a)
@@ -521,6 +572,8 @@ local function BuildColorPickerPopup()
         opacityBox:SetText(tostring(pct))
     end
     -- Parse the box and apply as alpha. commit=true snaps back to the live value when unparseable (Enter/focus loss).
+    -- The commit that runs once the box has lost focus writes a clamped value back ("150" reads 100); unfocused, the
+    -- write does not come back through OnTextChanged.
     local function ApplyOpacityText(commit)
         local n = tonumber(opacityBox:GetText())
         if n then
@@ -528,6 +581,9 @@ local function BuildColorPickerPopup()
             currentA = n / 100
             lastOpacityPct = n
             UpdateAllControls(); FireCallbacks()
+            if commit and not opacityBox:HasFocus() and opacityBox:GetText() ~= tostring(n) then
+                opacityBox:SetText(tostring(n))
+            end
             return true
         elseif commit then
             opacityBox:SetText(tostring(math.floor(currentA * 100 + 0.5)))
@@ -545,7 +601,13 @@ local function BuildColorPickerPopup()
         popup:Hide()
     end)
     opacityBox:SetScript("OnEditFocusLost", function() if not opacityEscaping then ApplyOpacityText(true) end end)
-    opacityBox:SetScript("OnEditFocusGained", function() opacityBox:HighlightText() end)
+    opacityBox:SetScript("OnEditFocusGained", function()
+        if lockOn then
+            opacityEscaping = true; opacityBox:ClearFocus(); opacityEscaping = false
+            return
+        end
+        opacityBox:HighlightText()
+    end)
     opacityBox:SetScript("OnTextChanged", function(self, userInput)
         if not self:HasFocus() then return end
         ApplyOpacityText(false)
@@ -594,6 +656,7 @@ local function BuildColorPickerPopup()
         btn:SetSize(SWATCH_SZ, SWATCH_SZ)
         btn:SetFrameLevel(parent:GetFrameLevel() + 2)
         local tex = btn:CreateTexture(nil, "ARTWORK"); tex:SetAllPoints(); btn._tex = tex
+        EllesmereUI.RoundBody(btn, tex)
         btn:SetScript("OnEnter", function(self)
             local c = self._color; if not c then return end
             local hex = string.format("%02X%02X%02X",
@@ -612,7 +675,7 @@ local function BuildColorPickerPopup()
                     ToggleFavorite(c[1], c[2], c[3])
                 end
                 RefreshSwatchRows()
-            else
+            elseif not lockOn then
                 currentH, currentS, currentV = RGBtoHSV(c[1], c[2], c[3])
                 UpdateAllControls(); FireCallbacks()
             end
@@ -663,6 +726,81 @@ local function BuildColorPickerPopup()
         PopulateSwatchRow(rcSwatches,  rcRow,  GetRecentColorsDB())
     end
 
+    -- The right column and the popup's width follow the alpha bar. With an alpha slider ONLY the right column grows taller, so OK/Cancel clear the Opacity input below Hex#. Favorites/recent rows sit on the LEFT, clear of that column, so they and the popup height stay put.
+    local function LayoutOpacity()
+        rightCol:ClearAllPoints()
+        if hasOpacity then
+            alphaBar:Show()
+            popup:SetWidth(BASE_W)
+            rightCol:SetPoint("TOPLEFT", alphaBar, "TOPRIGHT", RIGHT_GAP, 0)
+            rightCol:SetHeight(SV_SIZE + OPACITY_BLOCK_H)
+            opacityLbl:Show(); opacityBox:Show()
+        else
+            alphaBar:Hide()
+            popup:SetWidth(BASE_W_NO_ALPHA)
+            rightCol:SetPoint("TOPLEFT", hueBar, "TOPRIGHT", RIGHT_GAP, 0)
+            rightCol:SetHeight(SV_SIZE)
+            opacityLbl:Hide(); opacityBox:Hide()
+        end
+    end
+
+    -- The color area's height for a session: the SV pad, the hue and alpha bars
+    -- (their segments and checker rows) and the cursor math follow it. Nothing is
+    -- written while it is unchanged, so a plain session lays out as it always has.
+    local function LayoutPads(height)
+        if height == padH then return end
+        padH = height
+        svPad:SetSize(SV_SIZE, height)
+        hueBar:SetSize(BAR_W, height)
+        alphaBar:SetSize(BAR_W, height)
+        local h6 = height / 6
+        for i = 1, #hueSegs do
+            local seg = hueSegs[i]
+            seg:SetSize(BAR_W, h6)
+            seg:ClearAllPoints()
+            seg:SetPoint("TOPLEFT", hueBar, "TOPLEFT", 0, -(i - 1) * h6)
+        end
+        for row = 1, #ckRowTex do
+            local shown = (row - 1) * CK < height
+            local cells = ckRowTex[row]
+            for c = 1, #cells do cells[c]:SetShown(shown) end
+        end
+    end
+
+    -- A session's header: a frame of the caller's, shown between the title and the
+    -- pads while that session runs (the gradient picker's stops and mode chips,
+    -- EllesmereUI_Widgets_Gradient.lua). The pads, and everything hung off them, sit
+    -- lower by its height; a session without one puts them back.
+    local sessionHeader
+    local sessionInset = 0
+    -- info.opacityRoom: the session keeps the right column's Opacity room while
+    -- its color under edit has none (a gradient stop without alpha), so the popup
+    -- keeps one height as the stops change.
+    local opacityRoom = false
+    -- The popup's height: the taller of the left stack (the color area and the
+    -- Favorites / Recent rows under it) and the right column (New to OK). A plain
+    -- session: the left stack, POPUP_H, as before.
+    local function FitHeight()
+        local rightH = (hasOpacity or opacityRoom) and (SV_SIZE + OPACITY_BLOCK_H) or SV_SIZE
+        local leftH = padH + 80
+        popup:SetHeight(PAD_TOP + 28 + sessionInset + (leftH > rightH and leftH or rightH) + PAD)
+    end
+    local function LayoutHeader(header, height)
+        if sessionHeader and sessionHeader ~= header then sessionHeader:Hide() end
+        sessionHeader = header
+        sessionInset = header and height or 0
+        svPad:ClearAllPoints()
+        svPad:SetPoint("TOPLEFT", popup, "TOPLEFT", PAD, -(PAD_TOP + 28 + sessionInset))
+        FitHeight()
+        if header then
+            header:ClearAllPoints()
+            header:SetPoint("TOPLEFT", popup, "TOPLEFT", PAD, -(PAD_TOP + 28))
+            header:SetPoint("TOPRIGHT", popup, "TOPRIGHT", -PAD_RIGHT, -(PAD_TOP + 28))
+            header:SetHeight(height)
+            header:Show()
+        end
+    end
+
     -- Controller cursor: the swatch that opened the picker (set only when it opened under that cursor).
     local padOpener
     popup:SetScript("OnHide", function()
@@ -689,9 +827,12 @@ local function BuildColorPickerPopup()
 
     function popup:Open(info, anchorFrame)
         if popup:IsShown() and cancelFunc then cancelFunc() end
+        -- Every session starts with the color area live (a session locks it itself).
+        popup:SetEditLocked(nil)
         swatchFunc = info.swatchFunc
         opacityFunc = info.opacityFunc
         cancelFunc = info.cancelFunc
+        resetInfo = info.reset
         hasOpacity = info.hasOpacity or false
         local r, g, b = info.r or 0, info.g or 0, info.b or 0
         local a = info.opacity or 1
@@ -699,21 +840,11 @@ local function BuildColorPickerPopup()
         currentH, currentS, currentV = RGBtoHSV(r, g, b)
         currentA = hasOpacity and a or 1
         prevPreviewTex:SetColorTexture(r, g, b, hasOpacity and a or 1)
-        -- Reposition the right column by alpha-bar visibility. With an alpha slider ONLY the right column grows taller, so OK/Cancel clear the Opacity input below Hex#. Favorites/recent rows sit on the LEFT, clear of that column, so they and the popup height stay put.
-        rightCol:ClearAllPoints()
-        if hasOpacity then
-            alphaBar:Show()
-            popup:SetWidth(BASE_W)
-            rightCol:SetPoint("TOPLEFT", alphaBar, "TOPRIGHT", RIGHT_GAP, 0)
-            rightCol:SetHeight(SV_SIZE + OPACITY_BLOCK_H)
-            opacityLbl:Show(); opacityBox:Show()
-        else
-            alphaBar:Hide()
-            popup:SetWidth(BASE_W_NO_ALPHA)
-            rightCol:SetPoint("TOPLEFT", hueBar, "TOPRIGHT", RIGHT_GAP, 0)
-            rightCol:SetHeight(SV_SIZE)
-            opacityLbl:Hide(); opacityBox:Hide()
-        end
+        opacityRoom = info.opacityRoom and true or false
+        LayoutPads(info.padHeight or SV_SIZE)
+        LayoutOpacity()
+        LayoutHeader(info.header, info.headerHeight)
+        titleLbl:SetText(info.title or EllesmereUI.L("Color Picker"))
         popup:ClearAllPoints()
         -- Horizontally centered on the cursor; vertical placement flips if needed
         local cx, cy = GetCursorPosition()
@@ -743,9 +874,148 @@ local function BuildColorPickerPopup()
         popup:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", x, y)
         EllesmereUI._colorPickerOpen = true
         RefreshSwatchRows()
+        -- A hex typed then cancelled with Escape leaves this cache on the old color: reset it
+        -- so each open writes the box from the color being edited.
+        lastHexR, lastHexG, lastHexB = -1, -1, -1
         popup:Show(); UpdateAllControls()
         -- Controller cursor: into the picker, on OK (its first stop would be the close box).
         if EllesmereUI.PadCursorShown() then EllesmereUI.PadFocus(okBtn) end
+    end
+
+    -- A value still being typed in Hex# or Opacity goes to the color under edit now
+    -- (their focus-lost commit fires the session's callback).
+    function popup:CommitTyping()
+        if hexBox:HasFocus() then hexBox:ClearFocus() end
+        if opacityBox:HasFocus() then opacityBox:ClearFocus() end
+    end
+
+    -- Swaps the color under edit inside one session (the gradient picker's stops): no
+    -- callback fires for the swap, a value still being typed goes to the color it was
+    -- typed for first, and Prev shows the new color as it stood.
+    function popup:SetEditColor(r, g, b, a, withOpacity)
+        popup:CommitTyping()
+        hasOpacity = withOpacity and true or false
+        a = hasOpacity and a or 1
+        prevR, prevG, prevB, prevA = r, g, b, a
+        currentH, currentS, currentV = RGBtoHSV(r, g, b)
+        currentA = a
+        prevPreviewTex:SetColorTexture(r, g, b, a)
+        LayoutOpacity()
+        FitHeight()
+        lastHexR, lastHexG, lastHexB = -1, -1, -1
+        UpdateAllControls()
+    end
+
+    -- popup:SetEditLocked(tip): tip (a string, already a sentence) locks the color
+    -- under edit: the SV pad, the hue and alpha bars and the Hex# / Opacity boxes dim
+    -- to 0.3 and take no drag, click or typing (a cover of ours over them shows tip
+    -- on hover, as a disabled setting's tooltip does); Prev and the Favorites /
+    -- Recent swatches pick nothing. nil unlocks. The covers are built on the first
+    -- lock, so a plain session never makes them; each Open unlocks. Call it after
+    -- SetEditColor (the covers follow the alpha bar's and Opacity box's layout).
+    local padBlock, boxBlock
+    local function MakeBlock()
+        local f = CreateFrame("Frame", nil, popup)
+        f:SetFrameLevel(popup:GetFrameLevel() + 8)
+        f:EnableMouse(true)
+        f:SetScript("OnEnter", function(self) if lockTip then ShowWidgetTooltip(self, lockTip) end end)
+        f:SetScript("OnLeave", function() HideWidgetTooltip() end)
+        f:Hide()
+        return f
+    end
+    function popup:SetEditLocked(tip)
+        if tip == nil and not lockOn then return end
+        lockOn, lockTip = tip ~= nil, tip
+        if lockOn then
+            -- Nothing typed reaches a locked color (a caller commits first).
+            if hexBox:HasFocus() then hexEscaping = true; hexBox:ClearFocus(); hexEscaping = false end
+            if opacityBox:HasFocus() then opacityEscaping = true; opacityBox:ClearFocus(); opacityEscaping = false end
+            if not padBlock then padBlock, boxBlock = MakeBlock(), MakeBlock() end
+            padBlock:ClearAllPoints()
+            padBlock:SetPoint("TOPLEFT", svPad, "TOPLEFT", 0, 0)
+            padBlock:SetPoint("BOTTOMRIGHT", hasOpacity and alphaBar or hueBar, "BOTTOMRIGHT", 0, 0)
+            boxBlock:ClearAllPoints()
+            boxBlock:SetPoint("TOPLEFT", hexBox, "TOPLEFT", 0, 0)
+            boxBlock:SetPoint("BOTTOMRIGHT", hasOpacity and opacityBox or hexBox, "BOTTOMRIGHT", 0, 0)
+        end
+        local a = lockOn and 0.3 or 1
+        svPad:SetAlpha(a); hueBar:SetAlpha(a); alphaBar:SetAlpha(a)
+        hexBox:SetAlpha(a); opacityBox:SetAlpha(a)
+        padBlock:SetShown(lockOn); boxBlock:SetShown(lockOn)
+    end
+
+    -- info.reset = { color = fn() -> r, g, b (the default; nil = none known),
+    -- onReset = fn }: a small panel above the popup, Reset to Default with the
+    -- default's chip, shown while the color under edit differs from that
+    -- default (read again on every change). Its click runs onReset and closes
+    -- the picker as confirmed, so no cancel rolls the reset back. A session
+    -- without it never shows the panel; the screen clamp covers it while shown.
+    local RESET_H, RESET_GAP = 30, 6
+    local resetOn = false
+    local function BuildResetBar()
+        local f = CreateFrame("Button", nil, popup)
+        f:SetHeight(RESET_H)
+        f:SetFrameLevel(popup:GetFrameLevel() + 10)
+        f:SetPoint("BOTTOM", popup, "TOP", 0, RESET_GAP)
+        local fbg = f:CreateTexture(nil, "BACKGROUND")
+        fbg:SetAllPoints(); fbg:SetColorTexture(0.077, 0.068, 0.058, 1)
+        local brd = EllesmereUI.MakeRoundedBorder(f, BORDER_R, BORDER_G, BORDER_B, 0.15, fbg)
+        local icon = f:CreateTexture(nil, "ARTWORK")
+        icon:SetTexture(EllesmereUI.UNDO_ICON)
+        icon:SetSize(12, 12)
+        icon:SetPoint("LEFT", f, "LEFT", 12, 0)
+        icon:SetAlpha(0.6)
+        local lbl = MakeFont(f, 11, nil, 1, 1, 1)
+        lbl:SetPoint("LEFT", icon, "RIGHT", 6, 0)
+        lbl:SetText(EllesmereUI.L("Reset to Default"))
+        lbl:SetAlpha(0.7)
+        local chip = CreateFrame("Frame", nil, f)
+        chip:SetSize(12, 12)
+        chip:SetPoint("LEFT", lbl, "RIGHT", 8, 0)
+        chip:SetFrameLevel(f:GetFrameLevel() + 1)
+        local chipFill = chip:CreateTexture(nil, "ARTWORK")
+        chipFill:SetAllPoints()
+        EllesmereUI.MakeRoundedBorder(chip, 1, 1, 1, 0.4, chipFill)
+        f._chip = chipFill
+        f:SetWidth(12 + 12 + 6 + math.ceil(lbl:GetStringWidth()) + 8 + 12 + 12)
+        f:SetScript("OnEnter", function()
+            lbl:SetAlpha(1); icon:SetAlpha(0.9)
+            brd:SetColor(BORDER_R, BORDER_G, BORDER_B, 0.35)
+        end)
+        f:SetScript("OnLeave", function()
+            lbl:SetAlpha(0.7); icon:SetAlpha(0.6)
+            brd:SetColor(BORDER_R, BORDER_G, BORDER_B, 0.15)
+        end)
+        f:SetScript("OnClick", function()
+            local ri = resetInfo
+            if not ri then return end
+            -- A value still being typed never reaches the color after the reset.
+            if hexBox:HasFocus() then hexEscaping = true; hexBox:ClearFocus(); hexEscaping = false end
+            if opacityBox:HasFocus() then opacityEscaping = true; opacityBox:ClearFocus(); opacityEscaping = false end
+            ri.onReset()
+            _confirmed = true; popup:Hide()
+        end)
+        f:Hide()
+        return f
+    end
+    UpdateResetBar = function()
+        local on = false
+        local ri = resetInfo
+        if ri then
+            local dr, dg, db = ri.color()
+            if dr then
+                local e = 0.5 / 255
+                on = math.abs(outR - dr) > e or math.abs(outG - dg) > e or math.abs(outB - db) > e
+                if on then
+                    if not resetBar then resetBar = BuildResetBar() end
+                    resetBar._chip:SetColorTexture(dr, dg, db, 1)
+                end
+            end
+        end
+        if on == resetOn then return end
+        resetOn = on
+        if resetBar then resetBar:SetShown(on) end
+        popup:SetClampRectInsets(0, 0, on and (RESET_H + RESET_GAP) or 0, 0)
     end
 
     -- Spec Overrides auto-capture: color picker edits attribute to the slot whose swatch opened it.
@@ -759,8 +1029,17 @@ function EllesmereUI:ShowColorPicker(info, anchorFrame)
     popup:Open(info, anchorFrame)
 end
 
+-- The popup itself, built on first use: for the part that runs a session with a
+-- header of its own in it (EllesmereUI_Widgets_Gradient.lua).
+WI.ColorPickerPopup = function()
+    return EllesmereUI._colorPickerPopup or BuildColorPickerPopup()
+end
+
 -- Shared color swatch: border + fill + UpdateSwatch + OnClick. Returns swatch (Button), UpdateSwatch (function), caller positions it. Border textures are deferred until first show to keep page builds light.
-local function BuildColorSwatch(parentFrame, baseLevel, getValue, setValue, hasAlpha, overrideSize)
+-- reset (optional): { color = fn() -> r, g, b (the default), reset = fn() }: the
+-- color picker offers Reset to Default above itself while the color differs from
+-- that default; its click runs reset and closes the picker (its refresh repaints).
+local function BuildColorSwatch(parentFrame, baseLevel, getValue, setValue, hasAlpha, overrideSize, bindPicker, reset)
     -- Search prebuild on an absorber row: the swatch indexes nothing, so none is built.
     local standIn = PrebuildStandIn(parentFrame)
     if standIn then return standIn, standIn end
@@ -789,20 +1068,9 @@ local function BuildColorSwatch(parentFrame, baseLevel, getValue, setValue, hasA
     local function BuildBorder()
         if borderBuilt then return end
         borderBuilt = true
-        local T = CS.BRD_THICK
-
-        local wt = swatch:CreateTexture(nil, "BORDER")
-        wt:SetColorTexture(1, 1, 1, 1)
-        wt:SetPoint("BOTTOMLEFT", swatch, "TOPLEFT", -T, 0); wt:SetPoint("BOTTOMRIGHT", swatch, "TOPRIGHT", T, 0); PP.Height(wt, T)
-        local wb = swatch:CreateTexture(nil, "BORDER")
-        wb:SetColorTexture(1, 1, 1, 1)
-        wb:SetPoint("TOPLEFT", swatch, "BOTTOMLEFT", -T, 0); wb:SetPoint("TOPRIGHT", swatch, "BOTTOMRIGHT", T, 0); PP.Height(wb, T)
-        local wl = swatch:CreateTexture(nil, "BORDER")
-        wl:SetColorTexture(1, 1, 1, 1)
-        wl:SetPoint("TOPLEFT", swatch, "TOPLEFT", -T, 0); wl:SetPoint("BOTTOMLEFT", swatch, "BOTTOMLEFT", -T, 0); PP.Width(wl, T)
-        local wr = swatch:CreateTexture(nil, "BORDER")
-        wr:SetColorTexture(1, 1, 1, 1)
-        wr:SetPoint("TOPRIGHT", swatch, "TOPRIGHT", T, 0); wr:SetPoint("BOTTOMRIGHT", swatch, "BOTTOMRIGHT", T, 0); PP.Width(wr, T)
+        -- The rounded outline sits on a pixel layer (1 px at every Window
+        -- Scale) on the swatch's edge; the fill takes the same shape.
+        EllesmereUI.MakeRoundedBorder(swatch, 1, 1, 1, 1, sFill)
     end
 
     local function UpdateSwatch()
@@ -835,33 +1103,55 @@ local function BuildColorSwatch(parentFrame, baseLevel, getValue, setValue, hasA
         -- every write names it, whatever a rebuild has made of the swatch
         -- since (dressed again for another slot, or left on a parked row).
         local openSlot = EllesmereUI._SOAttribution(parentFrame, {})
+        -- A bound picker owns the record and its rollback for this opening.
+        local writeColor, restoreColor = userSet
+        if bindPicker then writeColor, restoreColor = bindPicker() end
+        local changed
         -- Writes the setting the picker was opened for, naming that slot, and
         -- returns true while the swatch is still that dress (the caller then
         -- paints it); once it is not, nothing is painted and the frame is not
         -- named (it may hold another slot now).
-        local function Write(cr, cg, cb, ca)
+        local function Write(fn, cr, cg, cb, ca)
             local same = SameDress()
-            userSet(cr, cg, cb, ca)
+            if fn(cr, cg, cb, ca) == false then return false end
             EllesmereUI._NotifySettingWrite(same and parentFrame or nil, openSlot)
             EllesmereUI._settingsChanged = true
-            return same and SameDress()
+            return true, same and SameDress()
         end
         local function OnColorChanged()
             local popup = EllesmereUI._colorPickerPopup
             if not popup then return end
             local cr, cg, cb = popup:GetColorRGB()
             local ca = hasAlpha and popup:GetColorAlpha() or 1
-            if SameDress() then sFill:SetColorTexture(cr, cg, cb, ca) end
-            if Write(cr, cg, cb, ca) then UpdateSwatch() end
+            if not bindPicker and SameDress() then sFill:SetColorTexture(cr, cg, cb, ca) end
+            local applied, refreshed = Write(writeColor, cr, cg, cb, ca)
+            if applied then changed = true end
+            if refreshed then UpdateSwatch() end
         end
         local info = {
             swatchFunc = function() OnColorChanged() end,
             hasOpacity = hasAlpha,
             opacityFunc = function() OnColorChanged() end,
             opacity = a,
-            cancelFunc = function() if Write(snapR, snapG, snapB, snapA) then UpdateSwatch() end end,
+            cancelFunc = function()
+                if bindPicker and not changed then return end
+                changed = false
+                local _, refreshed = Write(restoreColor or writeColor, snapR, snapG, snapB, snapA)
+                if refreshed then UpdateSwatch() end
+            end,
             r = r, g = g, b = b,
         }
+        if reset then
+            info.reset = {
+                color = reset.color,
+                onReset = function()
+                    changed = false
+                    reset.reset()
+                    EllesmereUI._settingsChanged = true
+                    if SameDress() then UpdateSwatch() end
+                end,
+            }
+        end
         EllesmereUI:ShowColorPicker(info, swatch)
     end)
 

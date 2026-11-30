@@ -28,14 +28,17 @@ I.assignDirtySetters[#I.assignDirtySetters + 1] = function(v) _tbbAssignDirty = 
 --  Stacks Helper (reads Blizzard child Applications frame)
 -------------------------------------------------------------------------------
 -- Applications count for a Blizzard child, avoiding the aura-instance query where
--- possible: the child's auraDataCached table reads without erroring on every client,
--- its applications field is plain on live and secret under the 12.1 combat
+-- possible: the child's auraDataCached table usually reads without erroring, its
+-- applications field is plain on live and secret under the 12.1 combat
 -- restriction, and both feed StatusBar:SetValue/FontString:SetText natively. The
--- instance-id query is the fallback for an unpopulated cache and HARD-ERRORS on 12.1
--- restricted units, hence the pcall and the secret-iid guard.
+-- cache can also be a secret TABLE (Blizzard fills it from aura queries that hide
+-- the whole aura while the unit's auras are restricted), which cannot be indexed,
+-- so it reads as an unpopulated cache. The instance-id query is the fallback for an
+-- unpopulated cache and HARD-ERRORS on 12.1 restricted units, hence the pcall and
+-- the secret-iid guard.
 local function ReadStackApplications(blzChild)
     local ad = blzChild.auraDataCached
-    if ad and ad.applications then return ad.applications end
+    if not issecretvalue(ad) and ad and ad.applications then return ad.applications end
     local auraInstID = blzChild.auraInstanceID
     local auraUnit = blzChild.auraDataUnit
     if auraInstID and auraUnit and not issecretvalue(auraInstID) then
@@ -72,6 +75,22 @@ local function UpdateStacks(bar, blzChild, cfg)
             bar._stackCount = 0
             bar._stackUnreadable = true
             if bar._stacksText then bar._stacksText:Hide() end
+        end
+        return
+    end
+    -- WoW Forever linked-aura bar (EUI_CDM_ForeverLinkedAura.lua): Blizzard blanks
+    -- its stack text before it finds the aura, so the count comes from the aura
+    -- data, blank below 2 as Blizzard's; a secret count passes through.
+    if bar._linkedFull and blzChild then
+        local apps = ReadStackApplications(blzChild)
+        bar._stackCount = apps or 0
+        if bar._stacksText then
+            if apps and (issecretvalue(apps) or apps >= 2) and not bar._stacksHidden then
+                bar._stacksText:SetText(apps)
+                bar._stacksText:Show()
+            else
+                bar._stacksText:Hide()
+            end
         end
         return
     end
@@ -227,37 +246,34 @@ local function CooldownBarSpellID(cfg)
     return EffectiveIconSpellID(cfg)
 end
 
--- Mirror the 12.1 engine-written decimal timer string (hidden FS on the aura slot
--- button; see EllesmereUICdmTbbDecimals.lua) onto the bar's timer FS. SECRET RULES:
--- the slot button's IsShown() is a SECRET BOOLEAN (aura presence) -- never test it in
--- Lua, route through engine-side SetAlphaFromBoolean (present->1, gone->0) so a stale
--- string can never be visible on a filter miss. The engine string may itself be
--- secret: nil-check via type tag only, SetText accepts secret strings. Returns true
--- only when a string was written AND the alpha gate applied (failure degrades
--- precision, never accuracy); bar._tbbAlphaGated tracks the gate so the fallback
--- path never inherits a stuck alpha-0 FS.
-local function MirrorEngineTimer(bar, cfg)
-    local engBtn = bar._tbbEngineText
-    if not engBtn then return false end
-    local out = bar._timerText
-    local engFS = bar._tbbEngineFS
-    local wrote = false
-    if cfg.showTimer and out and engFS then
-        local ok, txt = pcall(engFS.GetText, engFS)
-        if ok and type(txt) ~= "nil" then
-            wrote = (pcall(out.SetText, out, txt))
-        end
-    end
-    -- Alpha gate is best-effort: every call site has already established aura presence
-    -- (viewer isActive/a live aura read), so a missing setter must not disable the mirror itself.
-    if wrote and out.SetAlphaFromBoolean then
-        pcall(out.SetAlphaFromBoolean, out, engBtn:IsShown(), 1, 0)
-        bar._tbbAlphaGated = true
-    elseif bar._tbbAlphaGated then
-        if out then out:SetAlpha(1) end
+-- The decimal timer of a bar Blizzard draws is the engine's own FontString, drawn
+-- over the bar by its timer twin (EllesmereUICdmTbbDecimals.lua): while auras are
+-- restricted the slot refuses every call, so its string is never read or copied.
+-- ns.TBBEngineTimerOff turns the twin off and puts the bar's own timer back.
+local function EngineTimerOff(bar)
+    if bar._tbbEngineFS then ns.TBBTimerTwin_Set(bar, false) end
+    if bar._tbbAlphaGated then
+        if bar._timerText then bar._timerText:SetAlpha(1) end
         bar._tbbAlphaGated = nil
     end
-    return wrote
+end
+ns.TBBEngineTimerOff = EngineTimerOff
+
+-- In the mirror branch: true while a bound timer twin draws the bar's timer (the
+-- twin on, the bar's own timer held at alpha 0); else the twin is off and the
+-- caller draws the timer itself. An engine-mode bar's timer is its whole twin's.
+local function MirrorEngineTimer(bar, cfg)
+    if not bar._tbbEngineFS or bar._tbbEngineMode then return false end
+    if not cfg.showTimer then
+        EngineTimerOff(bar)
+        return false
+    end
+    ns.TBBTimerTwin_Set(bar, true)
+    if not bar._tbbAlphaGated and bar._timerText then
+        bar._timerText:SetAlpha(0)
+        bar._tbbAlphaGated = true
+    end
+    return true
 end
 
 -------------------------------------------------------------------------------
@@ -395,7 +411,13 @@ local function _UpdateSelfTimedBar(bar, cfg, expiry, duration)
         return
     end
     local wasShown = bar:IsShown()
-    if not wasShown then bar:Show() end
+    if not wasShown then
+        bar:Show()
+        -- Relaxed Animations (ns._motion, nil while off; see the tick file):
+        -- the bar fades in as its window opens.
+        local M = ns._motion
+        if M then M.Arrive(bar, "element") end
+    end
     local sb = bar._bar
     if sb then
         sb:SetMinMaxValues(0, duration)

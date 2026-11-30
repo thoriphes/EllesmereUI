@@ -126,7 +126,13 @@ function _tbbWake.Probe()
     local tbb = ns.GetTrackedBuffBars and ns.GetTrackedBuffBars()
     local bars = tbb and tbb.bars
     if bars and C_UnitAuras and C_UnitAuras.GetPlayerAuraBySpellID then
-        for _, cfg in ipairs(bars) do
+        for i, cfg in ipairs(bars) do
+            -- A custom-ID bar that gave up its slot: its twin's ids, not just spellID.
+            local f = tbbFrames and tbbFrames[i]
+            if f and f._tbbCustom and not f:IsShown() and ns.TBBTwin_AuraUp
+               and ns.TBBTwin_AuraUp(f) then
+                return true
+            end
             if cfg.enabled ~= false and not cfg.spellIDs and not cfg.popularKey
                and cfg.trackType ~= "cooldown"
                and cfg.spellID and cfg.spellID > 0 then
@@ -661,7 +667,7 @@ do
         end
         if not gid then return nil end
         local grow = (ns.TBBGroupGrow(gid) or "DOWN"):upper()
-        if GROW_TO_SIDE[grow] ~= side then return nil end
+        if side ~= "POINT" and GROW_TO_SIDE[grow] ~= side then return nil end
         return gid
     end
 
@@ -711,7 +717,7 @@ do
         if anchors then
             for _, info in pairs(anchors) do
                 if info.target then
-                    local gid = ns.TBBExtentGidForTarget(info.target, info.side)
+                    local gid = ns.TBBExtentGidForTarget(info.target, info.mode == "POINT" and "POINT" or info.side)
                     if gid then w[gid] = info.target end
                 end
                 local fb = info.fallback
@@ -886,9 +892,10 @@ local TBB_STYLE_KEYS = {
     "chargeHashLines", "chargeHashLineWidth",
     "chargeHashLineR", "chargeHashLineG", "chargeHashLineB", "chargeHashLineA",
     "chargeHashShade", "chargeHashShadeAlpha",
-    "texture", "strata",
+    "texture", "textureBg", "strata",
     "fillColorMode", "fillR", "fillG", "fillB", "fillA",
     "bgR", "bgG", "bgB", "bgA",
+    "bgGradientEnabled", "bgGradientDir", "bgGradientColor",
     "gradientEnabled", "gradientR", "gradientG", "gradientB", "gradientA", "gradientDir",
     "opacity", "hideWhenInactive", "onlyInCombat",
     -- Visibility rides along because the onlyInCombat toggle it replaced already did: a new
@@ -901,10 +908,12 @@ local TBB_STYLE_KEYS = {
     "showName", "namePosition", "nameSize", "nameX", "nameY",
     "nameTextR", "nameTextG", "nameTextB", "nameTextA",
     "showSpark",
-    "iconDisplay", "iconSize", "iconX", "iconY", "iconBorderSize",
+    "iconDisplay", "showIconDivider", "iconSize", "iconX", "iconY", "iconBorderSize",
     "stacksPosition", "stacksSize", "stacksX", "stacksY",
     "stacksTextR", "stacksTextG", "stacksTextB", "stacksTextA",
-    "borderSize", "borderSizePx", "borderTexture", "borderR", "borderG", "borderB",
+    "borderSize", "borderSizePx", "borderCornerRadius", "borderTexture", "borderR", "borderG", "borderB",
+    "borderColorMode", "borderGradientEnabled", "borderGradientDir", "borderGradientColor",
+    "borderGradientEndMode",
     "borderTextureOffset", "borderTextureOffsetY",
     "borderTextureShiftX", "borderTextureShiftY", "borderBehind",
     "stockBorderScale",
@@ -1230,10 +1239,6 @@ function ns.PropagateTBBGroupSize(srcIdx, dim, value)
 end
 
 function ns.IsTBBRebuildPending() return _tbbRebuildPending end
-
--- No-ops kept because options or the other CDM files may still reference them.
-ns.RefreshTBBResolvedIDs = function() end
-ns.RefreshBuffBarGating  = function() end
 
 I._MarkTBBReflowDirty, I._tbbWake, I.GroupGrowOf = _MarkTBBReflowDirty, _tbbWake, GroupGrowOf
 I.GroupSpacingOf, I.ReflowVisibleGroupedTBBars = GroupSpacingOf, ReflowVisibleGroupedTBBars

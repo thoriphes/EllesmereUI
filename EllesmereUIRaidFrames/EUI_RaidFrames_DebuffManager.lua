@@ -534,7 +534,13 @@ end
 -- effective values. Declared ABOVE the config fingerprint, which must flip when overrides change (EnsureTileStyle only runs behind it).
 local TILE_STYLE_KEYS = {
     iconZoom = "debuffIconZoom",
+    iconCrop = "debuffIconCrop", iconCropPercent = "debuffIconCropPercent",
     borderSize = "debuffBorderSize", borderColor = "debuffBorderColor",
+    borderTexture = "debuffBorderTexture", borderSizePx = "debuffBorderSizePx",
+    borderCornerRadius = "debuffBorderCornerRadius",
+    borderTextureOffset = "debuffBorderTextureOffset", borderTextureOffsetY = "debuffBorderTextureOffsetY",
+    borderTextureShiftX = "debuffBorderTextureShiftX", borderTextureShiftY = "debuffBorderTextureShiftY",
+    borderDispelTextured = "debuffBorderDispelTextured",
     showSwipe = "debuffShowSwipe", showDurText = "debuffShowDurText",
     durTextColor = "debuffDurTextColor", durTextSize = "debuffDurTextSize",
     durTextOffsetX = "debuffDurTextOffsetX", durTextOffsetY = "debuffDurTextOffsetY",
@@ -552,11 +558,23 @@ local function TileStyleView(s, t)
         end
     end
     if not o then return s end
+    if t.borderSize ~= nil or t.borderTexture ~= nil then
+        o.debuffBorderSizePx = t.borderSizePx or false
+    end
     return setmetatable(o, { __index = s })
 end
 -- The options preview renders tile runs through this same view, so what the
 -- page shows for a tile's Display values is what the live frames resolve.
 ns.DM_TileStyleView = TileStyleView
+-- A grid tile's icon height for a size: Cropped Icons through the tile's view of
+-- the base keys (ns.RFC_IconH); a square never crops. On ns (local budget).
+function ns.DM_TileIconH(s, t, size)
+    if t.type == "square" then return size end
+    local on = t.iconCrop
+    if on == nil then on = s.debuffIconCrop end
+    if on ~= true then return size end
+    return ns.RFC_IconH(TileStyleView(s, t), size)
+end
 -- Sorted fingerprint of one tile's style overrides (part of DM_CfgFP).
 local function TileStyleFP(t)
     local o = {}
@@ -564,8 +582,8 @@ local function TileStyleFP(t)
         local tv = t[tk]
         if tv ~= nil then
             if type(tv) == "table" then
-                o[#o + 1] = tk .. "=" .. string.format("%.2f,%.2f,%.2f",
-                    tv.r or 0, tv.g or 0, tv.b or 0)
+                o[#o + 1] = tk .. "=" .. string.format("%.2f,%.2f,%.2f,%.2f",
+                    tv.r or 0, tv.g or 0, tv.b or 0, tv.a or 1)
             else
                 o[#o + 1] = tk .. "=" .. tostring(tv)
             end
@@ -802,18 +820,22 @@ local function TilePin(t, s, d)
     return point, corner, t.offsetX or 0, t.offsetY or 0
 end
 
--- Maximum footprint of a flow display: n cells of `cell` px with `spacing`
--- between them, wrapped every `per` cells (per < 2 = one unbounded line),
--- lines stacked across; `vertical` flips the line axis (columns). Width, height.
-local function TipFootprint(n, cell, spacing, per, vertical)
+-- Maximum footprint of a flow display: n cells of `cell` px wide and `cellH` px
+-- tall (nil = square; Cropped Icons are shorter) with `spacing` between them,
+-- wrapped every `per` cells (per < 2 = one unbounded line), lines stacked
+-- across; `vertical` flips the line axis (columns). Width, height.
+local function TipFootprint(n, cell, spacing, per, vertical, cellH)
     if not n or n < 1 then return 0, 0 end
+    cellH = cellH or cell
     local lineCells, lines = n, 1
     if per and per >= 2 then
         if n > per then lineCells = per end
         lines = math.ceil(n / per)
     end
-    local along = lineCells * cell + (lineCells - 1) * spacing
-    local across = lines * cell + (lines - 1) * spacing
+    local alongCell, acrossCell = cell, cellH
+    if vertical then alongCell, acrossCell = cellH, cell end
+    local along = lineCells * alongCell + (lineCells - 1) * spacing
+    local across = lines * acrossCell + (lines - 1) * spacing
     if vertical then return across, along end
     return along, across
 end
@@ -836,13 +858,12 @@ end
 -- geometry change, one re-pin ever touch it. Host = the unit button (our
 -- frame). The rect is OURS end to end: pinned to the health frame at the
 -- container's own pin and sized to the display's maximum footprint from
--- settings (declared caps x largest cell), never anchored to the engine
--- container -- the engine sizes that one from secret aura content, and a rect
--- container -- the engine lays the icons out around the container's anchor
--- and never resizes the container frame itself (it stays at its 1x1
--- provisional size; probed live 2026-08-25), so a frame anchored to the
--- container's corners is a 1x1 frame nobody can hover (the first field
--- builds: "tooltip always shows").
+-- settings (declared caps x largest cell), cut to the unit button's own rect
+-- (EaterRect), never anchored to the engine container: the engine lays the
+-- icons out around the container's anchor and never resizes the container
+-- frame itself (it stays at its 1x1 provisional size; probed live
+-- 2026-08-25), so a frame anchored to the container's corners is a 1x1
+-- frame nobody can hover (the first field builds: "tooltip always shows").
 -- Motion is CONSUMED: SetPropagateMouseMotion(true) is pass-through -- it
 -- un-blocks everything beneath, aura buttons included (probed live with a
 -- working eater: focus stack = eater + unit button, tooltip still showed).
@@ -876,6 +897,51 @@ end
 local tipEaterCount = 0
 -- Ensure-pass stamp: a tile eater the current pass did not ensure is parked at its end.
 local tipPass = 0
+
+-- A frame point's horizontal and vertical share: 0 = left / bottom edge,
+-- 1 = right / top edge, 0.5 = the middle.
+local function PointShare(p)
+    local sx, sy = 0.5, 0.5
+    if p:find("LEFT", 1, true) then sx = 0 elseif p:find("RIGHT", 1, true) then sx = 1 end
+    if p:find("BOTTOM", 1, true) then sy = 0 elseif p:find("TOP", 1, true) then sy = 1 end
+    return sx, sy
+end
+
+local function Round2(v) return math.floor(v * 100 + 0.5) / 100 end
+
+-- Where the eater goes: the footprint placed at its pin, kept on the unit
+-- button's own rect. The eater is a unit button, so any part of it past that
+-- rect would answer hover, clicks and click-cast bindings for this unit over
+-- empty space or over a neighbouring frame. Returns the eater's bottom-left
+-- offset and size, relative to the pinned corner of the pin host, or (when
+-- clipped, hostRel) to the unit button's bottom-left corner, so a clipped edge
+-- stays on the button when the pin host resizes; nil when no part of the
+-- footprint lies on the unit. Both frames are ours and share one scale. Before
+-- either has a readable position the footprint is placed unclipped; every
+-- pass measures again.
+local function EaterRect(host, pinHost, point, corner, offX, offY, w, h)
+    local px, py = PointShare(point)
+    local x0, y0 = Round2(offX - px * w), Round2(offY - py * h)
+    local pl, pb = pinHost:GetLeft(), pinHost:GetBottom()
+    local hl, hb, hr, ht = host:GetLeft(), host:GetBottom(), host:GetRight(), host:GetTop()
+    if not (pl and pb and hl and hb and hr and ht)
+        or EllesmereUI.IsSecret(pl) or EllesmereUI.IsSecret(hl) then
+        return x0, y0, w, h
+    end
+    local pw, ph = pinHost:GetSize()
+    local cx, cy = PointShare(corner)
+    local ox, oy = pl + cx * pw, pb + cy * ph
+    hl, hr, hb, ht = Round2(hl - ox), Round2(hr - ox), Round2(hb - oy), Round2(ht - oy)
+    local x1, y1 = x0 + w, y0 + h
+    if x0 >= hl and x1 <= hr and y0 >= hb and y1 <= ht then return x0, y0, w, h end
+    if x0 < hl then x0 = hl end
+    if x1 > hr then x1 = hr end
+    if y0 < hb then y0 = hb end
+    if y1 > ht then y1 = ht end
+    if x1 - x0 < 1 or y1 - y0 < 1 then return nil end
+    return x0 - hl, y0 - hb, x1 - x0, y1 - y0, true
+end
+
 local function EnsureEater(d, slot, host, container, active, pinHost, point, corner, offX, offY, w, h)
     local map = d.tipModEaters
     local e = map and map[slot]
@@ -891,18 +957,28 @@ local function EnsureEater(d, slot, host, container, active, pinHost, point, cor
     -- with a centered or inward pin the excess would sit on the neighbouring
     -- units at a higher level, stealing their hover and clicks for this unit.
     -- Bounds = the smaller of the button and the pin host (both our frames,
-    -- settings-sized); pins that deliberately place icons outside the frame
-    -- keep their overshoot exactly as the icons themselves do.
+    -- settings-sized). Offsets that place icons outside the frame do not
+    -- take the eater with them: EaterRect keeps it on the button, and those
+    -- icons answer hover as in plain Shown.
     local maxW, maxH = host:GetSize()
     local pw, ph = pinHost:GetSize()
     if pw and pw > 0 and pw < maxW then maxW = pw end
     if ph and ph > 0 and ph < maxH then maxH = ph end
     if w > maxW then w = maxW end
     if h > maxH then h = maxH end
+    local ex, ey, ew, eh, hostRel = EaterRect(host, pinHost, point, corner, offX, offY, w, h)
+    if not ex then
+        -- No part of the footprint lies on the unit: nothing to gate here.
+        if e and e._euiActive then
+            if InCombatLockdown() then d.rfcBmPending = true; return end
+            ParkEater(e)
+        end
+        return
+    end
     local lvl = (container:GetFrameLevel() or 1) + 30
-    local geoChanged = not e or e._euiPin ~= point or e._euiCorner ~= corner
-        or e._euiOX ~= offX or e._euiOY ~= offY or e._euiHost ~= pinHost
-        or e._euiW ~= w or e._euiH ~= h
+    local geoChanged = not e or e._euiRel ~= hostRel or e._euiCorner ~= corner
+        or e._euiOX ~= ex or e._euiOY ~= ey or e._euiHost ~= pinHost
+        or e._euiW ~= ew or e._euiH ~= eh
     local lvlChanged = not e or e._euiLvl ~= lvl
     local armChanged = not e or not e._euiActive
     if not (geoChanged or lvlChanged or armChanged) then
@@ -921,8 +997,7 @@ local function EnsureEater(d, slot, host, container, active, pinHost, point, cor
         e:SetAttribute("eui_tipeater", true)
         -- Native clicks mirror the unit button: left = target, right = the
         -- secure unit menu. Click-cast re-writes these when it is enabled.
-        e:SetAttribute("type1", "target")
-        e:SetAttribute("*type1", "target")
+        EllesmereUI.SetLeftClickTarget(e)
         EllesmereUI.AttachSecureUnitMenu(e)
         -- HookScript, not SetScript: the click-cast header wraps these same
         -- script slots securely, and a hook never displaces a wrap. The Lua
@@ -941,11 +1016,15 @@ local function EnsureEater(d, slot, host, container, active, pinHost, point, cor
         e:SetFrameLevel(lvl)
     end
     if geoChanged then
-        e._euiPin, e._euiCorner, e._euiOX, e._euiOY = point, corner, offX, offY
-        e._euiHost, e._euiW, e._euiH = pinHost, w, h
+        e._euiRel, e._euiCorner, e._euiOX, e._euiOY = hostRel, corner, ex, ey
+        e._euiHost, e._euiW, e._euiH = pinHost, ew, eh
         e:ClearAllPoints()
-        e:SetPoint(point, pinHost, corner, offX, offY)
-        e:SetSize(w, h)
+        if hostRel then
+            e:SetPoint("BOTTOMLEFT", host, "BOTTOMLEFT", ex, ey)
+        else
+            e:SetPoint("BOTTOMLEFT", pinHost, corner, ex, ey)
+        end
+        e:SetSize(ew, eh)
     end
     if armChanged then
         e._euiActive = true
@@ -972,11 +1051,11 @@ function ns.DM_TipModEnsure(button, d, s)
         local active = baseMode == "modifier"
         local point, corner, offX, offY, w, h
         if active and pinHost and ns.RFC_DebuffPin then
-            local size, spacing, per, vertical
-            point, corner, offX, offY, size, spacing, per, vertical = ns.RFC_DebuffPin(s)
+            local size, spacing, per, vertical, sizeH
+            point, corner, offX, offY, size, spacing, per, vertical, sizeH = ns.RFC_DebuffPin(s)
             local g = geo and geo.base
             w, h = TipFootprint((g and g.n) or (s.debuffCap or 3), (g and g.cell) or size,
-                spacing, per, vertical)
+                spacing, per, vertical, (g and g.cellH) or sizeH)
         end
         EnsureEater(d, "base", button, d.rfcDebuffs, active and point ~= nil,
             pinHost, point, corner, offX, offY, w, h)
@@ -999,9 +1078,11 @@ function ns.DM_TipModEnsure(button, d, s)
                         point, corner, offX, offY = TilePin(t, s, d)
                         local grow = ns.DM_KitTileY(t, s, d) and "RIGHT" or (t.growDirection or "CENTER")
                         local g = geo and geo.tiles and geo.tiles[t.id]
+                        local cell = (g and g.cell) or EffectiveIconSize(d, t.size or 18)
                         w, h = TipFootprint((g and g.n) or (t.cap or s.debuffCap or 3),
-                            (g and g.cell) or EffectiveIconSize(d, t.size or 18), t.spacing or 1,
-                            tonumber(t.iconsPerRow) or 0, (grow == "UP" or grow == "DOWN"))
+                            cell, t.spacing or 1,
+                            tonumber(t.iconsPerRow) or 0, (grow == "UP" or grow == "DOWN"),
+                            (g and g.cellH) or ns.DM_TileIconH(s, t, cell))
                     end
                     EnsureEater(d, t.id, button, c, active and point ~= nil,
                         pinHost, point, corner, offX, offY, w, h)
@@ -2205,7 +2286,7 @@ local function FxCreateVisuals(button, dd, kind, hostBtn, health, owner)
         g:EnableMouse(false)
         g:Hide()
         dd.dmFxGlow = g
-        -- Every region a later colour/parameter/background change can need, created here in the window.
+        -- Every region a later color/parameter/background change can need, created here in the window.
         EllesmereUI.Glows.PrewarmEngineHost(g, 24, 24, TILE_GLOW_NEED)
         -- The slot button runs the glow's animations itself (only while it shows an aura), where the client
         -- can. The slot registers no icon: it gets a hidden one here, which restarts the glow on a later change.
@@ -2451,7 +2532,9 @@ local function AnchorTileContainer(container, health, s, t, d)
     local vertical = (grow == "UP" or grow == "DOWN")
     if per >= 2 then
         AK.SetContainerAxis(container, vertical)
-        AK.SetContainerRowWidth(container, per * size + (per - 1) * spacing + 0.4)
+        -- A column runs along the cells' height (Cropped Icons).
+        local along = vertical and ns.DM_TileIconH(s, t, size) or size
+        AK.SetContainerRowWidth(container, per * along + (per - 1) * spacing + 0.4)
     else
         AK.SetContainerAxis(container, false)
         AK.SetContainerRowWidth(container, vertical and (size + 0.4) or nil)
@@ -2478,7 +2561,8 @@ local function RefreshTileGridStyle(key, st, s, t, renderSize, font)
     end
     if st.style ~= v and ns.RFC_BuildDebuffStyle then
         st.style = v
-        local sty = ns.RFC_BuildDebuffStyle(sv, renderSize)
+        -- A square tile never crops (Cropped Icons is the icons' own).
+        local sty = ns.RFC_BuildDebuffStyle(sv, renderSize, t.type == "square")
         if t.type == "square" then
             -- Square grid: flat color block over the icon (shared applier).
             sty.squareColor = t.color or { r = 1, g = 0.35, b = 0.35, a = 1 }
@@ -2823,8 +2907,10 @@ function ns.DM_ApplyDebuffConfig(container, d, s, styleKey)
 
     local cap = s.debuffCap or 3
     local size = ns.RFC_DebuffSize(s)
+    -- Cropped Icons: the icons' height (size while off; ns.RFC_IconH).
+    local sizeH = ns.RFC_IconH(s, size)
     local layout = {
-        elementWidth = size, elementHeight = size,
+        elementWidth = size, elementHeight = sizeH,
         elementSpacing = s.debuffSpacing or 1, lineSpacing = s.debuffSpacing or 1,
     }
     -- Tooltip-modifier eaters: every footprint sum, stash and ensure below
@@ -2919,7 +3005,7 @@ function ns.DM_ApplyDebuffConfig(container, d, s, styleKey)
                 -- Sized record: keep the stable per-category style fresh (size edits restyle existing buttons) + same size in the flow math.
                 EnsureBaseSizeStyle(d, s, r.key, r.fxSize)
                 container:SetAuraGroupLayout(gkey, {
-                    elementWidth = recordSize, elementHeight = recordSize,
+                    elementWidth = recordSize, elementHeight = ns.RFC_IconH(s, recordSize),
                     elementSpacing = s.debuffSpacing or 1,
                     lineSpacing = s.debuffSpacing or 1,
                 })
@@ -2927,7 +3013,7 @@ function ns.DM_ApplyDebuffConfig(container, d, s, styleKey)
                 -- The CC row's record form keeps the row's lead (flow order 0 sorts
                 -- before every registered group).
                 leadLayout = leadLayout or {
-                    elementWidth = size, elementHeight = size,
+                    elementWidth = size, elementHeight = sizeH,
                     elementSpacing = s.debuffSpacing or 1, lineSpacing = s.debuffSpacing or 1,
                     layoutIndex = 0,
                 }
@@ -2942,14 +3028,14 @@ function ns.DM_ApplyDebuffConfig(container, d, s, styleKey)
         if not geo then geo = { tiles = {} }; d.dmTipGeo = geo end
         local gb = geo.base
         if not gb then gb = {}; geo.base = gb end
-        gb.n, gb.cell = tipN, tipCell
+        gb.n, gb.cell, gb.cellH = tipN, tipCell, ns.RFC_IconH(s, tipCell)
         -- Tiles re-stash below as they render (a tile that stopped
         -- rendering must not keep reserving room).
         wipe(geo.tiles)
         -- Party Frames kit: the first grid tile seats under the base row.
         if d.kit and ns.RFC_DebuffPin then
             local _, _, _, by, _, bSpc, bPer, bVert = ns.RFC_DebuffPin(s)
-            local _, bh = TipFootprint(tipN, tipCell, bSpc, bPer, bVert)
+            local _, bh = TipFootprint(tipN, tipCell, bSpc, bPer, bVert, gb.cellH)
             geo.kitY = by - ((bh > 0) and (bh + bSpc) or 0)
         else
             geo.kitY = nil
@@ -3008,7 +3094,7 @@ function ns.DM_ApplyDebuffConfig(container, d, s, styleKey)
                             maxFrameCount = 0,
                             style = sk,
                             layout = {
-                                elementWidth = groupSize, elementHeight = groupSize,
+                                elementWidth = groupSize, elementHeight = ns.RFC_IconH(s2, groupSize),
                                 elementSpacing = groupSpacing, lineSpacing = groupSpacing,
                                 layoutIndex = (r.ccLead and not r.fxSize) and 0 or nil,
                             },
@@ -3159,7 +3245,7 @@ function ns.DM_ApplyDebuffConfig(container, d, s, styleKey)
                         local tCap = t.cap or cap
                         local tSize = EffectiveIconSize(d, t.size or 18)
                         local tLayout = {
-                            elementWidth = tSize, elementHeight = tSize,
+                            elementWidth = tSize, elementHeight = ns.DM_TileIconH(s, t, tSize),
                             elementSpacing = t.spacing or 1, lineSpacing = t.spacing or 1,
                         }
                         -- Tooltip-eater footprint inputs for this tile (see the base site).
@@ -3179,7 +3265,7 @@ function ns.DM_ApplyDebuffConfig(container, d, s, styleKey)
                                     -- Sized record: per-category tile style variant fresh + matching flow math.
                                     EnsureTileStyle(d, s, t, r.fxSize, r.key)
                                     tc:SetAuraGroupLayout(gkey, {
-                                        elementWidth = recordSize, elementHeight = recordSize,
+                                        elementWidth = recordSize, elementHeight = ns.DM_TileIconH(s, t, recordSize),
                                         elementSpacing = t.spacing or 1,
                                         lineSpacing = t.spacing or 1,
                                     })
@@ -3193,13 +3279,13 @@ function ns.DM_ApplyDebuffConfig(container, d, s, styleKey)
                             if not geo then geo = { tiles = {} }; d.dmTipGeo = geo end
                             local gt = geo.tiles[t.id]
                             if not gt then gt = {}; geo.tiles[t.id] = gt end
-                            gt.n, gt.cell = tN, tCell
+                            gt.n, gt.cell, gt.cellH = tN, tCell, ns.DM_TileIconH(s, t, tCell)
                             -- Party Frames kit: this tile's seat, then the next
                             -- one's below it (one block per tile, flowing right).
                             gt.kitY = geo.kitY
                             if geo.kitY then
                                 local _, th = TipFootprint(tN, tCell, t.spacing or 1,
-                                    tonumber(t.iconsPerRow) or 0, false)
+                                    tonumber(t.iconsPerRow) or 0, false, gt.cellH)
                                 if th > 0 then geo.kitY = geo.kitY - th - (t.spacing or 1) end
                             end
                         end
@@ -3239,7 +3325,8 @@ function ns.DM_ApplyDebuffConfig(container, d, s, styleKey)
                                                         and EnsureTileStyle(d, s2, r.tile, r.fxSize, r.key)
                                                         or EnsureTileStyle(d, s2, r.tile),
                                                     layout = {
-                                                        elementWidth = groupSize, elementHeight = groupSize,
+                                                        elementWidth = groupSize,
+                                                        elementHeight = ns.DM_TileIconH(s2, r.tile, groupSize),
                                                         elementSpacing = groupSpacing, lineSpacing = groupSpacing,
                                                     },
                                                     extraInit = function(btn2, d2, style)

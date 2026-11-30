@@ -28,8 +28,12 @@ I.startSharedTickerSetters[#I.startSharedTickerSetters + 1] = function(v) StartS
 local _sharedTicker
 I.sharedTickerSetters[#I.sharedTickerSetters + 1] = function(v) _sharedTicker = v end
 
+-- Every meter text (rows, headers, the breakdown tooltip) can show a player's
+-- name, so each takes a font family: Cyrillic, Korean and Chinese names draw in
+-- the client's own faces where the chosen font has no such letters. Every font
+-- write to these strings goes through here (a plain SetFont would pin the face).
 local function SetDMFont(fs, size, flagsOverride, fontOverride)
-    EllesmereUI.ApplyModuleFont(fs, fontOverride, size, "damageMeters", flagsOverride)
+    EllesmereUI.ApplyModuleFontFamily(fs, fontOverride, size, "damageMeters", flagsOverride)
 end
 
 -- Accent color helper
@@ -40,7 +44,7 @@ local function GetAccentRGB()
            EUI.DEFAULT_ACCENT_G or 210/255,
            EUI.DEFAULT_ACCENT_B or 157/255
 end
--- A header title's "Use Accent" colour: WoW Forever's gold under the variant
+-- A header title's "Use Accent" color: WoW Forever's gold under the variant
 -- (its kit carries no EllesmereUI accent), the accent otherwise.
 function ns.DMTitleRGB()
     if ns.DMForever() then local c = ns.DM_FV.gold; return c.r, c.g, c.b end
@@ -94,6 +98,8 @@ local function SetupThinLine(fill, edge)
         local tl = CreateFrame("StatusBar", nil, fill)
         tl:SetStatusBarTexture(BAR_TEX)
         fill._thinLine = tl
+        -- A rounded window masks the new line at its next refresh (ns.DMRoundSettle).
+        ns._dmRoundStale = true
         -- Hook SetStatusBarColor to forward to overlay
         local origSSBC = fill.SetStatusBarColor
         fill.SetStatusBarColor = function(self, r, g, b, a)
@@ -104,19 +110,21 @@ local function SetupThinLine(fill, edge)
                 origSSBC(self, r, g, b, a)
             end
         end
-        -- Hook SetMinMaxValues + SetValue to sync overlay
+        -- Hook SetMinMaxValues + SetValue to sync overlay. An interpolation
+        -- (a row fill easing under Relaxed Animations) goes to both bars; a
+        -- call without one stays the two-value call it always was.
         local origSMMV = fill.SetMinMaxValues
-        fill.SetMinMaxValues = function(self, lo, hi)
-            origSMMV(self, lo, hi)
+        fill.SetMinMaxValues = function(self, lo, hi, interp)
+            if interp then origSMMV(self, lo, hi, interp) else origSMMV(self, lo, hi) end
             if self._thinLine and self._thinLineActive then
-                self._thinLine:SetMinMaxValues(lo, hi)
+                if interp then self._thinLine:SetMinMaxValues(lo, hi, interp) else self._thinLine:SetMinMaxValues(lo, hi) end
             end
         end
         local origSV = fill.SetValue
-        fill.SetValue = function(self, v)
-            origSV(self, v)
+        fill.SetValue = function(self, v, interp)
+            if interp then origSV(self, v, interp) else origSV(self, v) end
             if self._thinLine and self._thinLineActive then
-                self._thinLine:SetValue(v)
+                if interp then self._thinLine:SetValue(v, interp) else self._thinLine:SetValue(v) end
             end
         end
     end
@@ -150,6 +158,13 @@ local function ApplyBarTexture(fill, texPath, texKey)
     -- UI bars are plain rectangles: no strips.
     if ns.DMStyle() == "blizzard" then ns.DMApplyBlizzFill(fill) end
     local edge = THIN_LINE_KEYS[texKey]
+    -- A new path can mint a new fill texture: a rounded window masks it at its
+    -- next refresh (ns.DMRoundSettle). Flagged only when the path moved.
+    local path = edge and BAR_TEX or texPath
+    if fill._dmTexPath ~= path then
+        fill._dmTexPath = path
+        ns._dmRoundStale = true
+    end
     if edge then
         fill:SetStatusBarTexture(BAR_TEX)
         SetupThinLine(fill, edge)
@@ -195,7 +210,8 @@ ns._RowMetrics = RowMetrics
 -- Number formatting: delegates to the shared EllesmereUI_NumberFormat.lua engine
 -- (breakpoint tables, the CJK wan/yi grouping tables and the
 -- AbbreviateNumbers/CreateAbbreviateConfig plumbing all live there now,
--- shared with EllesmereUIDataBars' gold abbreviation).
+-- shared with EllesmereUIDataBars' gold abbreviation). Values take the profile's
+-- Number Format ("meter" value type); Force English Units keeps its K/M/B.
 local _forceEnglishUnits = false
 
 -- Re-read the saved setting: once at load (DB not ready yet -> reads false),
@@ -209,6 +225,11 @@ local function RebuildAbbrevCfg()
 end
 RebuildAbbrevCfg()
 ns.RebuildNumberFormat = RebuildAbbrevCfg
+-- A Number Format change repaints every window; before the DB exists there is
+-- nothing to repaint.
+EllesmereUI.RegisterNumberFormatCallback(function()
+    if _G._EDM_DB and ns.RefreshMeter then ns.RefreshMeter() end
+end)
 
 local function AbbrevNumber(n)
     if n == nil then return "0" end
@@ -232,21 +253,21 @@ local function FormatBarValue(amt, perSec, numFmt)
     return AbbrevNumber(amt)
 end
 
--- A combatant's name without its realm. On WoW Forever the Name Format
--- (dm.nameFormat, the Left Text cog) then keeps a PLAYER's first or last name:
--- src is the meter row the name belongs to (a player has a class, no creature
--- id and is no Threat list pet; the Pull Aggro line has no class), attacker an
--- Enemy Damage Taken attacker (AggregateEnemyPlayers: a class, neither pet nor
--- mob); with neither, the name is only stripped. Your own row (isLocalPlayer
--- is never secret) always takes your name from your unit, so it reads the same
--- in and out of combat; any other secret name (combat) cannot be split and
--- shows whole. ForeverShortName is nil off Forever, so src and attacker are
--- never read there.
-local ForeverShortName = EUI.ForeverShortName
+-- A combatant's name without its realm. The Name Format (dm.nameFormat, the
+-- Left Text cog) then shapes a PLAYER's name: src is the meter row the name
+-- belongs to (a player has a class, no creature id and is no Threat list pet;
+-- the Pull Aggro line has no class), attacker an Enemy Damage Taken attacker
+-- (AggregateEnemyPlayers: a class, neither pet nor mob); with neither, the
+-- name is only stripped. Your own row (isLocalPlayer is never secret) always
+-- takes your name from your unit, so it reads the same in and out of combat;
+-- any other secret name (combat) cannot be split and shows whole. With no
+-- Name Format set, src and attacker are never read.
+local ShortName = EUI.ShortName
 local function StripRealm(name, src, attacker)
     if not name then return "Unknown" end
     if Ambiguate then name = Ambiguate(name, "short") or name end
-    if not (ForeverShortName and (src or attacker)) then return name end
+    local mode = (src or attacker) and DB().nameFormat
+    if not mode then return name end
     local player
     if not src then
         local cls = attacker.class
@@ -254,23 +275,17 @@ local function StripRealm(name, src, attacker)
     else
         local own = src.isLocalPlayer
         if own ~= nil and not issecretvalue(own) and own == true then
-            local mode = DB().nameFormat
-            if not mode then return name end
-            return ForeverShortName(EUI.WithSurname(UnitName("player")), mode) or name
+            return ShortName(EUI.WithSurname(UnitName("player")), mode) or name
         end
         if issecretvalue(name) then return name end
         local cls = src.classFilename
         player = cls ~= nil and cls ~= "" and src.sourceCreatureID == nil and not src.threatPet
     end
     if not player then return name end
-    local mode = DB().nameFormat
-    if mode then return ForeverShortName(name, mode) end
-    return name
+    return ShortName(name, mode)
 end
 
-local function IsSecret(v)
-    return issecretvalue ~= nil and issecretvalue(v)
-end
+local IsSecret = EUI.IsSecret
 
 -- Is this bar the local player's? isLocalPlayer is documented NeverSecret, so
 -- the read is legal mid-combat -- but a doc being wrong must degrade to "not
@@ -396,16 +411,18 @@ end
 -- sight and the feign cache only drops a GUID it sees at 0 HP: a hidden Deaths window
 -- keeps both moving without a paint, so it reads right the moment it shows. On ns:
 -- CreateDMWindow sits at the 60-upvalue cap.
-function ns._DMHiddenDeathsPass(w)
+function ns._DMHiddenDeathsPass(w, session, feignCacheCleaned)
     if not _inCombat or w.curDMType ~= Enum.DamageMeterType.Deaths then return end
-    CleanupFeignCache()
+    if not feignCacheCleaned then CleanupFeignCache() end
     -- Only the live Current view stamps (see ns._DeathTimeText)
     if w.curSessionID or w.curSession ~= Enum.DamageMeterSessionType.Current then return end
     -- A window switched onto this view while the ticks were off (combat-start auto-Current)
     if not _sharedTicker then StartSharedTicker() end
-    local s = C_DamageMeter and C_DamageMeter.GetCombatSessionFromType
-        and C_DamageMeter.GetCombatSessionFromType(Enum.DamageMeterSessionType.Current, Enum.DamageMeterType.Deaths)
-    local srcs = s and s.combatSources
+    if session == nil then
+        session = C_DamageMeter and C_DamageMeter.GetCombatSessionFromType
+            and C_DamageMeter.GetCombatSessionFromType(Enum.DamageMeterSessionType.Current, Enum.DamageMeterType.Deaths)
+    end
+    local srcs = session and session.combatSources
     if not srcs then return end
     for i = 1, #srcs do
         local src = srcs[i]
@@ -463,7 +480,7 @@ local ICON_STYLE_VALUES = {
     blizzard = "Blizzard",
     modern   = "Modern",
     pixel    = "Pixel",
-    pixelsComic = "Pixels Comic",
+    pixelsComic = "Comic",
     glyph    = "Glyph",
     arcade   = "Arcade",
     legend   = "Legend",
@@ -497,8 +514,9 @@ local function ResolveIcon(src, iconTex, barH)
         iconTex:SetTexture(src.specIconID)
         iconTex:SetTexCoord(zoom, 1 - zoom, zoom, 1 - zoom)
     elseif style == "spec" then
+        -- WoW Forever hides specIconID (always secret since 1.60.1): the class icon below stands in.
         local specIcon = src.specIconID
-        if specIcon and type(specIcon) == "number" and specIcon ~= 0 then
+        if specIcon and not IsSecret(specIcon) and type(specIcon) == "number" and specIcon ~= 0 then
             iconTex:SetTexture(specIcon)
             iconTex:SetTexCoord(zoom, 1 - zoom, zoom, 1 - zoom)
             iconTex:SetSize(barH, barH)
@@ -526,8 +544,9 @@ local function ResolveIcon(src, iconTex, barH)
         local coords = CLASS_SPRITE_COORDS[classFile]
         if coords then
             iconTex:SetTexture(CLASS_ICON_SPRITE_TEX[style] or (CLASS_ICON_SPRITE_BASE .. style .. ".tga"))
-            -- Sprite presets are pre-framed art; Icon Zoom does NOT apply (the options cog is disabled for these styles)
-            iconTex:SetTexCoord(coords[1], coords[2], coords[3], coords[4])
+            local zoom = cfg.spriteIconZoom or 0
+            if zoom ~= 0 then iconTex:SetTexCoord(ZoomCoords(coords[1], coords[2], coords[3], coords[4], zoom))
+            else iconTex:SetTexCoord(coords[1], coords[2], coords[3], coords[4]) end
         else
             iconTex:Hide(); return 0
         end
@@ -539,41 +558,73 @@ local function ResolveIcon(src, iconTex, barH)
     return barH
 end
 
--- Enemy Damage Taken: aggregate combatSpellDetails into per-player totals. Returns sorted array
--- of { name, class, specIcon, total, amountPerSecond } or nil on failure.
-local function AggregateEnemyPlayers(srcData, duration)
-    if not srcData or not srcData.combatSpells or #srcData.combatSpells == 0 then return nil end
-    local byName = {}
-    local list = {}
-    for _, spell in ipairs(srcData.combatSpells) do
+-- Enemy Damage Taken: one enemy's attackers as rows { name, class, specIcon,
+-- total, amountPerSecond, isPet, isMob }, largest first. They are written into
+-- the caller's own list `rows`, whose row tables are reused by index, and the
+-- call returns rows and their count, or nil. The engine lists one entry per
+-- attacker, largest first. Out of combat, entries that share a name are summed
+-- and sorted again. Mid-combat the names and amounts are secret, so Lua can
+-- neither key a table by them nor add them up: the entries pass through in the
+-- engine's order and reach the screen only through the text and bar setters.
+-- The class and spec icon never read secret, which keeps the icon and color.
+local _enemyByName = {}
+local function AggregateEnemyPlayers(srcData, duration, rows)
+    local spells = srcData and srcData.combatSpells
+    local count = spells and #spells or 0
+    if count == 0 then return nil end
+    local secret = false
+    for i = 1, count do
+        local spell = spells[i]
         local det = spell.combatSpellDetails
-        if det then
-            local name = det.unitName
-            if name and not (issecretvalue and issecretvalue(name)) then
-                local ok, amt = pcall(function() return spell.totalAmount end)
-                local amount = (ok and amt) or 0
-                local p = byName[name]
-                if not p then
-                    p = { name = name, class = det.unitClassFilename, specIcon = det.specIconID, total = 0 }
-                    -- WoW Forever: the Name Format leaves a pet's or a mob's name
-                    -- whole (StripRealm); a flag that cannot be read counts as set.
-                    if ForeverShortName then
-                        local pet, mob = det.isPet, det.isMob
-                        p.isPet, p.isMob = issecretvalue(pet) or pet, issecretvalue(mob) or mob
-                    end
-                    byName[name] = p
-                    list[#list + 1] = p
-                end
-                p.total = p.total + amount
+        if IsSecret(spell.totalAmount) or (det and IsSecret(det.unitName)) then
+            secret = true
+            break
+        end
+    end
+    local n = 0
+    for i = 1, count do
+        local spell = spells[i]
+        local det = spell.combatSpellDetails
+        local name = det and det.unitName
+        if name ~= nil then
+            local p = not secret and _enemyByName[name]
+            if p then
+                p.total = p.total + (spell.totalAmount or 0)
+            else
+                n = n + 1
+                p = rows[n]
+                if not p then p = {}; rows[n] = p end
+                local cls, icon, pet, mob = det.unitClassFilename, det.specIconID, det.isPet, det.isMob
+                p.name = name
+                p.class = not IsSecret(cls) and cls or nil
+                p.specIcon = not IsSecret(icon) and icon or nil
+                -- The Name Format leaves a pet's or a mob's name whole
+                -- (StripRealm); a flag that cannot be read counts as set.
+                p.isPet, p.isMob = IsSecret(pet) or pet, IsSecret(mob) or mob
+                p.total = spell.totalAmount or 0
+                p.amountPerSecond = spell.amountPerSecond
+                if not secret then _enemyByName[name] = p end
             end
         end
     end
-    if #list == 0 then return nil end
-    for _, p in ipairs(list) do
-        p.amountPerSecond = AmountPerSecond(p.total, duration)
+    wipe(_enemyByName)
+    if n == 0 then return nil end
+    if not secret then
+        for i = 1, n do
+            local p = rows[i]
+            p.amountPerSecond = AmountPerSecond(p.total, duration)
+        end
+        -- Largest first; an insertion sort, since only the first n rows are live.
+        for i = 2, n do
+            local p, j = rows[i], i - 1
+            while j >= 1 and rows[j].total < p.total do
+                rows[j + 1] = rows[j]
+                j = j - 1
+            end
+            rows[j + 1] = p
+        end
     end
-    table.sort(list, function(a, b) return a.total > b.total end)
-    return list
+    return rows, n
 end
 
 -- Damage Done targets: cross-reference EnemyDamageTaken to build a complete map of ALL players'
@@ -671,6 +722,21 @@ local function BuildPlayerTargets(playerName, session, sessionID, maxTargets)
 
     return list
 end
+
+-- Pet spells read "Spell (Pet)" as in Blizzard's meter. A secret pet name
+-- (combat) can't be told from the empty one, so it keeps the plain spell name;
+-- the format is handed plain strings only (the spell name tested too).
+local function SpellEntryLabel(spellName, creatureName)
+    if not spellName then return creatureName end
+    local pet = EUI.PlainString(creatureName)
+    if pet and not IsSecret(spellName) and DAMAGE_METER_SPELL_ENTRY_CREATURE then
+        return DAMAGE_METER_SPELL_ENTRY_CREATURE:format(spellName, pet)
+    end
+    return spellName
+end
+I.SpellEntryLabel = SpellEntryLabel
+-- On ns as well: CreateDMWindow sits at the 60-upvalue cap and already holds ns.
+ns._SpellEntryLabel = SpellEntryLabel
 
 I._srcKeyGuid, I.AbbrevNumber = _srcKeyGuid, AbbrevNumber
 I.AggregateEnemyPlayers, I.AppendDMSharedMedia = AggregateEnemyPlayers, AppendDMSharedMedia

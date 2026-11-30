@@ -69,7 +69,8 @@ local function ResolveColor(cfg)
     end
     if cfg.useClassColor then
         local _, engClass = UnitClass("player")
-        local cc = engClass and RAID_CLASS_COLORS and RAID_CLASS_COLORS[engClass]
+        local cc = engClass and (EllesmereUI.GetRawClassColor(engClass)
+            or (RAID_CLASS_COLORS and RAID_CLASS_COLORS[engClass]))
         if cc then return cc.r, cc.g, cc.b end
     end
     return ParseHex(cfg.hex or DEF_HEX)
@@ -286,14 +287,13 @@ local function ApplyTrail()
     end
 end
 
-local _unlockHidGCD, _unlockHidCast
--- Cursor glue + state watch, riding the suite's shared cursor service
+-- Cursor glue, riding the suite's shared cursor service
 -- (EllesmereUI.Mouse) instead of a per-frame OnUpdate on the cursor frame:
 -- the glue is a Tier A motionOnly subscriber (per render frame while the cursor MOVES,
 -- parked while it rests -- a resting cursor ring needs no repositioning, and mouselook
 -- freezes GetCursorPosition so steering parks it too, which Only-Show-When-Hidden wants
--- anyway); the unlock-mode circle sync is pure state and rides the 0.15s Tier B watch.
--- Both are subscribed ONLY while the frame is visible (UpdateVisibility owns the
+-- anyway). Unlock mode hides the attached circles through the listener in OnEnable.
+-- It is subscribed ONLY while the frame is visible (UpdateVisibility owns the
 -- edges), preserving the old hidden-frame-stops-OnUpdate behavior.
 local function CursorGlueBody(rawX, rawY)
     local s = UIParent:GetEffectiveScale()
@@ -301,20 +301,6 @@ local function CursorGlueBody(rawX, rawY)
     if x ~= lastX or y ~= lastY then
         lastX, lastY = x, y
         f:SetPoint("CENTER", UIParent, "BOTTOMLEFT", x, y)
-    end
-end
-local function CursorWatchBody()
-    -- Hide attached GCD/Cast circles during unlock mode
-    if EllesmereUI._unlockActive then
-        if gcdAttached and gcdRoot and gcdRoot:IsShown() then
-            gcdRoot:Hide(); _unlockHidGCD = true
-        end
-        if castAttached and castRoot and castRoot:IsShown() then
-            castRoot:Hide(); _unlockHidCast = true
-        end
-    else
-        if _unlockHidGCD and gcdRoot then gcdRoot:Show(); _unlockHidGCD = nil end
-        if _unlockHidCast and castRoot then castRoot:Show(); _unlockHidCast = nil end
     end
 end
 local function SetCursorGlue(on)
@@ -326,10 +312,8 @@ local function SetCursorGlue(on)
         -- CENTER default on login) until the first pixel of motion.
         CursorGlueBody(M.Get())
         M.SubscribeFrame("qolCursor", CursorGlueBody, true)
-        M.SubscribeTick("qolCursorWatch", 0.15, CursorWatchBody)
     else
         M.UnsubscribeFrame("qolCursor")
-        M.UnsubscribeTick("qolCursorWatch")
     end
 end
 
@@ -649,6 +633,11 @@ UpdateVisibility = function()
     if shouldShow and p.onlyWhenHidden and not mouselookActive then
         shouldShow = false
     end
+    -- Hidden while the first-run setup wizard shows, and from the login that
+    -- will show it (EllesmereUI_SetupWizard.lua sets the flags and calls this
+    -- again as it shows, hides or stands down); no setting changes.
+    local wizard = EllesmereUI._setupWizardActive or EllesmereUI._setupWizardDue
+    if wizard then shouldShow = false end
     if shouldShow and not isVisible then
         isVisible = true
         -- Snap to the current cursor BEFORE showing, otherwise the frame flashes
@@ -670,6 +659,20 @@ UpdateVisibility = function()
     -- Trail: hide dots and suppress spawning when circle is hidden
     if not shouldShow and trailEnabled then
         HideTrailDots()
+    end
+
+    -- The setup wizard hides the GCD and cast circles too, wherever they sit;
+    -- the next pass after it puts each back by its own settings.
+    if wizard then
+        if gcdRoot then
+            gcdRoot:Hide()
+            gcdRoot:SetScript("OnUpdate", nil)
+        end
+        if castRoot then
+            castRoot:Hide()
+            castRoot:SetScript("OnUpdate", nil)
+        end
+        return
     end
 
     -- GCD circle instance-only / combat-only check
@@ -1213,6 +1216,8 @@ _G._ECL_ApplyGCDPosition = function()
     local anchored = EllesmereUI and EllesmereUI.IsUnlockAnchored and EllesmereUI.IsUnlockAnchored("ECL_GCD")
     if anchored and gcdRoot:GetLeft() then return end
     local g = GCD_DB()
+    -- Attached: the cursor owns it (same as the cast circle below).
+    if g.attached ~= false then return end
     local pos = g.pos
     if pos and pos.point then
         local px, py = pos.x or 0, pos.y or 0
@@ -1244,6 +1249,9 @@ _G._ECL_ApplyCastPosition = function()
     local anchored = EllesmereUI and EllesmereUI.IsUnlockAnchored and EllesmereUI.IsUnlockAnchored("ECL_Cast")
     if anchored and castRoot:GetLeft() then return end
     local c = Cast_DB()
+    -- Attached: the cursor owns it. Unlock Mode's saved-positions pass calls this
+    -- for every registered element, mover or not.
+    if c.attached ~= false then return end
     local pos = c.pos
     if pos and pos.point then
         local px, py = pos.x or 0, pos.y or 0
@@ -1450,15 +1458,7 @@ function ECL:OnEnable()
 
         -- Every _unlockActive check in this file only stops a FUTURE re-arm
         -- of the attached cursor-tracking OnUpdate -- none of them tear down
-        -- one that's already running. CursorWatchBody (the 0.15s tick above)
-        -- is meant to hide an attached circle once unlock mode starts, but
-        -- it only ticks while the base cursor frame (f) is itself
-        -- subscribed/visible, so a user running GCD/Cast circles without the
-        -- base cursor dot gets no safety net at all: toggle Attach to Cursor
-        -- off then on (arms the OnUpdate while _unlockActive is still false,
-        -- correctly), then open unlock mode, and the circle just keeps
-        -- chasing the mouse forever with nothing to ever stop it. Hook the
-        -- real open/close event directly instead of depending on that tick.
+        -- one that's already running, so hook the real unlock open/close here.
         if EllesmereUI and EllesmereUI.RegisterUnlockModeListener then
             EllesmereUI:RegisterUnlockModeListener("EllesmereUIQoL_Cursor", function(active)
                 if active then

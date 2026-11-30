@@ -143,7 +143,7 @@ function ns.NP_ClassicBarReserve(k)
 end
 -- WoW Forever's level box: 28 wide and 5 right of the bar (Blizzard's own
 -- nameplate constants), 5 taller than it; its target and focus border
--- colours. The box art is nine-sliced with a 1-unit shadow outside its rim,
+-- colors. The box art is nine-sliced with a 1-unit shadow outside its rim,
 -- so at 5 taller its rim spans the bar's own rim (at Blizzard's 3 it sits a
 -- unit below the bar's top rim).
 ns.NP_FOREVER_LVL = { w = 28, gap = 5, pad = 5, font = 10,
@@ -270,7 +270,7 @@ function ns.NP_ApplyClassicHealthArt(plate, h)
     ns.NP_UpdateClassicLevel(plate)
 end
 -- The level in the health border's plate: the effective level in its
--- difficulty colour, the skull for a boss, "??" for a level the client keeps
+-- difficulty color, the skull for a boss, "??" for a level the client keeps
 -- secret. Every unit read is treated as possibly secret.
 function ns.NP_UpdateClassicLevel(plate)
     local fs, sk = plate._classicLevel, plate._classicSkull
@@ -285,8 +285,8 @@ function ns.NP_UpdateClassicLevel(plate)
     end
     sk:Hide()
     fs:SetText(ns.GetUnitLevelText(unit))
-    -- The stock yellow, and the difficulty colour only where difficulty means
-    -- something: a unit you cannot attack is never colour-ranked.
+    -- The stock yellow, and the difficulty color only where difficulty means
+    -- something: a unit you cannot attack is never color-ranked.
     local r, g, b = 1, 0.82, 0
     local canAttack = UnitCanAttack("player", unit)
     if issecretvalue and issecretvalue(canAttack) then canAttack = false end
@@ -436,8 +436,10 @@ function ns.NP_BlizzBarShadow(bar, h, mask)
     if sh._h ~= h then
         sh._h = h
         local top, bottom, ends = math.max(2, math.floor(h * 0.2)), math.max(1, math.floor(h * 0.1)), math.max(2, math.floor(h * 0.15))
+        -- The bottom strip sits on the fill's bottom edge (ns.NP_SeatBarMask).
+        local lift = ns.NP_Forever() and ns.NP_FOREVER_FILL_LIFT or 0
         sh[1]:ClearAllPoints(); sh[1]:SetPoint("TOPLEFT", bar, "TOPLEFT", 0, 0); sh[1]:SetPoint("TOPRIGHT", bar, "TOPRIGHT", 0, 0); sh[1]:SetHeight(top)
-        sh[2]:ClearAllPoints(); sh[2]:SetPoint("BOTTOMLEFT", bar, "BOTTOMLEFT", 0, 0); sh[2]:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", 0, 0); sh[2]:SetHeight(bottom)
+        sh[2]:ClearAllPoints(); sh[2]:SetPoint("BOTTOMLEFT", bar, "BOTTOMLEFT", 0, lift); sh[2]:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", 0, lift); sh[2]:SetHeight(bottom)
         sh[3]:ClearAllPoints(); sh[3]:SetPoint("TOPLEFT", bar, "TOPLEFT", 0, 0); sh[3]:SetPoint("BOTTOMLEFT", bar, "BOTTOMLEFT", 0, 0); sh[3]:SetWidth(ends)
         sh[4]:ClearAllPoints(); sh[4]:SetPoint("TOPRIGHT", bar, "TOPRIGHT", 0, 0); sh[4]:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", 0, 0); sh[4]:SetWidth(ends)
         for i = 1, 4 do sh[i]:Show() end
@@ -451,10 +453,24 @@ function ns.NP_BlizzBarShadow(bar, h, mask)
         sh._mask = mask
     end
 end
+-- The stock fill-footprint mask on a health bar: the whole bar, except under
+-- the WoW Forever variant, whose background art's bottom rim reaches a unit
+-- up over the bar's bottom edge (field-measured), so there the mask stops
+-- that far up and the fill meets the rim. Shared with the options preview.
+ns.NP_FOREVER_FILL_LIFT = 1
+function ns.NP_SeatBarMask(mask, health)
+    mask:ClearAllPoints()
+    if ns.NP_Forever() then
+        mask:SetPoint("TOPLEFT", health, "TOPLEFT", 0, 0)
+        mask:SetPoint("BOTTOMRIGHT", health, "BOTTOMRIGHT", 0, ns.NP_FOREVER_FILL_LIFT)
+    else
+        mask:SetAllPoints(health)
+    end
+end
 -- Health bar: the stock shadowed background hugging the bar the way the
 -- stock plate anchors it, plus the bar's inner shadow. The fill keeps the
--- user's own Bar Texture (the stock fill art is pre-coloured and darkened
--- every colour rule), so colours, textures and opacity render as on the
+-- user's own Bar Texture (the stock fill art is pre-colored and darkened
+-- every color rule), so colors, textures and opacity render as on the
 -- EUI look.
 function ns.NP_ApplyBlizzBarArt(plate)
     local health = plate.health
@@ -477,7 +493,7 @@ function ns.NP_ApplyBlizzBarArt(plate)
     if not mask and ns.NP_AtlasOK(B.bar) then
         mask = health:CreateMaskTexture()
         mask:SetAtlas(B.bar)
-        mask:SetAllPoints(health)
+        ns.NP_SeatBarMask(mask, health)
         plate._blizzBarMask = mask
     end
     if mask then
@@ -494,6 +510,11 @@ function ns.NP_ApplyBlizzBarArt(plate)
         if plate.targetHighlight and not plate._blizzMaskedTarget then
             plate.targetHighlight:AddMaskTexture(mask)
             plate._blizzMaskedTarget = true
+        end
+        if plate.castTintInt and not plate._blizzMaskedCastTints then
+            plate.castTintInt:AddMaskTexture(mask)
+            plate.castTintUnint:AddMaskTexture(mask)
+            plate._blizzMaskedCastTints = true
         end
     end
     ns.NP_BlizzBarShadow(health, nil, mask)
@@ -629,7 +650,7 @@ end
 --  WoW Forever variant of Blizzard Style (the Forever client only, latched by
 --  ns.NP_Forever): the level box right of the health bar, as that client's
 --  own plates draw it -- a bronze-rimmed box with the unit's level in its
---  difficulty colour, a skull for a boss, and a border while the unit is your
+--  difficulty color, a skull for a boss, and a border while the unit is your
 --  target or focus. Built only under the variant; every call site tests the
 --  latch or the box, so the other looks never create or touch it.
 -------------------------------------------------------------------------------
@@ -711,7 +732,7 @@ function ns.NP_ApplyForeverLevelBox(plate, h)
     ns.SetFSFont(box._fs, ns.NP_ForeverLevelFont(bh))
     ns.NP_UpdateForeverLevel(plate)
 end
--- The unit's level in the box: its difficulty colour against yours when you
+-- The unit's level in the box: its difficulty color against yours when you
 -- can attack it, else the non-attackable gold; the skull for a level the
 -- client hides (a boss). No box on a game object. Every unit read is treated
 -- as possibly secret: a secret level is shown as it comes, in the gold.
@@ -757,7 +778,7 @@ function ns.NP_ForeverLevelSel(plate)
     end
 end
 -- Every enemy plate's box, for a change in the player's own level or
--- faction (only attackable units are colour-ranked, and the friendly plates
+-- faction (only attackable units are color-ranked, and the friendly plates
 -- never carry one).
 function ns.NP_ForeverSweepLevels()
     for _, pl in pairs(ns.plates) do
@@ -765,7 +786,7 @@ function ns.NP_ForeverSweepLevels()
     end
 end
 -- Level edges the plates' own events do not carry: a unit's level and the
--- player's own (every difficulty colour moves with it); a unit's faction
+-- player's own (every difficulty color moves with it); a unit's faction
 -- rides the shared faction dispatch. Its frame is born in this main chunk,
 -- so the events bill to this module, and is armed only while the variant's
 -- box shows: enable arms it, and every full settings refresh re-checks it
@@ -932,6 +953,7 @@ local function ApplyHealthBarTexture(plate)
     if plate.absorb and plate._absFill ~= health:GetStatusBarTexture() then
         ns.NP_LayoutAbsorbBars(plate, health, plate._absEdge)
     end
+    if plate.castTintInt then ns.NP_LayoutCastTints(plate) end
     -- Blizzard Style: the user's fill under the stock background art, plus
     -- the bar's inner shadow (re-sized here on every appearance pass). The
     -- classic plate is the bare fill inside its 1px edge (the border path).
@@ -991,6 +1013,8 @@ function ns.NP_ApplyRounding(plate, part, cornersOnly)
         HP_TEX[4], HP_TEX[5] = plate.highlight, plate.targetHighlight
         HP_TEX[6] = ab and ab:GetStatusBarTexture()
         HP_TEX[7] = fw and fw:GetStatusBarTexture()
+        -- Color Casting Enemies tints (built on first use, nil until then)
+        HP_TEX[8], HP_TEX[9] = plate.castTintUnint, plate.castTintInt
         -- The Target, Focus and Hover Texture overlays: one texture in each of
         -- their clip frames (built on first use, nil until then)
         HP_ROOTS[1], HP_ROOTS[2] = plate.targetClipFill, plate.targetClipBg
@@ -1006,7 +1030,7 @@ function ns.NP_ApplyRounding(plate, part, cornersOnly)
             and last.style == style and last.shape == shape
         if same then
             local lt, lr = last.tex, last.roots
-            for i = 1, 7 do
+            for i = 1, 9 do
                 if lt[i] ~= HP_TEX[i] then same = false; break end
             end
             if same then
@@ -1023,7 +1047,7 @@ function ns.NP_ApplyRounding(plate, part, cornersOnly)
             end
             last.radius, last.style, last.shape = radius, style, shape
             local lt, lr = last.tex, last.roots
-            for i = 1, 7 do lt[i] = HP_TEX[i] end
+            for i = 1, 9 do lt[i] = HP_TEX[i] end
             for i = 1, 6 do lr[i] = HP_ROOTS[i] end
         end
     end
@@ -1039,12 +1063,29 @@ function ns.NP_ApplyRounding(plate, part, cornersOnly)
     end
 end
 
--- The Basic border's colour: its PP strips, plus the rounded ring that stands
+-- The Basic border's color: its PP strips, plus the rounded ring that stands
 -- in for them while Corner Radius is on (the strips are masked out then). A
--- hidden border still takes the colour, for its next show.
+-- hidden border still takes the color, for its next show.
 function ns.NP_BasicBorderColor(plate, r, g, b, a)
     EllesmereUI.PP.SetBorderColor(plate.health, r, g, b, a)
     if plate._npRounded then EllesmereUI.RoundedBorderColor(plate.health, r, g, b, a) end
+end
+
+-- The target or hover Border Color's Gradient on an enemy plate's border, from
+-- color c to the end color, through the border engine: the Basic border's strips
+-- on the health bar, or the Custom border's own frame through its style's
+-- painter (the engine carries the rounded ring along). dir nil (off, or the
+-- border cannot draw one: ns.NP_FxBorderGradient) or a border not shown answers
+-- false, and the caller paints the flat color, whose write drops the gradient.
+function ns.NP_PaintFxBorderGradient(plate, c, dir, er, eg, eb)
+    if not dir then return false end
+    local bf, style = plate.health, "solid"
+    if ns.IsCustomBorderEnabled() then
+        if not plate._customBorder then ns.ApplyCustomBorderStyle(plate) end
+        bf, style = plate._customBorder, (p and p.customBorderTexture) or defaults.customBorderTexture
+    end
+    local paint = bf and EllesmereUI.GetBorderGradientPainter(style)
+    return (paint and paint(bf, c.r, c.g, c.b, er, eg, eb, 1, dir)) and true or false
 end
 
 -- Cast bar texture: mirrors ApplyHealthBarTexture with the same texture set (EUI built-ins +
@@ -1067,6 +1108,78 @@ function ns.ApplyCastBarTexture(plate)
     -- A path swap mints a new fill object: it joins the rounded body.
     if plate._npRounded then ns.NP_ApplyRounding(plate, "cast") end
 end
+-- Bar backgrounds, painted on every enemy appearance pass so a profile switch or
+-- an override reaches live plates: the Background / Cast Background colors, and
+-- Textured Background (Bar Texture / Cast Bar Texture cogs; off by default),
+-- which puts the bar texture there tinted by that color. While textured, a
+-- background's own SetColorTexture tints the texture, so the color rows' live
+-- repaints keep it: paint these backgrounds only through SetColorTexture
+-- (SetTexture / SetAtlas go around it). Blizzard Style draws its stock art there.
+-- The health bar background's Gradient (bgGradientEnabled / Dir / Color, off by
+-- default) runs from the Background color to the Gradient color, both ends at the
+-- Background opacity, over the flat or the textured background alike; every
+-- writer of the two backgrounds goes through EllesmereUI.Gradient.Solid, whose
+-- white write goes through the textured background's own SetColorTexture.
+do
+    local function PaintTinted(self, r, g, b, a) self:SetVertexColor(r, g, b, a) end
+    -- A background's texture path in settings s (nil = flat); the options
+    -- preview shares it.
+    function ns.NP_TexBgPath(s, cast)
+        if not (s and s[cast and "castTextureBg" or "healthTextureBg"]) then return nil end
+        return EllesmereUI.ResolveTexturePath(ns.healthBarTextures,
+            s[cast and "castBarTexture" or "healthBarTexture"] or "none", nil)
+    end
+    -- The health background's Gradient in settings s: its direction and end
+    -- color, nil while off. The options preview shares it.
+    function ns.NP_HealthBgGradient(s)
+        if not (s and s.bgGradientEnabled) then return nil end
+        local c = s.bgGradientColor
+        return s.bgGradientDir == "VERTICAL" and "VERTICAL" or "HORIZONTAL",
+            c and c.r or 0.20, c and c.g or 0.20, c and c.b or 0.80
+    end
+    -- One paint of a background that is never swapped (the options preview).
+    -- dir, er, eg, eb: the Gradient (ns.NP_HealthBgGradient), nil for flat.
+    function ns.NP_TexBgPaint(tex, path, r, g, b, a, dir, er, eg, eb)
+        if path then
+            tex:SetTexture(path)
+            tex._npTexBgPath = path
+            if dir then
+                EllesmereUI.Gradient.Repaint(tex, dir, r, g, b, a, er, eg, eb, a)
+            else
+                tex:SetVertexColor(r, g, b, a)
+            end
+            return
+        end
+        if tex._npTexBgPath then
+            tex._npTexBgPath = nil
+            tex:SetVertexColor(1, 1, 1, 1)
+        end
+        EllesmereUI.Gradient.Solid(tex, dir, r, g, b, a, er, eg, eb, a)
+    end
+    local function Paint(bg, path, c, a, dir, er, eg, eb)
+        if path then
+            if bg._npTexBgPath ~= path then
+                bg:SetTexture(path)
+                bg._npTexBgPath = path
+            end
+            bg.SetColorTexture = PaintTinted
+        elseif bg._npTexBgPath then
+            bg._npTexBgPath = nil
+            bg.SetColorTexture = nil
+            bg:SetVertexColor(1, 1, 1, 1)
+        end
+        EllesmereUI.Gradient.Solid(bg, dir, c.r, c.g, c.b, a, er, eg, eb, a)
+    end
+    function ns.ApplyBarBackgrounds(plate)
+        if ns.NP_Style() == "blizzard" then return end
+        local a = (p and p.bgAlpha) or defaults.bgAlpha
+        local dir, er, eg, eb = ns.NP_HealthBgGradient(p)
+        Paint(plate.healthBG, ns.NP_TexBgPath(p, false),
+            (p and p.bgColor) or defaults.bgColor, a, dir, er, eg, eb)
+        Paint(plate.castBG, ns.NP_TexBgPath(p, true),
+            (p and p.castBgColor) or defaults.castBgColor, (p and p.castBgAlpha) or defaults.castBgAlpha)
+    end
+end
 
 function ns.ApplyAbsorbStyle(plate)
     local style = (p and p.absorbStyle) or defaults.absorbStyle
@@ -1087,7 +1200,7 @@ function ns.ApplyAbsorbStyle(plate)
     local r, g, b = 1, 1, 1
     if style ~= "blizzard" then
         local c = (p and p.absorbColor) or defaults.absorbColor
-        -- Per-component default: a partial colour table would throw downstream.
+        -- Per-component default: a partial color table would throw downstream.
         if c then r, g, b = c.r or 1, c.g or 1, c.b or 1 end
     end
     local mask = plate._absorbMask

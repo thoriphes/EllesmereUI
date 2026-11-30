@@ -109,7 +109,7 @@ initFrame:SetScript("OnEvent", function(self)
     local function BuildCursorPage(pageName, parent, yOffset)
         local W = EllesmereUI.Widgets
         local y = yOffset
-        local _, h, row
+        local _, h, row, hdr
 
         EllesmereUI:ClearContentHeader()
 
@@ -275,7 +275,7 @@ initFrame:SetScript("OnEvent", function(self)
                 if _G._ECL_UpdateVisibility then _G._ECL_UpdateVisibility() end
               end },
             { type="toggle", text="Only Show When Hidden",
-              tooltip="Only shows the cursor circle while the mouse is hidden -- that is, while you hold the left and/or right mouse button to pan the camera or move your character.",
+              tooltip="Shows only while you hold a mouse button to turn the camera.",
               getValue=function() local p = DB(); return p and p.onlyWhenHidden or false end,
               setValue=function(v)
                 local p = DB(); if not p then return end
@@ -287,7 +287,6 @@ initFrame:SetScript("OnEvent", function(self)
         -- Combat Only ---- Center Reticle
         _, h = W:DualRow(parent, y,
             { type="toggle", text="Combat Only",
-              tooltip="Only shows the cursor circle while you are in combat.",
               getValue=function() local p = DB(); return p and p.combatOnly or false end,
               setValue=function(v)
                 local p = DB(); if not p then return end
@@ -296,7 +295,6 @@ initFrame:SetScript("OnEvent", function(self)
                 if _G._ECL_UpdateVisibility then _G._ECL_UpdateVisibility() end
               end },
             { type="toggle", text="Center Reticle",
-              tooltip="Adds a small filled dot at the center of the cursor circle. Uses the same color and opacity as the circle.",
               getValue=function() local p = DB(); return p and p.reticle or false end,
               setValue=function(v)
                 local p = DB(); if not p then return end
@@ -311,7 +309,13 @@ initFrame:SetScript("OnEvent", function(self)
         -----------------------------------------------------------------------
         --  GLOBAL COOLDOWN
         -----------------------------------------------------------------------
-        _, h = W:SectionHeader(parent, SECTION_GCD, y);  y = y - h
+        hdr, h = W:SectionHeader(parent, SECTION_GCD, y);  y = y - h
+        -- The circle has a mover only while enabled and detached from the
+        -- cursor, so the button names whichever of the two it still needs.
+        EllesmereUI.BuildSectionUnlockJump(hdr, { key = "ECL_GCD",
+            disabled = function() local g = GCD_DB(); return not (g.enabled and g.attached == false) end,
+            disabledTooltip = function() return GCD_DB().enabled and "Attach to Cursor" or "GCD Circle" end,
+            requireState = function() return GCD_DB().enabled and "disabled" or "enabled" end })
 
         -- Enable GCD Circle ---- Color (multiSwatch: custom left, class colored right)
         row, h = W:DualRow(parent, y,
@@ -454,7 +458,6 @@ initFrame:SetScript("OnEvent", function(self)
                 if _G._ECL_UpdateVisibility then _G._ECL_UpdateVisibility() end
               end },
             { type="toggle", text="Combat Only",
-              tooltip="Only shows the GCD circle while you are in combat.",
               getValue=function() return GCD_DB().combatOnly or false end,
               setValue=function(v)
                 GCD_DB().combatOnly = v
@@ -469,7 +472,12 @@ initFrame:SetScript("OnEvent", function(self)
         -----------------------------------------------------------------------
         --  CAST BAR
         -----------------------------------------------------------------------
-        _, h = W:SectionHeader(parent, SECTION_CAST, y);  y = y - h
+        hdr, h = W:SectionHeader(parent, SECTION_CAST, y);  y = y - h
+        -- As the GCD circle: a mover only while enabled and detached.
+        EllesmereUI.BuildSectionUnlockJump(hdr, { key = "ECL_Cast",
+            disabled = function() local c = Cast_DB(); return not (c.enabled and c.attached == false) end,
+            disabledTooltip = function() return Cast_DB().enabled and "Attach to Cursor" or "Cast Bar Circle" end,
+            requireState = function() return Cast_DB().enabled and "disabled" or "enabled" end })
 
         -- Enable Cast Bar Circle ---- Color (multiSwatch: custom left, class colored right)
         row, h = W:DualRow(parent, y,
@@ -630,7 +638,6 @@ initFrame:SetScript("OnEvent", function(self)
                 if _G._ECL_UpdateVisibility then _G._ECL_UpdateVisibility() end
               end },
             { type="toggle", text="Combat Only",
-              tooltip="Only shows the cast bar circle while you are in combat.",
               getValue=function() return Cast_DB().combatOnly or false end,
               setValue=function(v)
                 Cast_DB().combatOnly = v

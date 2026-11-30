@@ -38,8 +38,10 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 --  back to the game's default and an Edit Mode setting to the fallback its
 --  writer named (or leaves it), and a module turned off leaves its CVars as
 --  they are, their records kept for Uninstall while they still hold
---  EllesmereUI's values. Fresh is judged from the saved data alone: a value
---  EllesmereUI set before its saved data was deleted reads as the player's own.
+--  EllesmereUI's values (but for a value that harms the client it is on,
+--  HarmsClient below, which goes back to the game's default). Fresh is judged
+--  from the saved data alone: a value EllesmereUI set before its saved data
+--  was deleted reads as the player's own.
 --
 --  Record: EllesmereUIDB.restoreOnUninstall (never exported or imported, kept
 --  by Reset ALL Settings)
@@ -57,8 +59,10 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 --             first Edit Mode note (listed on a fresh account only)
 --    bind     [key] = the action it had before EllesmereUI took it (false: none)
 --    chars    [player GUID] = the same for per-character state: cvar, held, bits,
---             em and emKnown (Character layouts), bind (character binding set)
---             and chatFont = { [window] = { b, a } }
+--             em and emKnown (Character layouts), bind (character binding set),
+--             chatFont = { [window] = { b, a } } and emActive = the Edit Mode
+--             layout active before EllesmereUI made the Modern preset active
+--             ({ p = preset index } or { t = layout type, n = name })
 -------------------------------------------------------------------------------
 local ADDON_NAME = ...
 
@@ -311,6 +315,35 @@ local function ReleaseHolds(root)
     for key, h in pairs(held) do ReleaseHold(root, key, h) end
 end
 
+--- The player changed a CVar while owner held it: the hold ends with no write,
+--- and the record goes back as it was before the hold, so neither Uninstall
+--- nor a later login puts the held value back over the player's.
+function EllesmereUI.DropHold(name, owner)
+    if _fresh == nil then return end
+    local root = CVarRoot(name)
+    local key = name:lower()
+    local h = root and root.held and root.held[key]
+    if not (h and h.o == owner) then return end
+    root.held[key] = nil
+    if h.e then
+        Sub(root, "cvar")[key] = h.e
+    elseif root.cvar then
+        root.cvar[key] = nil
+    end
+end
+
+--- A hold owner left open in an earlier session (a reload in the middle of
+--- it), for owner to call at login, when it cannot still be running: put back
+--- as the module pass does, the value from before the hold only while the CVar
+--- still reads EllesmereUI's.
+function EllesmereUI.ReleaseStaleHold(name, owner)
+    if _uninstalled or _fresh == nil then return end
+    local root = CVarRoot(name)
+    local key = name:lower()
+    local h = root and root.held and root.held[key]
+    if h and h.o == owner then ReleaseHold(root, key, h) end
+end
+
 -- Puts back every recorded CVar that still holds EllesmereUI's value: to its
 -- snapshot, else the game's default.
 local function RestoreCVars(t)
@@ -366,11 +399,22 @@ local function ModuleOff(owner, acct)
         or C_AddOns.GetAddOnEnableState(owner) == Enum.AddOnEnableState.None
 end
 
+-- A value of EllesmereUI's that harms the client it is on. WoW Forever caps
+-- nameplateMaxDistance at its own default, and a value above the cap is not
+-- clamped: nameplates show at a shorter range.
+local function HarmsClient(key, cur)
+    if EllesmereUI.IS_FOREVER ~= true or key ~= "nameplatemaxdistance" then return false end
+    local def = tonumber(C_CVar.GetCVarDefault(key))
+    cur = tonumber(cur)
+    return def ~= nil and cur ~= nil and cur > def
+end
+
 -- One part of the record (the account's, acct, or this character's): each
 -- record of a module that is off goes back to its snapshot while it still
 -- holds EllesmereUI's value, and is dropped. One with no snapshot stays while
 -- the CVar holds EllesmereUI's value, so Uninstall can still put it back to
--- the game's default. A hold such a module left open is released.
+-- the game's default; a value that harms this client (HarmsClient) goes back
+-- to that default here. A hold such a module left open is released.
 local function RevertOffModules(root, acct)
     if not root then return end
     local held = root.held
@@ -388,6 +432,11 @@ local function RevertOffModules(root, acct)
                 if e.b ~= nil and e.b ~= e.a and cur == e.a then
                     pcall(C_CVar.SetCVar, key, e.b)
                     _putBack[key] = true
+                elseif e.b == nil and cur == e.a and HarmsClient(key, cur) then
+                    pcall(C_CVar.SetCVar, key, C_CVar.GetCVarDefault(key))
+                    _putBack[key] = true
+                    -- read again: a write the game refused keeps the record for the next login
+                    cur = GetCVar(key)
                 end
                 if e.b ~= nil or cur ~= e.a then t[key] = nil end
             end
@@ -622,6 +671,88 @@ local function RestoreEditMode(acct, mine)
 end
 
 -------------------------------------------------------------------------------
+--  The active Edit Mode layout (each character has its own)
+-------------------------------------------------------------------------------
+local PRESET_LAYOUT = Enum and Enum.EditModeLayoutType and Enum.EditModeLayoutType.Preset
+
+-- A layout's name in the record: a preset by its preset index, a saved
+-- layout by its type and name (indexes move as layouts are added).
+local function LayoutRef(layout)
+    if layout.layoutType == PRESET_LAYOUT then return { p = layout.layoutIndex } end
+    return { t = layout.layoutType, n = layout.layoutName }
+end
+
+-- The index in the merged list (presets first) of the layout ref names.
+local function FindLayout(info, ref)
+    for i, layout in ipairs(info.layouts) do
+        if type(layout) == "table" then
+            if ref.p ~= nil then
+                if layout.layoutType == PRESET_LAYOUT and layout.layoutIndex == ref.p then return i end
+            elseif layout.layoutType == ref.t and layout.layoutName == ref.n then
+                return i
+            end
+        end
+    end
+end
+
+-- The Modern preset's index, while this client lists it and it suits the
+-- interface style in use (Blizzard offers it for mouse and keyboard only:
+-- WoW Forever's Gamepad style has a preset of its own).
+local function ModernIndex(info)
+    local presets = Enum and Enum.EditModePresetLayouts
+    if not (presets and presets.Modern ~= nil) then return nil end
+    local i = FindLayout(info, { p = presets.Modern })
+    if not i then return nil end
+    local style = info.layouts[i].interfaceStyle
+    local cur = InputUtil and InputUtil.GetCurrentInterfaceStyle and InputUtil.GetCurrentInterfaceStyle()
+    if style ~= nil and cur ~= nil and style ~= cur then return nil end
+    return i
+end
+
+--- True when UseModernEditMode would make (or finds) the Modern preset this
+--- character's active layout: the preset is listed and suits the interface
+--- style in use. Out of combat and Edit Mode closed it then switches.
+function EllesmereUI.CanUseModernEditMode()
+    local info = LayoutsForSave()
+    return info ~= nil and ModernIndex(info) ~= nil
+end
+
+--- Makes Blizzard's Edit Mode Modern preset this character's active layout
+--- (the setup wizard's Forever Classic layout is built round it) and
+--- records the layout active before, the first time only, which Uninstall
+--- makes active again while Modern still is. Refused in combat, while Edit
+--- Mode is open and where Modern does not suit (CanUseModernEditMode). True
+--- when Modern is the active layout afterwards. The caller reloads.
+function EllesmereUI.UseModernEditMode()
+    if _uninstalled or InCombatLockdown() or EditModeOpen() then return false end
+    local info = LayoutsForSave()
+    local modern = info and ModernIndex(info)
+    if not modern then return false end
+    if info.activeLayout == modern then return true end
+    local cur = type(info.activeLayout) == "number" and info.layouts[info.activeLayout]
+    local c = CharRecord()
+    if c and c.emActive == nil and type(cur) == "table" then c.emActive = LayoutRef(cur) end
+    C_EditMode.SetActiveLayout(modern)
+    return true
+end
+
+-- Makes the layout from before EllesmereUI's switch active again while the
+-- Modern preset still is (one the player picked since is theirs) and that
+-- layout still exists. True once done with the record (false: the layouts
+-- could not be read).
+local function RestoreActiveLayout(ref)
+    if type(ref) ~= "table" then return true end
+    local info = LayoutsForSave()
+    if not info then return false end
+    local presets = Enum and Enum.EditModePresetLayouts
+    local modern = presets and presets.Modern ~= nil and FindLayout(info, { p = presets.Modern })
+    if not modern or info.activeLayout ~= modern then return true end
+    local i = FindLayout(info, ref)
+    if i and i ~= modern then C_EditMode.SetActiveLayout(i) end
+    return true
+end
+
+-------------------------------------------------------------------------------
 --  Chat windows
 -------------------------------------------------------------------------------
 
@@ -753,6 +884,9 @@ function EllesmereUI.Uninstall()
         r.em, mine.em = nil, nil
         r.emKnown, mine.emKnown = nil, nil
     end
+    -- After the layouts' rows: their save carries the active layout then.
+    local okAct, actDone = pcall(RestoreActiveLayout, mine.emActive)
+    if okAct and actDone then mine.emActive = nil end
     if pcall(RestoreChatFonts, mine.chatFont) then mine.chatFont = nil end
     local okBind, set = pcall(RestoreBindings, r, mine)
     if okBind then

@@ -59,31 +59,31 @@ end
 -- ClassEnabled's db-field convention). Label/tooltip text is verbatim from
 -- EUI_UnitFrames_Options.lua's buffFilterItems/debuffFilterItems for suite-wide consistency.
 local CLASS_LABELS = {
-    Dispellable       = { "Dispellable By You", "Shows only auras with a dispel type you can dispel" },
-    CrowdControl      = { "Crowd Control",      "Shows only crowd-control auras" },
-    BigDefensive      = { "Big Defensive",      "Shows only major defensive cooldowns" },
-    ExternalDefensive = { "External Defensive", "Shows only external defensive cooldowns cast on the unit" },
-    Cancelable        = { "Cancelable",         "Shows only buffs that can be canceled" },
-    Stealable         = { "Stealable",          "Shows only buffs you can spellsteal or purge" },
-    BossAura          = { "Boss Debuffs",       "Shows only debuffs applied by bosses" },
-    RoleAura          = { "Role Debuffs",       "Shows only debuffs flagged for your role" },
+    Dispellable       = { "Dispellable By You" },
+    CrowdControl      = { "Crowd Control" },
+    BigDefensive      = { "Big Defensive",      "Major defensive cooldowns." },
+    ExternalDefensive = { "External Defensive", "Defensive cooldowns cast on the unit by others." },
+    Cancelable        = { "Cancelable" },
+    Stealable         = { "Stealable" },
+    BossAura          = { "Boss Debuffs" },
+    RoleAura          = { "Boss Role Debuffs",  "Debuffs Blizzard flags as relevant to your role." },
     -- "Important" matches Raid Frames' wording for this isPriorityAura flag.
-    PriorityAura      = { "Important",          "Shows only debuffs Blizzard flags as important" },
-    NonPlayer         = { "Non-Player Auras",   "Shows only debuffs not caused by any player or player pet (this is what shows most pve debuffs, do not check this while All Debuffs is selected!" },
+    PriorityAura      = { "Important",          "Debuffs Blizzard flags as important." },
+    NonPlayer         = { "Non-Player Auras",   "Most PvE debuffs. Do not check this with All Debuffs." },
     -- Any dispel-typed debuff whether removable or not; distinct from "Dispellable
     -- By You". Mirrors Raid Frames' "Dispels" filter.
-    DispelTyped       = { "Dispels", "Shows any debuff with a dispel type (Magic, Curse, Disease, Poison, Bleed), even if you cannot remove it" },
-    Raid              = { "Raid",            "Shows only debuffs from Blizzard's curated raid-frame debuff set" },
-    RaidInCombat      = { "Raid In Combat",  "Shows only the stricter in-combat subset of the raid set" },
+    DispelTyped       = { "Dispels", "Any debuff with a dispel type, even one you cannot remove." },
+    Raid              = { "Raid",            "Debuffs from Blizzard's raid-frame debuff set." },
+    RaidInCombat      = { "Raid In Combat",  "Only the stricter in-combat subset of Raid." },
     -- Less common filters (below the divider in the Filters dropdown).
-    CastByMe          = { "Cast By You",     "Debuffs applied by you or your pet" },
-    AnyPlayer         = { "From Any Player", "Debuffs caused by any player or player pet. The opposite of Non-Player Auras; checking one clears the other" },
-    DispelMagic       = { "Magic",           "Debuffs with the Magic dispel type" },
-    DispelCurse       = { "Curse",           "Debuffs with the Curse dispel type" },
-    DispelPoison      = { "Poison",          "Debuffs with the Poison dispel type" },
-    DispelDisease     = { "Disease",         "Debuffs with the Disease dispel type" },
-    DispelBleed       = { "Bleed",           "Debuffs with the Bleed dispel type" },
-    CanApply          = { "Can Apply Aura",  "Debuffs your own class is able to apply" },
+    CastByMe          = { "Cast By You" },
+    AnyPlayer         = { "From Any Player", "Checking this clears Non-Player Auras, and the reverse." },
+    DispelMagic       = { "Magic" },
+    DispelCurse       = { "Curse" },
+    DispelPoison      = { "Poison" },
+    DispelDisease     = { "Disease" },
+    DispelBleed       = { "Bleed" },
+    CanApply          = { "Can Apply Aura",  "Debuffs your class can apply." },
 }
 
 -- Non-Player Auras and From Any Player share one engine field: checking either
@@ -306,7 +306,7 @@ end
 -- (mirrors EllesmereUIActionBars.lua's SHAPE_BTN_EXPAND).
 local PAB_SHAPE_EXPAND = 8
 local function PabShapeActive(shape)
-    return shape ~= nil and shape ~= "none"
+    return shape ~= nil and shape ~= "none" and shape ~= "cropped"
 end
 
 -- Shape borders only render two visually distinct states at aura-icon sizes, same as
@@ -330,6 +330,16 @@ local function PabSnap(x)
     local PP = EllesmereUI.PP
     if x == 0 or PP.mult == 1 then return x end
     return PP.FromPixels(PP.ToPixels(x))
+end
+
+-- Shared by the PAB chunks and options without adding main-chunk locals or
+-- depending on Cooldown Manager being enabled. Matches its per-side crop.
+function ns.PAB_CropPercent(cfg)
+    return EllesmereUI.CropPercent(cfg and cfg.iconCropPercent)
+end
+
+function ns.PAB_CroppedHeight(size, cfg)
+    return EllesmereUI.CropHeight(size, cfg and cfg.iconCropPercent)
 end
 
 -- On ns, not file locals. The need
@@ -416,12 +426,15 @@ local function PAB_ApplyDmFx(button, d, style, arming)
     if bSize > 0 and host and PP then
         local bc = e.borderColor or { r = 0, g = 0, b = 0 }
         if style.iconShape and style.iconShape ~= "none" and style.shapeBorderPath and d.shapeMask then
+            PP.HideBorder(host)
             PP:ApplyMaskedShapeBorder(host, d.shapeMask, style.shapeBorderPath, PabShapeBorderSize(bSize), bc.r or 0, bc.g or 0, bc.b or 0, 1)
         else
             PP:HideMaskedShapeBorder(host)
             PP.CreateBorder(host, 0, 0, 0, 1, 1)
             PP.UpdateBorder(host, bSize, bc.r or 0, bc.g or 0, bc.b or 0, 1)
+            PP.ShowBorder(host)
         end
+        EllesmereUI.RoundAuraOverlay(host, d.auraRound)
         host:Show()
     elseif host then
         host:Hide()
@@ -807,7 +820,7 @@ end
 -- writes through the Set<Name> function built below, which runs them all.
 -- broken: true while an EUI_PlayerAuraBars_*.lua file loads; a file that
 -- fails leaves it set, and the files behind it return at their first lines.
-ns._pabInternals = {
+EllesmereUI.NewInternals(ns, "_pabInternals", {
     BuffBarChain = BuffBarChain, BuildChain = BuildChain, ClassByKey = ClassByKey,
     ClassEnabled = ClassEnabled, DEBUFF_FILTER_ORDER = DEBUFF_FILTER_ORDER,
     DebuffSubtractFn = DebuffSubtractFn, ExpandFamily = ExpandFamily, MergeTypes = MergeTypes,
@@ -821,23 +834,11 @@ ns._pabInternals = {
     AKSetters = {}, buffsContainerSetters = {}, debuffsContainerSetters = {},
     buffsParentSetters = {}, debuffsParentSetters = {}, buffsSlotSigSetters = {},
     pabSuppressedSetters = {}, reloadAllSetters = {}, previewRefreshSetters = {},
-    broken = false,
-}
--- Set<Name> hands a new value to every copy registered in <name>Setters.
-for setter, listName in pairs({
+    syncVisibilitySetters = {},
+}, {
     SetAK = "AKSetters", SetBuffsContainer = "buffsContainerSetters",
     SetDebuffsContainer = "debuffsContainerSetters", SetBuffsParent = "buffsParentSetters",
     SetDebuffsParent = "debuffsParentSetters", SetBuffsSlotSig = "buffsSlotSigSetters",
     SetPabSuppressed = "pabSuppressedSetters", SetReloadAllCustomBars = "reloadAllSetters",
-    SetMaybeRefreshPreview = "previewRefreshSetters",
-}) do
-    local list = ns._pabInternals[listName]
-    ns._pabInternals[setter] = function(v)
-        for i = 1, #list do list[i](v) end
-    end
-end
--- A re-import of a name this table lacks fails where the part file loads,
--- not later as a nil upvalue inside one of its functions.
-setmetatable(ns._pabInternals, { __index = function(_, k)
-    error("ns._pabInternals has no entry " .. tostring(k), 2)
-end })
+    SetMaybeRefreshPreview = "previewRefreshSetters", SetSyncVisibility = "syncVisibilitySetters",
+})

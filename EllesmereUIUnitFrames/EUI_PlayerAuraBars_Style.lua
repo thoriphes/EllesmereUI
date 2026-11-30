@@ -34,7 +34,7 @@ local STYLE_DEBUFFS = "playerAuraBars_debuffs"
 -- from any older schema, deliberate). BuildStyle/ComputeGrid/ClassEnabled take
 -- (isBuff, cfg) and don't care which table it came from.
 --
--- Shared by every bar: iconSize (button width==height); durationShow/stackShow
+-- Shared by every bar: iconSize (width; Cropped trims height); durationShow/stackShow
 -- (independent show/hide); durationTextSize/durationPosition("TOP"/"BOTTOM"/...)/
 -- durationOffsetX/Y; durationColorR/G/B (optional, nil=white AK default);
 -- stackTextSize/stackPosition/stackOffsetX/Y; stackColorR/G/B (same nil=white rule).
@@ -62,11 +62,14 @@ local STYLE_DEBUFFS = "playerAuraBars_debuffs"
 -- showAllBuffs); dispelColorMagic/Curse/Disease/Poison/Bleed (optional Color-like
 -- {r,g,b}, falls back to the Raid Frames palette).
 --
--- Duration format: AK.GetDurationFormatter(showSecondsUnit) serves two cached
--- variants -- bare seconds under 60 (the suite default) or unit-suffixed
--- ("10s") via the per-bar "Show S for Seconds" cog (style.durationShowSeconds);
--- both keep Xm/Xh/Xd above the minute. No other format variants ("colon" etc.):
--- those would mean new AuraKit breakpoint schemas (shared with Raid Frames).
+-- Duration format: AK.GetDurationFormatter(showSecondsUnit, preciseThreshold,
+-- decimalThreshold) -- bare seconds under 90 (the suite default) or
+-- unit-suffixed ("10s") via the per-bar "Show S for Seconds" cog
+-- (style.durationShowSeconds), Xm/Xh/Xd above, m:ss under the cog's Precise
+-- Below (style.durationPrecisionThreshold) and tenths under its Decimals Below
+-- (style.durationDecimalThreshold, with the faster redraw interval). Color
+-- Below hands the text color to a Step curve (style.durationColorCurve). The
+-- breakpoint tables live in AuraKit, shared with Raid Frames.
 -- DISPEL_SLOTS below is a local copy of EUI_RaidFrames_AuraContainers.lua's: ns is
 -- per-addon-private, so tokens/fallback colors are duplicated on purpose for suite-wide
 -- consistency -- a RaidFrames palette change must be mirrored here by hand, no shared source.
@@ -159,8 +162,11 @@ local function PAB_ApplyExtraText(button, d, style)
             d.duration:SetPoint(dp, button, drp, style.durationX or 0, style.durationY or 0)
             d.pabDurAnchor = aKey
         end
-        local c = style.durationColor
-        d.duration:SetTextColor(c and c.r or 1, c and c.g or 1, c and c.b or 1)
+        -- With Color Below on, the registered curve owns the text color.
+        if not style.durationColorCurve then
+            local c = style.durationColor
+            d.duration:SetTextColor(c and c.r or 1, c and c.g or 1, c and c.b or 1)
+        end
         -- "Show S for Seconds" rebind: duration opts land once at creation;
         -- re-register when the style's formatter choice changed. The nil
         -- gate skips the creation-time applyExtra pass (the creation block
@@ -168,11 +174,12 @@ local function PAB_ApplyExtraText(button, d, style)
         -- BmRebindDurationCurve rule: a denied registration under the
         -- secret-aura button restriction must leave the stamp unchanged so
         -- the next restyle retries.
-        local wantFmt = (style.durationShowSeconds and "s" or "b") .. tostring(style.durationPrecisionThreshold or 0)
+        local AK = EllesmereUI.AuraKit
+        local wantFmt = AK.DurationFmtStamp(style)
         if d.durationFmtS ~= nil and d.durationFmtS ~= wantFmt then
-            local AK = EllesmereUI.AuraKit
             local durationOpts = AK.BuildDurationTextOpts(
-                AK.GetDurationFormatter(style.durationShowSeconds, style.durationPrecisionThreshold),
+                AK.GetDurationFormatter(style.durationShowSeconds, style.durationPrecisionThreshold,
+                    style.durationDecimalThreshold),
                 style.durationColorCurve, style.durationUpdateInterval)
             local ok, full = AK.SetDurationTextSafe(button, d.duration, durationOpts)
             if ok and (full or not style.durationColorCurve) then
@@ -265,6 +272,15 @@ local function PAB_ApplyExtraText(button, d, style)
             SetTexturePixelSnap(tex, d.pabCenteredSnap)
         end
     end
+
+    -- The border Gradient (BuildStyle's pabBorderGradient) over the flat Solid
+    -- border AuraKit drew from this style (that write drops a gradient a
+    -- previous style left).
+    local grad = style.pabBorderGradient
+    if grad and d.borderHost then
+        local b = style.border
+        grad.paint(d.borderHost, b[1] or 0, b[2] or 0, b[3] or 0, grad.r, grad.g, grad.b, b[4] or 1, grad.dir)
+    end
 end
 
 -- Icon-text outline flag for duration/stack text. Default follows the house icon-text
@@ -280,6 +296,23 @@ local function ResolveFontFlag(mode)
         return (EllesmereUI.SlugFlag("THICKOUTLINE, SLUG")) or "THICKOUTLINE"
     end
     return (EllesmereUI.GetIconTextOutlineFlag("unitFrames")) or "OUTLINE"
+end
+
+-- Color Below: Step curve, below color from 0, normal color from the
+-- threshold up. Cached by its inputs; the key feeds the rebind stamp.
+local colorBelowCurveCache = {}
+local function DurationColorBelowCurve(threshold, wr, wg, wb, nr, ng, nb)
+    if not (C_CurveUtil and C_CurveUtil.CreateColorCurve and Enum.LuaCurveType) then return nil end
+    local key = string.format("%d|%.3f,%.3f,%.3f|%.3f,%.3f,%.3f", threshold, wr, wg, wb, nr, ng, nb)
+    local curve = colorBelowCurveCache[key]
+    if not curve then
+        curve = C_CurveUtil.CreateColorCurve()
+        curve:SetType(Enum.LuaCurveType.Step)
+        curve:AddPoint(0, CreateColor(wr, wg, wb))
+        curve:AddPoint(threshold, CreateColor(nr, ng, nb))
+        colorBelowCurveCache[key] = curve
+    end
+    return curve, key
 end
 
 local function BuildStyle(isBuff, cfg)
@@ -323,10 +356,15 @@ local function BuildStyle(isBuff, cfg)
             -- is scale-compensated and could never pair.
             border.edgePx = cfg.borderPxOverride
                 or EllesmereUI.BorderPx(cfg.borderSizePx, textureSize, texture)
+            -- Icons round on the textured styles bars round on (Glow, Shadow).
+            if cfg.borderCornerRadius and EllesmereUI.RoundedStyleOK(texture) then
+                border.cornerRadius = cfg.borderCornerRadius
+            end
         else
             solidPx = cfg.borderPxOverride
                 or EllesmereUI.BorderPx(cfg.borderSizePx, borderSize, texture)
             border.edgePx = solidPx
+            border.cornerRadius = cfg.borderCornerRadius
         end
     end
     -- Blizzard Style: no EUI ring on any bar -- buffs go borderless like the
@@ -343,10 +381,24 @@ local function BuildStyle(isBuff, cfg)
     -- gap snap) so the rendered size agrees with the container's cross-axis extent
     -- math at any UIParent scale.
     local iconSize = PabSnap(PabShapedSize(cfg.iconSize or 32, cfg.iconShape))
+    local iconHeight = cfg.iconShape == "cropped"
+        and PabSnap(ns.PAB_CroppedHeight(cfg.iconSize or 32, cfg)) or iconSize
+
+    -- Negative Spacing / Row Spacing overlap neighbouring icons; AuraKit shrinks
+    -- each mouse area by half the overlap so the icon being left cannot hide the
+    -- tooltip of the one entered (see hitInsetX in EllesmereUI_AuraKit.lua).
+    -- Same defaults and snap as ComputeGrid. In vertical growth the icon-to-icon
+    -- gap runs along Y and the row gap along X.
+    local gapOverlap = math.max(0, -PabSnap(cfg.padding or 5))
+    local rowOverlap = math.max(0, -PabSnap(cfg.rowSpacing or 12))
+    local vertical = cfg.growDirection == "UP" or cfg.growDirection == "DOWN"
+        or cfg.growDirection == "CENTER_VERTICAL"
 
     local style = {
         width = iconSize,
-        height = iconSize,
+        height = iconHeight,
+        hitInsetX = (vertical and rowOverlap or gapOverlap) / 2,
+        hitInsetY = (vertical and gapOverlap or rowOverlap) / 2,
         centeredGrowth = cfg.growDirection == "CENTER_HORIZONTAL" or cfg.growDirection == "CENTER_VERTICAL",
         iconCrop = true,
         iconZoom = iconZoom or 0.055,
@@ -394,6 +446,10 @@ local function BuildStyle(isBuff, cfg)
         -- formatter at creation, PAB_ApplyExtraText rebinds live.
         durationShowSeconds = cfg.durationShowSeconds == true,
         durationPrecisionThreshold = tonumber(cfg.durationPrecisionThreshold),
+        -- Decimals Below (seconds, nil = off); faster redraw only while on.
+        durationDecimalThreshold = tonumber(cfg.durationDecimalThreshold),
+        durationUpdateInterval = tonumber(cfg.durationDecimalThreshold)
+            and EllesmereUI.AuraKit.DECIMAL_UPDATE_INTERVAL or nil,
         -- Show Tooltips (per-bar, default on): AK's noTooltips path kills
         -- hover on this style's buttons; the flip-back handles re-enables.
         noTooltips = (cfg.showTooltips == false) or nil,
@@ -427,9 +483,24 @@ local function BuildStyle(isBuff, cfg)
         blizzEnchant = ns.PAB_Blizz() or nil,
     }
 
+    -- Color Below (seconds, nil = off). durationColorBelow* also feed the preview.
+    local belowAt = tonumber(cfg.durationColorBelowThreshold)
+    if belowAt and belowAt > 0 then
+        local wr, wg, wb = cfg.durationColorBelowR or 1, cfg.durationColorBelowG or 0.25, cfg.durationColorBelowB or 0.25
+        local nc = style.durationColor
+        local curve, key = DurationColorBelowCurve(belowAt, wr, wg, wb,
+            nc and nc.r or 1, nc and nc.g or 1, nc and nc.b or 1)
+        if curve then
+            style.durationColorCurve = curve
+            style.durationColorKey = key
+            style.durationColorBelowThreshold = belowAt
+            style.durationColorBelow = { r = wr, g = wg, b = wb }
+        end
+    end
+
     -- Custom icon shape (Square/Circle/Hexagon/etc, same media set as Action Bars
     -- and Unit Frames' detached portraits). ns.PORTRAIT_MASKS/BORDERS/MASK_INSETS are
-    -- exposed by EllesmereUIUnitFrames.lua (same addon/ns); AuraKit itself lives in a
+    -- exposed by EUI_UnitFrames_Portrait.lua (same addon/ns); AuraKit itself lives in a
     -- separate TOC and never touches ns, so resolved paths travel through style.*.
     local shape = cfg.iconShape
     if PabShapeActive(shape) then
@@ -438,6 +509,28 @@ local function BuildStyle(isBuff, cfg)
         style.shapeBorderPath = ns.PORTRAIT_BORDERS and ns.PORTRAIT_BORDERS[shape]
         style.shapeInsetPx    = ns.MASK_INSETS and ns.MASK_INSETS[shape]
         style.shapeBorderSize = cfg.shapeBorderSizeOverride or PabShapeBorderSize(borderSize)
+    elseif shape == "cropped" then
+        local zoom = style.iconZoom
+        style.iconCropPercent = ns.PAB_CropPercent(cfg)
+        -- The icon is (1 - 2 x Crop %) as tall as wide: only the top and bottom are cut, so the
+        -- art keeps its proportions.
+        local half = (1 - 2 * zoom) * (1 - 2 * style.iconCropPercent / 100) / 2
+        style.texCoord = { zoom, 1 - zoom, 0.5 - half, 0.5 + half }
+    end
+
+    -- The border Gradient (borderGradientEnabled / borderGradientDir /
+    -- borderGradientColor, off by default): PAB_ApplyExtraText paints it over the
+    -- flat Solid border AuraKit draws from this style, through the parent's
+    -- border gradient painter. A textured style, a custom shape and Blizzard
+    -- Style (no border) keep the flat color; a debuff's dispel ring still draws
+    -- over it.
+    if border and not border.texture and not style.iconShape and cfg.borderGradientEnabled then
+        local gc = cfg.borderGradientColor
+        style.pabBorderGradient = {
+            paint = EllesmereUI.GetBorderGradientPainter("solid"),
+            r = gc and gc.r or 0.20, g = gc and gc.g or 0.20, b = gc and gc.b or 0.80,
+            dir = cfg.borderGradientDir == "VERTICAL" and "VERTICAL" or "HORIZONTAL",
+        }
     end
 
     -- Engine dispel-type border, debuffs only (buffs have no dispel type). AK's gate

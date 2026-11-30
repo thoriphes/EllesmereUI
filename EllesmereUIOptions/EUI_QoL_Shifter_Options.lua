@@ -22,7 +22,7 @@ end
 _G._EUI_BuildShifterPage = function(pageName, parent, yOffset)
     local W = EllesmereUI.Widgets
     local y = yOffset
-    local _, h
+    local _, h, hdr
 
     -- Info text (top of page, matching bags pattern)
     do
@@ -144,7 +144,7 @@ _G._EUI_BuildShifterPage = function(pageName, parent, yOffset)
     -- Row 2: Move windows without shift
     _, h = W:DualRow(parent, y,
         { type = "toggle", text = "Move Windows Without Shift",
-          tooltip = "When enabled, left-click dragging a window will save its position without needing to hold Shift. Ctrl+drag still does a temporary move.",
+          tooltip = "Ctrl+drag still moves a window temporarily.",
           getValue = function()
               return EllesmereUIDB and EllesmereUIDB.shifterNoShift or false
           end,
@@ -158,15 +158,17 @@ _G._EUI_BuildShifterPage = function(pageName, parent, yOffset)
     ---------------------------------------------------------------------------
     --  LOOT WINDOWS
     ---------------------------------------------------------------------------
-    _, h = W:SectionHeader(parent, "LOOT WINDOWS", y);  y = y - h
+    hdr, h = W:SectionHeader(parent, "LOOT WINDOWS", y);  y = y - h
 
     local function lootUnlockOff()
         return not (EllesmereUIDB and EllesmereUIDB.shifterLootUnlock)
     end
+    -- One toggle adds all three loot movers, so the button takes the first.
+    EllesmereUI.BuildSectionUnlockJump(hdr, { key = "EUI_BonusRoll", disabled = lootUnlockOff, disabledTooltip = "Move Loot Windows in Unlock Mode" })
 
     _, h = W:DualRow(parent, y,
         { type = "toggle", text = "Move Loot Windows in Unlock Mode",
-          tooltip = "Adds Bonus Roll, Group Loot, and Alert Toast movers to Unlock Mode.",
+          tooltip = "Covers Bonus Roll, Group Loot and Alert Toasts.",
           getValue = function()
               return EllesmereUIDB and EllesmereUIDB.shifterLootUnlock or false
           end,
@@ -185,7 +187,6 @@ _G._EUI_BuildShifterPage = function(pageName, parent, yOffset)
               EllesmereUI:RefreshPage()  -- update the overlay toggle disabled state
           end },
         { type = "toggle", text = "Hide Unlock Mode Overlays",
-          tooltip = "Hides the loot window movers in Unlock Mode while keeping their saved positions applied.",
           disabled = lootUnlockOff, disabledTooltip = "Move Loot Windows in Unlock Mode",
           getValue = function()
               return EllesmereUIDB and EllesmereUIDB.shifterLootHideOverlays or false
@@ -199,15 +200,16 @@ _G._EUI_BuildShifterPage = function(pageName, parent, yOffset)
     ---------------------------------------------------------------------------
     --  BLIZZARD TOP BAR EVENT TEXT
     ---------------------------------------------------------------------------
-    _, h = W:SectionHeader(parent, "BLIZZARD TOP BAR EVENT TEXT", y);  y = y - h
+    hdr, h = W:SectionHeader(parent, "BLIZZARD TOP BAR EVENT TEXT", y);  y = y - h
 
     local function topBarUnlockOff()
         return not (EllesmereUIDB and EllesmereUIDB.shifterTopBarUnlock)
     end
+    EllesmereUI.BuildSectionUnlockJump(hdr, { key = "EUI_TopBarEventText", disabled = topBarUnlockOff, disabledTooltip = "Move Top Bar Event Text in Unlock Mode" })
 
     _, h = W:DualRow(parent, y,
         { type = "toggle", text = "Move Top Bar Event Text in Unlock Mode",
-          tooltip = "Adds a mover for Blizzard's top-center event text and widgets (scenario, event, and encounter bars).",
+          tooltip = "Covers scenario, event and encounter bars.",
           getValue = function()
               return EllesmereUIDB and EllesmereUIDB.shifterTopBarUnlock or false
           end,
@@ -226,7 +228,6 @@ _G._EUI_BuildShifterPage = function(pageName, parent, yOffset)
               EllesmereUI:RefreshPage()  -- update the overlay toggle disabled state
           end },
         { type = "toggle", text = "Hide Unlock Mode Overlay",
-          tooltip = "Hides the Top Bar Event Text mover in Unlock Mode while keeping its saved position applied.",
           disabled = topBarUnlockOff, disabledTooltip = "Move Top Bar Event Text in Unlock Mode",
           getValue = function()
               return EllesmereUIDB and EllesmereUIDB.shifterTopBarHideOverlay or false
@@ -234,6 +235,45 @@ _G._EUI_BuildShifterPage = function(pageName, parent, yOffset)
           setValue = function(v)
               if not EllesmereUIDB then EllesmereUIDB = {} end
               EllesmereUIDB.shifterTopBarHideOverlay = v
+          end }
+    );  y = y - h
+
+    ---------------------------------------------------------------------------
+    --  BATTLEGROUND FRAMES
+    ---------------------------------------------------------------------------
+    hdr, h = W:SectionHeader(parent, "BATTLEGROUND FRAMES", y);  y = y - h
+
+    local function battlegroundUnlockOff()
+        return not (EllesmereUIDB and EllesmereUIDB.shifterBattlegroundUnlock)
+    end
+    -- One toggle adds both battleground movers, so the button takes the flag carriers'.
+    EllesmereUI.BuildSectionUnlockJump(hdr, { key = "EUI_FlagCarriers", disabled = battlegroundUnlockOff, disabledTooltip = "Move Battleground Frames in Unlock Mode" })
+
+    _, h = W:DualRow(parent, y,
+        { type = "toggle", text = "Move Battleground Frames in Unlock Mode",
+          tooltip = "Covers the flag carriers and the capture bar.",
+          getValue = function()
+              return EllesmereUIDB and EllesmereUIDB.shifterBattlegroundUnlock or false
+          end,
+          setValue = function(v)
+              if not EllesmereUIDB then EllesmereUIDB = {} end
+              EllesmereUIDB.shifterBattlegroundUnlock = v
+              if EllesmereUI._InitShifterLootWindows then
+                  EllesmereUI._InitShifterLootWindows()
+              end
+              if EllesmereUI._SyncShifterCarriers then
+                  EllesmereUI._SyncShifterCarriers()
+              end
+              EllesmereUI:RefreshPage()  -- update the overlay toggle disabled state
+          end },
+        { type = "toggle", text = "Hide Unlock Mode Overlays",
+          disabled = battlegroundUnlockOff, disabledTooltip = "Move Battleground Frames in Unlock Mode",
+          getValue = function()
+              return EllesmereUIDB and EllesmereUIDB.shifterBattlegroundHideOverlays or false
+          end,
+          setValue = function(v)
+              if not EllesmereUIDB then EllesmereUIDB = {} end
+              EllesmereUIDB.shifterBattlegroundHideOverlays = v
           end }
     );  y = y - h
 

@@ -1,22 +1,101 @@
 if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_ClientGate.lua)
 -------------------------------------------------------------------------------
---  EUI_MythicTimer_Options.lua  —  Settings pages for Mythic+ Tools
---  (Mythic+ Timer / Targeted Spell Bars / Target & Focus Bars)
+--  EUI_MythicTimer_Options.lua  --  Settings pages for Mythic+ Tools
+--  (Mythic+ Timer / Kick Tracker / Cast Bars / Target & Focus Bars / Run Summary)
 -------------------------------------------------------------------------------
 local ADDON_NAME = "EllesmereUIMythicTimer"
 local ns = EllesmereUI._ModuleNS[ADDON_NAME]  -- module namespace (published by the module at its load)
 if not ns then return end  -- module disabled: no options page
 
 local PAGE_DISPLAY = "Mythic+ Timer"
+-- The page keeps its identity (search alias, links, remembered page); its tab
+-- reads "Cast Bars" through tabLabels below.
 local PAGE_TSB = "Targeted Spell Bars"
 local PAGE_TFB = "Target/Focus Bars"
 local PAGE_RS = "Run Summary"
+local PAGE_KT = "Kick Tracker"
 
 -- Page reuse: the frames this file builds go through the options frame pool
 -- (EllesmereUI_FramePool.lua, the options addon's first file), which hands a
 -- kept page its previous build's frames back reset to new; on any other
 -- parent it is the plain CreateFrame.
 local CreateFrame = EllesmereUI._Pool.CreateFrame
+
+-------------------------------------------------------------------------------
+--  The timer, forces and cast bars' border, Corner Radius and texture picks
+--  into the profile table p (or a cast bar's own table c). The page's rows and
+--  the Appearance Bars look (EUI_Appearance_Adapters_Plates.lua) write through
+--  these; the caller repaints.
+-------------------------------------------------------------------------------
+-- The timer and forces bars' Corner Radius (barCornerRadius, unset = square;
+-- 0 clears the key).
+function ns.MTO_PickBarRadius(p, v)
+    p.barCornerRadius = (v and v > 0) and v or nil
+end
+-- The style the timer and forces bars draw with: the custom border's while
+-- one is drawn, else nil (Solid).
+function ns.MTO_BarsBorderStyle(p)
+    if p.customBorderStyle and (p.borderSize or 0) > 0 then
+        return p.borderTexture or "solid"
+    end
+end
+-- The bars' Border Style (Custom Border Style on): the style's select color
+-- (Pixels grey), else white for a textured style and black for Solid; its
+-- size; offsets and an exact size go.
+function ns.MTO_PickBorderStyle(p, v)
+    p.borderTexture = v
+    p.borderTextureOffset = nil
+    p.borderTextureOffsetY = nil
+    p.borderTextureShiftX = nil
+    p.borderTextureShiftY = nil
+    local selC = EllesmereUI.GetBorderSelectColor(v)
+    if selC then
+        p.borderR, p.borderG, p.borderB, p.borderA = selC.r, selC.g, selC.b, 1
+    elseif v ~= "solid" then
+        p.borderR, p.borderG, p.borderB, p.borderA = 1, 1, 1, 1
+    else
+        p.borderR, p.borderG, p.borderB, p.borderA = 0, 0, 0, 1
+    end
+    local defSz = EllesmereUI.GetBorderDefaultSize("MythicPlus", v)
+    if defSz then p.borderSize = defSz end
+    if p.borderSizePx then p.borderSizePx = false end
+end
+-- The bars' Border Size slider spec for EllesmereUI.BorderPxSliderCfg over
+-- getP(); extra: the row's own fields.
+function ns.MTO_BorderSizeSpec(getP, extra)
+    local spec = {
+        getStep = function() local p = getP(); return p and p.borderSize or 0 end,
+        setStep = function(step) local p = getP(); if p then p.borderSize = step end end,
+        getTex = function() local p = getP(); return p and p.borderTexture or "solid" end,
+        getPx = function() local p = getP(); return p and p.borderSizePx end,
+        setPx = function(v) local p = getP(); if p then p.borderSizePx = v end end,
+    }
+    for k, x in pairs(extra or {}) do spec[k] = x end
+    return spec
+end
+function ns.MTO_PickBorderColor(p, r, g, b, a)
+    p.borderR, p.borderG, p.borderB, p.borderA = r, g, b, a
+end
+-- A cast bar's Corner Radius (the Targeted Spell Bars, the Target and Focus
+-- Cast Bars: cornerRadius, unset = square; 0 clears the key).
+function ns.MTO_PickCastRadius(c, v)
+    c.cornerRadius = (v and v > 0) and v or nil
+end
+-- The Targeted Spell Bars' Border Size, in coordinate units (the row's slider
+-- shows pixels).
+function ns.MTO_PickTsbBorderSize(c, v)
+    c.borderSize = v
+end
+-- A bar texture key (barTexture, enemyBarTexture; texture of tsb, tfb.target,
+-- tfb.focus and kickTracker).
+function ns.MTO_PickBarTexture(t, key, v)
+    t[key] = v
+end
+
+-- A length on a frame's physical pixel grid (onePx: one pixel in its units).
+local function PvSnap(v, onePx)
+    return math.floor(v / onePx + 0.5) * onePx
+end
 
 local initFrame = CreateFrame("Frame")
 initFrame:RegisterEvent("PLAYER_LOGIN")
@@ -49,14 +128,147 @@ initFrame:SetScript("OnEvent", function(self)
     local function IsAdvanced() return true end
 
     local function Refresh()
-        if _G._EMT_Apply then _G._EMT_Apply() end
+        if _G._EMT_ApplyTimer then _G._EMT_ApplyTimer() end
         EllesmereUI:RefreshPage()
     end
 
     local function RebuildPage()
-        if _G._EMT_Apply then _G._EMT_Apply() end
+        if _G._EMT_ApplyTimer then _G._EMT_ApplyTimer() end
         EllesmereUI:RefreshPage(true)
     end
+
+    ---------------------------------------------------------------------------
+    --  Header previews: one kit for the Kick Tracker, Cast Bars and
+    --  Target/Focus Bars pages. A page's header shows its elements side by
+    --  side as the runtime paints them (ns.KTB_PaintSample, KT_PaintSampleIcon,
+    --  TSB_PaintSample, TFB_PaintSample), each under a title on one line, at
+    --  the size they have on screen (the panel's scale compensated, a wide
+    --  element shrunk to its column). A column def: { title, on() -> full
+    --  strength or dimmed, paint(host) -> w, h in UIParent px (nil: nothing
+    --  to show), noFit }. Each column host is a plain frame built once per
+    --  state and hung on every header root the page gets (the page pool
+    --  buries foreign children of a frame it made, so a sample never sits
+    --  under a pooled frame); only the title host and its font strings come
+    --  from the pool.
+    ---------------------------------------------------------------------------
+    local PV_TITLE_H = 15  -- the 12 px title line and its 3 px gap, header px
+    local PV_PAD_Y = 20    -- above and below the block
+    local PV_MIN_H = 80
+
+    local function PvNewState() return { cols = {} } end
+
+    -- Paints every column and lays the block out; returns the header height
+    -- (header px). building: the header builder's own pass, which returns
+    -- the height instead of writing it.
+    local function PvUpdate(st, building)
+        local hdr = st.hdr
+        if not hdr then return 0 end
+        local hdrW = st.hdrW or hdr:GetWidth()
+        -- The panel's scale compensated: a sample renders at UIParent's.
+        st.scale = UIParent:GetEffectiveScale() / hdr:GetEffectiveScale()
+        local cols = st.cols
+        local n = #cols
+        local colW = (hdrW - 2 * EllesmereUI.CONTENT_PAD) / n
+        local shown, maxH = 0, 0
+        for i = 1, n do
+            local c = cols[i]
+            local host = c.host
+            if host:GetParent() ~= hdr then host:SetParent(hdr) end
+            -- Painted at the last pass's scale, so the sample's pixel snaps
+            -- read the scale it shows at; a changed fit paints it again.
+            local fit = c.fit or 1
+            host:SetScale(st.scale * fit)
+            local w, h = c.def.paint(host)
+            if not w then
+                c.w = nil
+                host:Hide()
+                c.fs:Hide()
+            else
+                local want = c.def.noFit and 1 or math.min(1, colW / (w * st.scale))
+                if math.abs(want - fit) > 0.001 then
+                    fit = want
+                    host:SetScale(st.scale * fit)
+                    w, h = c.def.paint(host)
+                end
+                c.w, c.h, c.fit = w, h, fit
+                host:SetSize(w, h)
+                shown = shown + 1
+                maxH = math.max(maxH, h * fit * st.scale)
+            end
+        end
+        -- Every element's top on one line, its title above it: the block
+        -- (the title line and the tallest element) centred in the header.
+        -- A SetPoint offset is in the host's own units, so the header px
+        -- divide by the host's scale.
+        local blockH = maxH + PV_TITLE_H
+        for i = 1, n do
+            local c = cols[i]
+            if c.w then
+                local host = c.host
+                local hs = st.scale * c.fit
+                local onePx = EllesmereUI.PP.perfect / host:GetEffectiveScale()
+                local cx = (-(n - 1) / 2 + (i - 1)) * colW
+                local top = blockH / 2 - PV_TITLE_H
+                host:ClearAllPoints()
+                host:SetPoint("TOP", hdr, "CENTER", PvSnap(cx / hs, onePx), PvSnap(top / hs, onePx))
+                host:SetAlpha(c.def.on() and 1 or 0.3)
+                host:Show()
+                c.fs:ClearAllPoints()
+                c.fs:SetPoint("BOTTOMLEFT", host, "TOPLEFT", 0, 3)
+                c.fs:Show()
+            end
+        end
+        local H = 0
+        if shown > 0 then
+            H = math.max(PV_MIN_H, math.ceil(blockH + 2 * PV_PAD_Y))
+        end
+        st.baseH = H
+        if not building then
+            -- Silent: the page moves down, never scrolls under the header;
+            -- written only for a change of at least half a physical pixel.
+            local es = hdr:GetEffectiveScale()
+            local px = (es > 0) and (EllesmereUI.PP.perfect / es) or 1
+            if math.abs(hdr:GetHeight() - H) >= px * 0.5 then
+                EllesmereUI:SetContentHeaderHeightSilent(H)
+            end
+        end
+        return H
+    end
+
+    -- The header builder of a state over its column defs (in order, every
+    -- build, so the pool hands the same kinds back in the same order).
+    local function PvBuilder(st, cols)
+        return function(hdr, hdrW)
+            st.hdr = hdr
+            local lblHost = CreateFrame("Frame", nil, hdr)
+            lblHost:SetAllPoints(hdr)
+            lblHost:SetFrameLevel(hdr:GetFrameLevel() + 3)
+            st.lblHost = lblHost
+            for i = 1, #cols do
+                local c = st.cols[i]
+                if not c then c = {}; st.cols[i] = c end
+                c.def = cols[i]
+                c.host = c.host or _G.CreateFrame("Frame", nil, hdr)
+                local fs = EllesmereUI.MakeFont(lblHost, 11, nil, 1, 1, 1)
+                fs:SetAlpha(0.6)
+                fs:SetText(EllesmereUI.L(c.def.title))
+                c.fs = fs
+            end
+            st.hdrW = hdrW
+            local h = PvUpdate(st, true)
+            st.hdrW = nil
+            return h
+        end
+    end
+
+    -- A write on the page: its shown preview paints again.
+    local function PvRepaint(st)
+        if st.hdr and st.hdr:IsVisible() then PvUpdate(st, false) end
+    end
+
+    local tsbPv, tfbPv = PvNewState(), PvNewState()
+    -- The Kick Tracker page (its own file) builds its header from the kit.
+    ns._MT_Preview = { NewState = PvNewState, Builder = PvBuilder, Update = PvUpdate, Repaint = PvRepaint }
 
     local function BuildBarTexDropdown()
         if ns.AppendSharedMediaBarTextures then
@@ -93,7 +305,7 @@ initFrame:SetScript("OnEvent", function(self)
         end
     end
 
-    -- Auto-disable Show Preview when the EUI options window closes, so the preview
+    -- Auto-disable the preview when the EUI options window closes, so the preview
     -- frame doesn't linger after the user is done configuring. Installed once, the
     -- first time the M+ Timer page is built (which guarantees EllesmereUIFrame exists).
     local function _installPreviewAutoOff()
@@ -112,9 +324,9 @@ initFrame:SetScript("OnEvent", function(self)
         _installPreviewAutoOff()
 
         local W = EllesmereUI.Widgets
-        local PP = EllesmereUI.PP
+        local PP = EllesmereUI.PanelPP
         local y = yOffset
-        local _, row, h
+        local _, row, h, hdr
 
         if EllesmereUI.ClearContentHeader then EllesmereUI:ClearContentHeader() end
         parent._showRowDivider = true
@@ -146,16 +358,23 @@ initFrame:SetScript("OnEvent", function(self)
         }
         local forcesTextOrder = { "PERCENT", "COUNT", "COUNT_PERCENT", "COUNT_REMAINING", "REMAINING" }
 
-        -- ── DISPLAY ──────────────────────────────────────────────────────
-        _, h = W:SectionHeader(parent, "DISPLAY", y); y = y - h
+        -- DISPLAY
+        hdr, h = W:SectionHeader(parent, "DISPLAY", y); y = y - h
+        EllesmereUI.BuildSectionUnlockJump(hdr, { key = "EMT_MythicTimer",
+            disabled = function() return Cfg("enabled") == false end,
+            disabledTooltip = "Enable Mythic+ Timer" })
 
         local alignAllValues = { LEFT = "Left", RIGHT = "Right" }
         local alignAllOrder  = { "LEFT", "RIGHT" }
 
         row, h = W:DualRow(parent, y,
-            { type="toggle", text="Show Preview",
-              getValue=function() return Cfg("showPreview") == true end,
-              setValue=function(v) _setPreview(v) end },
+            { type="toggle", text="Enable Mythic+ Timer",
+              getValue=function() return Cfg("enabled") ~= false end,
+              setValue=function(v)
+                  Set("enabled", v and true or false)
+                  if not v and Cfg("showPreview") == true then _setPreview(false) end
+                  Refresh()
+              end },
             { type="dropdown", text="Text Align",
               disabled=function() return Cfg("enabled") == false end,
               disabledTooltip="the module",
@@ -168,6 +387,45 @@ initFrame:SetScript("OnEvent", function(self)
                   Refresh()
               end })
         y = y - h
+        -- The preview eye on the enable toggle: a sample run in the timer
+        -- window while the page is open (off again when the panel closes,
+        -- _installPreviewAutoOff). None in the search pre-build.
+        if not EllesmereUI._prebuilding then
+            local EYE_VISIBLE, EYE_INVISIBLE = EllesmereUI.EYE_VISIBLE_ICON, EllesmereUI.EYE_INVISIBLE_ICON
+            local rgn = row._leftRegion
+            local eyeBtn = CreateFrame("Button", nil, rgn)
+            eyeBtn:SetSize(26, 26)
+            eyeBtn:SetPoint("RIGHT", rgn._lastInline or rgn._control, "LEFT", -8, 0)
+            eyeBtn:SetFrameLevel(rgn:GetFrameLevel() + 5)
+            rgn._lastInline = eyeBtn
+            local eyeTex = eyeBtn:CreateTexture(nil, "OVERLAY")
+            eyeTex:SetAllPoints()
+            local function Off() return Cfg("enabled") == false end
+            local function RefreshEye()
+                -- The art is named the other way round: the "invisible" file is the open eye.
+                eyeTex:SetTexture(Cfg("showPreview") == true and EYE_INVISIBLE or EYE_VISIBLE)
+                EllesmereUI.SetGlyphAlpha(eyeBtn, Off() and 0.15 or 0.4)
+            end
+            RefreshEye()
+            EllesmereUI.RegisterWidgetRefresh(RefreshEye)
+            eyeBtn:SetScript("OnClick", function()
+                if Off() then return end
+                _setPreview(Cfg("showPreview") ~= true)
+                RefreshEye()
+            end)
+            eyeBtn:SetScript("OnEnter", function(self)
+                if Off() then
+                    EllesmereUI.ShowWidgetTooltip(self, EllesmereUI.DisabledTooltip("Enable Mythic+ Timer"), { width = 175 })
+                    return
+                end
+                EllesmereUI.SetGlyphAlpha(self, 0.7)
+                EllesmereUI.ShowWidgetTooltip(self, "Show/Hide Preview", { width = 175 })
+            end)
+            eyeBtn:SetScript("OnLeave", function(self)
+                EllesmereUI.SetGlyphAlpha(self, Off() and 0.15 or 0.4)
+                EllesmereUI.HideWidgetTooltip()
+            end)
+        end
 
         -- Scale + Background Opacity: side-by-side dual row.
         local scaleRow
@@ -188,7 +446,7 @@ initFrame:SetScript("OnEvent", function(self)
         y = y - h
 
         -- Inline RESIZE cog on Scale: Frame Width slider
-        if not EllesmereUI._prebuilding then
+        do
             local leftRgn = scaleRow._leftRegion
             EllesmereUI.BuildInlineCog(leftRgn, {
                 title = "Frame Width",
@@ -197,7 +455,7 @@ initFrame:SetScript("OnEvent", function(self)
                       get=function() return Cfg("frameWidth") or 260 end,
                       set=function(v) Set("frameWidth", v); Refresh() end },
                 },
-                icon = EllesmereUI.RESIZE_ICON, gap = 6, chain = false,
+                gap = 6, chain = false,
                 disabled = function() return Cfg("enabled") == false end, disabledTooltip = "the module",
             })
         end
@@ -221,16 +479,27 @@ initFrame:SetScript("OnEvent", function(self)
               getValue=function() return Cfg("barWidth") or 210 end,
               setValue=function(v) Set("barWidth", v); Refresh() end },
             { type="toggle", text="Custom Border Style",
-              tooltip="Show the border style and size controls for the timer bars.",
               disabled=_barsOff,
               disabledTooltip=_barsReq,
               getValue=function() return Cfg("customBorderStyle") == true end,
               setValue=function(v) Set("customBorderStyle", v); ApplyBorder(); EllesmereUI:RefreshPage(true) end })
         y = y - h
+        -- Corner Radius of the timer bar (each Gaps segment) and the forces bar
+        -- (barCornerRadius, unset = square; 0 clears the key). Greys while a
+        -- custom border that does not round is drawn.
+        -- The style the bars draw with: the custom border's while one is drawn.
+        local function _barsStyle()
+            local p = DB()
+            return p and ns.MTO_BarsBorderStyle(p)
+        end
+        EllesmereUI.BuildInlineCog(row._leftRegion, EllesmereUI.AuraRadiusCogCfg(_barsStyle,
+            function() return Cfg("barCornerRadius") or 0 end,
+            function(v) local p = DB(); if p then ns.MTO_PickBarRadius(p, v) end; Refresh() end,
+            _barsOff, _barsReq, "enabled"))
 
         --Border Style (+ cog) | Border Size (+ inline swatch)
         -- Only built when "Custom Border Style" (above) is on, so the whole
-        -- row plus its offset cog and colour swatch stay hidden by default and
+        -- row plus its offset cog and color swatch stay hidden by default and
         -- reclaim their space when off.
         if Cfg("customBorderStyle") then
         -- The border reaches the forces bar only with Apply to Forces Bar on, so
@@ -261,33 +530,13 @@ initFrame:SetScript("OnEvent", function(self)
                 values=borderTexValues, order=borderTexOrder,
                 getValue=function() return Cfg("borderTexture") or "solid" end,
                 setValue=function(v)
-                    Set("borderTexture", v)
-                    Set("borderTextureOffset", nil)
-                    Set("borderTextureOffsetY", nil)
-                    Set("borderTextureShiftX", nil)
-                    Set("borderTextureShiftY", nil)
-                    local selC = EllesmereUI.GetBorderSelectColor(v)
-                    if selC then
-                        -- The style's select colour (Pixels grey).
-                        Set("borderR", selC.r); Set("borderG", selC.g); Set("borderB", selC.b); Set("borderA", 1)
-                    elseif v ~= "solid" then
-                        Set("borderR", 1); Set("borderG", 1); Set("borderB", 1); Set("borderA", 1)
-                    else
-                        Set("borderR", 0); Set("borderG", 0); Set("borderB", 0); Set("borderA", 1)
-                    end
-                    local defSz = EllesmereUI.GetBorderDefaultSize("MythicPlus", v)
-                    if defSz then Set("borderSize", defSz) end
-                    if Cfg("borderSizePx") then Set("borderSizePx", false) end
+                    local p = DB(); if not p then return end
+                    ns.MTO_PickBorderStyle(p, v)
                     ApplyBorder(); EllesmereUI:RefreshPage(true)
                 end },
-            EllesmereUI.BorderPxSliderCfg({ text="Border Size",
+            EllesmereUI.BorderPxSliderCfg(ns.MTO_BorderSizeSpec(DB, { text="Border Size",
                 disabled=_borderOff, disabledTooltip=_borderReq,
-                getStep=function() return Cfg("borderSize") or 0 end,
-                setStep=function(step) Set("borderSize", step) end,
-                getTex=function() return Cfg("borderTexture") or "solid" end,
-                getPx=function() return Cfg("borderSizePx") end,
-                setPx=function(v) Set("borderSizePx", v) end,
-                apply=function() ApplyBorder(); EllesmereUI:RefreshPage() end }))
+                apply=function() ApplyBorder(); EllesmereUI:RefreshPage() end })))
             y = y - h
             -- Width Offset | Height Offset: only while a textured style is
             -- selected (a solid border has no outward offsets). Built during
@@ -312,7 +561,7 @@ initFrame:SetScript("OnEvent", function(self)
                 y = y - h
             end
             -- Inline cog for border options (left region)
-            if not EllesmereUI._prebuilding then
+            do
                 local rgn = bsRow._leftRegion
                 EllesmereUI.BuildInlineCog(rgn, {
                     title = "Border Options",
@@ -343,7 +592,7 @@ initFrame:SetScript("OnEvent", function(self)
                             end,
                             set = function(v) Set("borderTextureShiftY", v == 0 and nil or v); ApplyBorder() end },
                         },
-                    icon = EllesmereUI.DIRECTIONS_ICON, anchorTo = rgn._control,
+                    anchorTo = rgn._control,
                 })
                 end
                 -- Inline color swatch on Border Size (right region)
@@ -356,10 +605,10 @@ initFrame:SetScript("OnEvent", function(self)
                             return Cfg("borderR") or 0, Cfg("borderG") or 0, Cfg("borderB") or 0, Cfg("borderA") or 1
                         end,
                         function(r, g, b, a)
-                            Set("borderR", r); Set("borderG", g); Set("borderB", b); Set("borderA", a)
+                            local p = DB(); if p then ns.MTO_PickBorderColor(p, r, g, b, a) end
                             ApplyBorder()
                         end,
-                        true, 20)
+                        true, EllesmereUI.INLINE_SWATCH_SIZE)
                     PP.Point(swatch, "RIGHT", ctrl, "LEFT", -8, 0)
                     -- Disabled block: swallows clicks and shows the requirement tooltip.
                     local block = CreateFrame("Frame", nil, swatch)
@@ -385,7 +634,7 @@ initFrame:SetScript("OnEvent", function(self)
         -- chaining off rgn._lastInline so it coexists with an inline cog). Blocked
         -- + dimmed via overlay when isDisabled() is true, mirroring the cog pattern.
         local function _AttachInlineSwatch(rgn, colorKey, defR, defG, defB, afterSet, isDisabled, disabledTip)
-            local PP = EllesmereUI.PP
+            local PP = EllesmereUI.PanelPP
             local swatch, updateSwatch = EllesmereUI.BuildColorSwatch(
                 rgn, rgn:GetFrameLevel() + 5,
                 function()
@@ -422,18 +671,20 @@ initFrame:SetScript("OnEvent", function(self)
             return swatch
         end
 
-        -- Attach the accent + custom colour pair as two INLINE swatches on a
+        -- Attach the accent + custom color pair as two INLINE swatches on a
         -- DualRow region, chaining off rgn._lastInline. Click the accent swatch
         -- to follow the theme accent; click the custom swatch to switch to a
-        -- custom colour (opens the picker).
+        -- custom color (opens the picker).
         -- The inactive swatch dims to 0.3; both are blocked + dimmed with the
         -- requirement tooltip while isDisabled() is true (mirrors _AttachInlineSwatch).
         -- followTip/followColor optionally replace the accent swatch's label and
         -- color source when the "follow" color is not the theme accent.
-        local function _AttachInlineAccentSwatches(rgn, useAccentKey, colorKey, defR, defG, defB, isDisabled, disabledTip, followTip, followColor)
-            local PP = EllesmereUI.PP
+        -- gradient: the row's gradient swatch entry, built left of the pair by the
+        -- caller; while it is on both dim and a click on either turns it off.
+        local function _AttachInlineAccentSwatches(rgn, useAccentKey, colorKey, defR, defG, defB, isDisabled, disabledTip, followTip, followColor, gradient)
+            local PP = EllesmereUI.PanelPP
 
-            -- Accent swatch (nearest the control): live theme accent.
+            -- Accent swatch (nearest the control, or the cog): live theme accent.
             local accentSwatch, updateAccent = EllesmereUI.BuildColorSwatch(
                 rgn, rgn:GetFrameLevel() + 5,
                 function()
@@ -452,7 +703,7 @@ initFrame:SetScript("OnEvent", function(self)
             PP.Point(accentSwatch, "RIGHT", rgn._lastInline or rgn._control or rgn, "LEFT", -8, 0)
             rgn._lastInline = accentSwatch
 
-            -- Custom-colour swatch (to the left of accent): the stored custom colour.
+            -- Custom-color swatch (to the left of accent): the stored custom color.
             local customSwatch, updateCustom = EllesmereUI.BuildColorSwatch(
                 rgn, rgn:GetFrameLevel() + 5,
                 function()
@@ -476,7 +727,7 @@ initFrame:SetScript("OnEvent", function(self)
             PP.Point(customSwatch, "RIGHT", rgn._lastInline or rgn._control or rgn, "LEFT", -8, 0)
             rgn._lastInline = customSwatch
 
-            -- Per-swatch hover tooltip (colour name when enabled) + disabled block.
+            -- Per-swatch hover tooltip (color name when enabled) + disabled block.
             local function AddBlock(sw, enterTip)
                 sw:HookScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(sw, enterTip) end)
                 sw:HookScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
@@ -494,17 +745,23 @@ initFrame:SetScript("OnEvent", function(self)
             AddBlock(accentSwatch, followTip or "Accent Color")
             AddBlock(customSwatch, "Custom Color")
 
+            local function AccentAlpha() return Cfg(useAccentKey) ~= false and 1 or 0.3 end
+            local function CustomAlpha() return Cfg(useAccentKey) ~= false and 0.3 or 1 end
+            if gradient then
+                AccentAlpha = EllesmereUI.GradientSibling(rgn, accentSwatch, { refreshAlpha = AccentAlpha }, gradient)
+                CustomAlpha = EllesmereUI.GradientSibling(rgn, customSwatch, { refreshAlpha = CustomAlpha }, gradient)
+            end
+
             local function UpdateState()
                 if updateAccent then updateAccent() end
                 if updateCustom then updateCustom() end
                 local disabled = isDisabled and isDisabled()
-                local useAccent = Cfg(useAccentKey) ~= false
                 if disabled then
                     accentSwatch:SetAlpha(0.15); accentSwatch._block:Show()
                     customSwatch:SetAlpha(0.15); customSwatch._block:Show()
                 else
-                    accentSwatch:SetAlpha(useAccent and 1 or 0.3); accentSwatch._block:Hide()
-                    customSwatch:SetAlpha(useAccent and 0.3 or 1); customSwatch._block:Hide()
+                    accentSwatch:SetAlpha(AccentAlpha()); accentSwatch._block:Hide()
+                    customSwatch:SetAlpha(CustomAlpha()); customSwatch._block:Hide()
                 end
             end
             EllesmereUI.RegisterWidgetRefresh(UpdateState)
@@ -546,8 +803,7 @@ initFrame:SetScript("OnEvent", function(self)
               setValue=function(v) Set("titleSize", v); Refresh() end })
         -- Regular-cog settings popup on Show Title: Show Dungeon Name (default on;
         -- when off the title shows only the +key level, not the dungeon name).
-        if not EllesmereUI._prebuilding then
-        EllesmereUI.BuildInlineCog(row._leftRegion, { icon = EllesmereUI.COGS_ICON, title = "Title", gap = 6, rows = {
+        EllesmereUI.BuildInlineCog(row._leftRegion, { title = "Title", gap = 6, rows = {
             { type="toggle", label="Show Dungeon Name",
               get=function() return Cfg("showDungeonName") ~= false end,
               set=function(v) Set("showDungeonName", v); Refresh() end },
@@ -564,7 +820,8 @@ initFrame:SetScript("OnEvent", function(self)
               get=function() return Cfg("keyLevelTimerSpacing") or 8 end,
               set=function(v) Set("keyLevelTimerSpacing", v); Refresh() end },
         }, disabled = function() return Cfg("enabled") == false or Cfg("showTitle") == false end, disabledTooltip = ModuleOr("Show Title") })
-        -- Inline accent + custom colour swatches on the Title Size slider.
+        if not EllesmereUI._prebuilding then
+        -- Inline accent + custom color swatches on the Title Size slider.
         _AttachInlineAccentSwatches(row._rightRegion, "titleUseAccent", "titleColor", 1, 1, 1,
             function() return Cfg("enabled") == false or Cfg("showTitle") == false end, "Show Title")
         end
@@ -583,17 +840,18 @@ initFrame:SetScript("OnEvent", function(self)
               order=titleAffixPositionOrder,
               getValue=function() return Cfg("titleAffixPosition") or "ABOVE_TIMER" end,
               setValue=function(v) Set("titleAffixPosition", v); Refresh(); EllesmereUI:RefreshPage() end })
-        -- Inline Affix Color swatch on Show Affix (swatch before cog), then Affix Size cog
-        if not EllesmereUI._prebuilding then
-        _AttachInlineSwatch(row._leftRegion, "affixTextColor", 1, 1, 1, nil,
-            function() return Cfg("enabled") == false or Cfg("showAffixes") == false end, "Show Affix")
-        EllesmereUI.BuildInlineCog(row._leftRegion, { icon = EllesmereUI.RESIZE_ICON, title = "Affix Size", gap = 6, rows = {
+        -- Inline Affix Size cog on Show Affix (cog before swatch), then the Affix Color swatch
+        EllesmereUI.BuildInlineCog(row._leftRegion, { title = "Affix Size", gap = 6, rows = {
             { type="slider", label="Size", min=6, max=20, step=1,
               get=function() return Cfg("affixSize") or 12 end,
               set=function(v) Set("affixSize", v); Refresh() end },
         }, disabled = function() return Cfg("enabled") == false or Cfg("showAffixes") == false end, disabledTooltip = ModuleOr("Show Affix") })
+        if not EllesmereUI._prebuilding then
+        _AttachInlineSwatch(row._leftRegion, "affixTextColor", 1, 1, 1, nil,
+            function() return Cfg("enabled") == false or Cfg("showAffixes") == false end, "Show Affix")
+        end
         -- Title/Affix Spacing cog on Position (now the right-side widget)
-        EllesmereUI.BuildInlineCog(row._rightRegion, { icon = EllesmereUI.RESIZE_ICON, title = "Title/Affix Spacing", gap = 6, rows = {
+        EllesmereUI.BuildInlineCog(row._rightRegion, { title = "Title/Affix Spacing", gap = 6, rows = {
             { type="slider", pixel=true, label="Death Gap", min=-10, max=30, step=1,
               disabled=function() return (Cfg("titleAffixPosition") or "ABOVE_TIMER") == "BELOW_TIMER" end,
               disabledTooltip="Above Timer",
@@ -610,7 +868,6 @@ initFrame:SetScript("OnEvent", function(self)
               get=function() return Cfg("titleAffixBarGap") or Cfg("titleAffixSandwichGap") or 6 end,
               set=function(v) Set("titleAffixBarGap", v); Refresh() end },
         }, disabled = function() return Cfg("enabled") == false end, disabledTooltip = "the module" })
-        end
         y = y - h
 
         _, h = W:SectionHeader(parent, "TIMER", y); y = y - h
@@ -651,6 +908,30 @@ initFrame:SetScript("OnEvent", function(self)
 
         _, h = W:SectionHeader(parent, "TIMER BAR", y); y = y - h
 
+        -- A bar fill's Gradient (the parent's gradient swatch) over the profile's
+        -- <prefix>GradientEnabled / Dir / Color: from the fill color to the
+        -- gradient's color over the drawn fill. pickerExtra: start, setStart,
+        -- startNote and the stops' chips; startKeys: the settings setStart and
+        -- the chips write (Cancel's snapshot).
+        local function _applyTimer() if _G._EMT_ApplyTimer then _G._EMT_ApplyTimer() end end
+        local function _FillGradient(prefix, pickerExtra, startKeys)
+            local onKey, dirKey, colorKey = prefix .. "GradientEnabled", prefix .. "GradientDir", prefix .. "GradientColor"
+            pickerExtra.snapshot = function()
+                local t = DB()
+                return t and EllesmereUI.KeySnapshot(t, _applyTimer, onKey, dirKey, colorKey, unpack(startKeys or {}))
+            end
+            return {
+                tooltip = "Gradient", hasAlpha = false,
+                getValue = function()
+                    local c = Cfg(colorKey)
+                    if c then return c.r or 0.20, c.g or 0.20, c.b or 0.80, 1 end
+                    return 0.20, 0.20, 0.80, 1
+                end,
+                setValue = function(r, g, b) Set(colorKey, { r = r, g = g, b = b }); _applyTimer() end,
+                gradientPicker = EllesmereUI.GradientPickerKeys(DB, onKey, dirKey, _applyTimer, pickerExtra),
+            }
+        end
+
         row, h = W:DualRow(parent, y,
             { type="toggle", text="Show Timer Bar",
               disabled=function() return Cfg("enabled") == false end,
@@ -665,19 +946,16 @@ initFrame:SetScript("OnEvent", function(self)
               disabledTooltip=ModuleOr("Show Timer Bar"),
               getValue=function() return Cfg("timerInBar") == true end,
               setValue=function(v) Set("timerInBar", v); Refresh(); EllesmereUI:RefreshPage() end })
-        if not EllesmereUI._prebuilding then
+        do
         -- These rows only affect the in-bar timer, so the cog also requires Move Timer Inside Bar.
-        EllesmereUI.BuildInlineCog(row._rightRegion, { icon = EllesmereUI.COGS_ICON, title = "In-Bar Timer", gap = 6, rows = {
+        EllesmereUI.BuildInlineCog(row._rightRegion, { title = "In-Bar Timer", gap = 6, rows = {
             { type="slider", label="In-Bar Height", min=8, max=40, step=1,
-              tooltip="Minimum height of the timer bar while the timer is inside it. The larger of this and Timer Bar Height is used.",
               get=function() return Cfg("barHeightExpanded") or 22 end,
               set=function(v) Set("barHeightExpanded", v); Refresh() end },
             { type="slider", label="Fill Opacity", min=0, max=1, step=0.05,
-              tooltip="Opacity of the bar fill while the timer is inside it.",
               get=function() return Cfg("barFillAlphaExpanded") or 0.85 end,
               set=function(v) Set("barFillAlphaExpanded", v); Refresh() end },
             { type="toggle", label="Left Text",
-              tooltip="Align the timer text to the left edge of the bar instead of centering it.",
               get=function() return Cfg("timerInBarLeftText") == true end,
               set=function(v) Set("timerInBarLeftText", v); Refresh() end },
         }, disabled = function() return Cfg("enabled") == false or Cfg("showTimerBar") == false or Cfg("timerInBar") ~= true end,
@@ -691,7 +969,7 @@ initFrame:SetScript("OnEvent", function(self)
 
         row, h = W:DualRow(parent, y,
             { type="slider", text="Timer Bar Height",
-              tooltip="Height of the timer bar. While the timer is inside the bar, In-Bar Height sets the minimum.",
+              tooltip="Inside the bar, In-Bar Height sets the minimum.",
               disabled=function() return Cfg("enabled") == false or Cfg("showTimerBar") == false end,
               disabledTooltip=ModuleOr("Show Timer Bar"),
               min=4, max=30, step=1, isPercent=false,
@@ -708,18 +986,44 @@ initFrame:SetScript("OnEvent", function(self)
               values=texValues,
               order=texOrder,
               getValue=function() return Cfg("barTexture") or "none" end,
-              setValue=function(v) Set("barTexture", v); Refresh() end })
+              setValue=function(v) local p = DB(); if p then ns.MTO_PickBarTexture(p, "barTexture", v) end; Refresh() end })
         -- Inline cog on Bar Texture: the bar's background texture
-        EllesmereUI.BuildInlineCog(row._rightRegion, { icon = EllesmereUI.COGS_ICON, title = "Bar Texture", gap = 6, rows = {
+        EllesmereUI.BuildInlineCog(row._rightRegion, { title = "Bar Texture", gap = 6, rows = {
             { type="dropdown", label="Background Texture",
               values=texValues, order=texOrder,
               get=function() return Cfg("barBgTexture") or "none" end,
               set=function(v) Set("barBgTexture", v); Refresh() end },
         }, disabled = function() return Cfg("enabled") == false or Cfg("showTimerBar") == false end, disabledTooltip = ModuleOr("Show Timer Bar") })
+        -- The timer bar's Gradient, left of the cog, from the color of the
+        -- threshold the timer is on. Threshold Colors beside it is the bar
+        -- without the gradient: it dims while the gradient is on, and a click
+        -- on it turns the gradient off (the colors themselves are set under
+        -- THRESHOLDS). The search finds the gradient under this row, so the list
+        -- is built outside the prebuild guard.
+        do
+            -- The bar's color at the start of a run, as the runtime picks it.
+            local function ThresholdRGB()
+                local key = "timerPlusThreeColor"
+                if Cfg("timerBarStyle") == "SEGMENTS" then key = "timerSegment1Color"
+                elseif Cfg("timerBarUseCustomColor") == true then key = "timerBarColor" end
+                local c = Cfg(key)
+                return c and c.r or 0.4, c and c.g or 1, c and c.b or 0.4, 1
+            end
+            EllesmereUI.BuildInlineSwatches(row._rightRegion, {
+                _FillGradient("timerBar", {
+                    start = ThresholdRGB,
+                    startNote = "The color of the threshold the timer is on, set under THRESHOLDS.",
+                }),
+                { tooltip = "Threshold Colors", hasAlpha = false,
+                  getValue = ThresholdRGB, setValue = function() end, onClick = function() end },
+            }, { size = 18,
+                 disabled = function() return Cfg("enabled") == false or Cfg("showTimerBar") == false end,
+                 disabledTooltip = ModuleOr("Show Timer Bar") })
+        end
         y = y - h
 
         -- Builds a threshold toggle config plus an attach() that hangs the inline
-        -- RESIZE cog (white text / size / x / y) and the colour swatch onto a given
+        -- RESIZE cog (white text / size / x / y) and the color swatch onto a given
         -- DualRow region, so two thresholds can share one dual row.
         local function _ThresholdWidget(label, barColorKey, showKey, sizeKey, offsetXKey, offsetYKey, whiteKey, defR, defG, defB, afterBarSet)
             local function IsTimerTextShown()
@@ -730,19 +1034,15 @@ initFrame:SetScript("OnEvent", function(self)
             end
 
             local cfg = { type="toggle", text="Show " .. label .. " Timer Text",
-                  tooltip="Show Timer Text",
                   disabled=function() return Cfg("enabled") == false end,
                   disabledTooltip="the module",
                   getValue=IsTimerTextShown,
                   setValue=function(v) Set(showKey, v); Refresh() end }
 
             local function attach(rgn)
-                -- Inline colour swatch (the +N threshold / segment colour) first so it
-                -- sits adjacent to the control, before the cog (swatch-before-cog rule).
-                _AttachInlineSwatch(rgn, barColorKey, defR, defG, defB, afterBarSet,
-                    function() return Cfg("enabled") == false end, "the module")
-                -- Inline RESIZE cog (white text / size / x / y) on the toggle
-                EllesmereUI.BuildInlineCog(rgn, { icon = EllesmereUI.RESIZE_ICON, title = label .. " Timer Text", gap = 6, rows = {
+                -- Inline RESIZE cog (white text / size / x / y) on the toggle first so it
+                -- sits adjacent to the control, before the swatch (cog-before-swatch rule).
+                EllesmereUI.BuildInlineCog(rgn, { title = label .. " Timer Text", gap = 6, rows = {
                     { type="toggle", label="White Text",
                       get=function() return Cfg(whiteKey) == true end,
                       set=function(v) Set(whiteKey, v); Refresh() end },
@@ -757,6 +1057,9 @@ initFrame:SetScript("OnEvent", function(self)
                       set=function(v) Set(offsetYKey, v); Refresh() end },
                 }, disabled = function() return Cfg("enabled") == false or not IsTimerTextShown() end,
                    disabledTooltip = ModuleOr(cfg.text) })
+                -- Inline color swatch (the +N threshold / segment color), left of the cog
+                _AttachInlineSwatch(rgn, barColorKey, defR, defG, defB, afterBarSet,
+                    function() return Cfg("enabled") == false end, "the module")
             end
 
             return cfg, attach
@@ -770,7 +1073,7 @@ initFrame:SetScript("OnEvent", function(self)
             function(r, g, b) Set("timerPlusTwoColor", { r = r, g = g, b = b }) end)
         local p1cfg, p1attach = _ThresholdWidget("+1 Threshold", "timerSegment3Color", "showThreshRemaining", "thresholdPlusOneSize", "thresholdPlusOneTextOffsetX", "thresholdPlusOneTextOffsetY", "thresholdPlusOneTextWhite", 0.69, 0.35, 0.8)
 
-        -- Row 1: Ticks / Gaps (style + inline Tick Color swatch + cog) | +3 Threshold
+        -- Row 1: Ticks / Gaps (style + inline cog + Tick Color swatch) | +3 Threshold
         row, h = W:DualRow(parent, y,
             { type="dropdown", text="Ticks / Gaps",
               disabled=function() return Cfg("enabled") == false or Cfg("showTimerBar") == false end,
@@ -780,12 +1083,9 @@ initFrame:SetScript("OnEvent", function(self)
               getValue=function() return Cfg("timerBarStyle") or "TICKS" end,
               setValue=function(v) Set("timerBarStyle", v); Refresh(); EllesmereUI:RefreshPage() end },
             p3cfg)
-        -- Inline Tick Color swatch (TICKS style only) first so it sits adjacent to
-        -- the control, before the cog (swatch-before-cog rule).
-        if not EllesmereUI._prebuilding then
-        _AttachInlineSwatch(row._leftRegion, "timerTickColor", 1, 1, 1, nil,
-            function() return Cfg("enabled") == false or Cfg("showTimerBar") == false or (Cfg("timerBarStyle") or "TICKS") ~= "TICKS" end, "Ticks")
-        EllesmereUI.BuildInlineCog(row._leftRegion, { icon = EllesmereUI.COGS_ICON, title = "Ticks / Gaps", gap = 6, rows = {
+        -- Inline cog first so it sits adjacent to the control, then the Tick Color
+        -- swatch (TICKS style only) left of it (cog-before-swatch rule).
+        EllesmereUI.BuildInlineCog(row._leftRegion, { title = "Ticks / Gaps", gap = 6, rows = {
             { type="slider", label="Tick Opacity", min=0, max=1, step=0.05,
               disabled=function() return (Cfg("timerBarStyle") or "TICKS") ~= "TICKS" end,
               disabledTooltip="Ticks",
@@ -797,6 +1097,9 @@ initFrame:SetScript("OnEvent", function(self)
               get=function() return Cfg("timerBarSegmentGap") or 2 end,
               set=function(v) Set("timerBarSegmentGap", v); Refresh() end },
         }, disabled = function() return Cfg("enabled") == false or Cfg("showTimerBar") == false end, disabledTooltip = ModuleOr("Show Timer Bar") })
+        if not EllesmereUI._prebuilding then
+        _AttachInlineSwatch(row._leftRegion, "timerTickColor", 1, 1, 1, nil,
+            function() return Cfg("enabled") == false or Cfg("showTimerBar") == false or (Cfg("timerBarStyle") or "TICKS") ~= "TICKS" end, "Ticks")
         p3attach(row._rightRegion)
         end
         y = y - h
@@ -839,15 +1142,14 @@ initFrame:SetScript("OnEvent", function(self)
               getValue=function() return Cfg("enemyForcesTextFormat") or "PERCENT" end,
               setValue=function(v) Set("enemyForcesTextFormat", v); Refresh() end },
             { type="dropdown", text="Percent Position",
-              tooltip="Where the enemy forces percentage is shown: in the label text, in the bar or beside it.",
               disabled=_forcesOff,
               disabledTooltip=ModuleOr("Show Enemy Forces"),
               values={ LABEL = "In Label Text", BAR = "In Bar", BESIDE = "Beside Bar" },
               order={ "LABEL", "BAR", "BESIDE" },
               getValue=function() return Cfg("enemyForcesPctPos") or "LABEL" end,
               setValue=function(v) Set("enemyForcesPctPos", v); Refresh() end })
-        if not EllesmereUI._prebuilding then
-        EllesmereUI.BuildInlineCog(row._leftRegion, { icon = EllesmereUI.RESIZE_ICON, title = "Enemy Forces Text", gap = 6, rows = {
+        do
+        EllesmereUI.BuildInlineCog(row._leftRegion, { title = "Enemy Forces Text", gap = 6, rows = {
             { type="toggle", label="Hide Label",
               get=function() return Cfg("hideEnemyForcesLabel") == true end,
               set=function(v) Set("hideEnemyForcesLabel", v); Refresh() end },
@@ -873,27 +1175,20 @@ initFrame:SetScript("OnEvent", function(self)
               getValue=function() return Cfg("enemyForcesPos") or "BOTTOM" end,
               setValue=function(v) Set("enemyForcesPos", v); Refresh() end },
             { type="dropdown", text="Forces Bar Texture",
-              tooltip="Texture of the enemy forces bar. The swatches next to it set the Enemy Bar Color (theme accent or a custom color).",
               disabled=_forcesOff,
               disabledTooltip=ModuleOr("Show Enemy Forces"),
               values=texValues,
               order=texOrder,
               getValue=function() return Cfg("enemyBarTexture") or "none" end,
-              setValue=function(v) Set("enemyBarTexture", v); Refresh() end })
-        if not EllesmereUI._prebuilding then
-        -- Fill colour (accent or custom) as inline swatches, then the background texture cog.
-        _AttachInlineAccentSwatches(row._rightRegion, "enemyBarUseAccent", "enemyBarColor", 0.35, 0.55, 0.8,
-            _forcesOff, ModuleOr("Show Enemy Forces"))
-        EllesmereUI.BuildInlineCog(row._rightRegion, { icon = EllesmereUI.COGS_ICON, title = "Bar Texture", gap = 6, rows = {
+              setValue=function(v) local p = DB(); if p then ns.MTO_PickBarTexture(p, "enemyBarTexture", v) end; Refresh() end })
+        -- The background texture cog, then the fill color (accent or custom) as inline swatches.
+        EllesmereUI.BuildInlineCog(row._rightRegion, { title = "Bar Texture", gap = 6, rows = {
             { type="dropdown", label="Background Texture",
               values=texValues, order=texOrder,
               get=function() return Cfg("enemyBarBgTexture") or "none" end,
               set=function(v) Set("enemyBarBgTexture", v); Refresh() end },
         }, disabled = _forcesOff, disabledTooltip = ModuleOr("Show Enemy Forces") })
-        end
-        y = y - h
-
-        -- The pull bar's default color is the forces fill color (accent or custom).
+        -- The forces fill color (accent or custom); the pull bar's default color too.
         local function _enemyBarColor()
             if Cfg("enemyBarUseAccent") ~= false then
                 return EllesmereUI.ResolveActiveAccent()
@@ -902,6 +1197,43 @@ initFrame:SetScript("OnEvent", function(self)
             if c then return c.r or 0.35, c.g or 0.55, c.b or 0.8 end
             return 0.35, 0.55, 0.8
         end
+        -- The forces fill's Gradient, left of the accent and custom swatches:
+        -- from the fill color (its Start; a pick there is the custom color) to
+        -- its own color. The search finds it under this row, so it is built
+        -- outside the prebuild guard. Both stops take an Accent chip: Start's
+        -- selects the row's Accent swatch (enemyBarUseAccent), End's is
+        -- enemyBarGradientEndMode (unset = the picked end color).
+        local enemyGradient = _FillGradient("enemyBar", {
+            start = function() local r, g, b = _enemyBarColor(); return r, g, b, 1 end,
+            setStart = function(r, g, b)
+                Set("enemyBarColor", { r = r, g = g, b = b }); Set("enemyBarUseAccent", false); _applyTimer()
+            end,
+            startNote = function()
+                if Cfg("enemyBarUseAccent") ~= false then
+                    return "The bar's color. Picking a color switches it to Custom Color."
+                end
+            end,
+            startModes = {
+                { id = "accent", label = "Accent", follows = "Follows the accent color",
+                  on = function() return Cfg("enemyBarUseAccent") ~= false end,
+                  set = function() Set("enemyBarUseAccent", true); _applyTimer() end,
+                  color = function() local r, g, b = EllesmereUI.ResolveActiveAccent(); return r, g, b, 1 end },
+            },
+            startCustom = function()
+                local c = Cfg("enemyBarColor")
+                if c then return c.r or 0.35, c.g or 0.55, c.b or 0.8, 1 end
+                return 0.35, 0.55, 0.8, 1
+            end,
+            endModes = (EllesmereUI.GradientEndModes(DB, "enemyBarGradientEndMode", _applyTimer, { "accent" })),
+        }, { "enemyBarColor", "enemyBarUseAccent", "enemyBarGradientEndMode" })
+        if not EllesmereUI._prebuilding then
+        _AttachInlineAccentSwatches(row._rightRegion, "enemyBarUseAccent", "enemyBarColor", 0.35, 0.55, 0.8,
+            _forcesOff, ModuleOr("Show Enemy Forces"), nil, nil, enemyGradient)
+        end
+        EllesmereUI.BuildInlineSwatches(row._rightRegion, { enemyGradient },
+            { size = 18, disabled = _forcesOff, disabledTooltip = ModuleOr("Show Enemy Forces") })
+        y = y - h
+
         local function _pullBarOff()
             return _forcesOff() or Cfg("showPullBar") ~= true
         end
@@ -915,13 +1247,13 @@ initFrame:SetScript("OnEvent", function(self)
             { type="toggle", text="Show Current Pull in Bar",
               disabled=_forcesOff,
               disabledTooltip=ModuleOr("Show Enemy Forces"),
-              tooltip="Previews the forces of every enemy in combat with a visible nameplate on the enemy forces bar.",
+              tooltip="Previews the forces of enemies you are fighting.",
               getValue=function() return Cfg("showPullBar") == true end,
               setValue=function(v) Set("showPullBar", v); Refresh(); EllesmereUI:RefreshPage() end },
             { type="slider", text="Current Pull Color", min=0, max=100, step=5, isPercent=false, trackWidth=130,
               disabled=_pullBarOff,
               disabledTooltip=_pullBarReq,
-              tooltip="Opacity of the current pull on the enemy forces bar.",
+              tooltip="Sets the opacity of the current pull.",
               -- Stored 0..1 internally; displayed 0..100 to the user.
               getValue=function() return (Cfg("pullBarAlpha") or 0.35) * 100 end,
               setValue=function(v) Set("pullBarAlpha", v / 100); Refresh() end })
@@ -946,8 +1278,8 @@ initFrame:SetScript("OnEvent", function(self)
               min=8, max=20, step=1, isPercent=false,
               getValue=function() return Cfg("objectivesSize") or 12 end,
               setValue=function(v) Set("objectivesSize", v); Refresh() end })
-        if not EllesmereUI._prebuilding then
-        EllesmereUI.BuildInlineCog(row._leftRegion, { icon = EllesmereUI.RESIZE_ICON, title = "Boss Position", gap = 6, rows = {
+        do
+        EllesmereUI.BuildInlineCog(row._leftRegion, { title = "Boss Position", gap = 6, rows = {
             { type="slider", label="Boss X", min=-80, max=80, step=1,
               get=function() return Cfg("objectiveTextOffsetX") or 0 end,
               set=function(v) Set("objectiveTextOffsetX", v); Refresh() end },
@@ -967,7 +1299,6 @@ initFrame:SetScript("OnEvent", function(self)
               getValue=function() return Cfg("showObjectiveTimes") ~= false end,
               setValue=function(v) Set("showObjectiveTimes", v); Refresh() end },
             { type="dropdown", text="Time Position",
-              tooltip="Which side of each boss objective shows its split times and Split Compare text.",
               disabled=function()
                   return Cfg("enabled") == false or Cfg("showObjectives") == false
                       or (Cfg("showObjectiveTimes") == false and (Cfg("objectiveCompareMode") or "NONE") == "NONE")
@@ -999,16 +1330,16 @@ initFrame:SetScript("OnEvent", function(self)
               setValue=function(v) Set("objectiveCompareMode", v); Refresh() end })
         -- Split Compare cog: strict scoping (only meaningful for the level scopes,
         -- since Per Dungeon is the fallback it removes) and the upcoming-split target.
-        if not EllesmereUI._prebuilding then
-        EllesmereUI.BuildInlineCog(row._rightRegion, { icon = EllesmereUI.COGS_ICON, title = "Split Compare", gap = 6, rows = {
+        do
+        EllesmereUI.BuildInlineCog(row._rightRegion, { title = "Split Compare", gap = 6, rows = {
             { type="toggle", label="Always Show Split Times",
-              tooltip="Shows your best split on upcoming bosses instead of only killed ones.",
+              tooltip="Also shows your best split on upcoming bosses.",
               disabled=function() return (Cfg("objectiveCompareMode") or "NONE") == "NONE" end,
               disabledTooltip="This option requires a Split Compare mode",
               get=function() return Cfg("showUpcomingSplitTargets") == true end,
               set=function(v) Set("showUpcomingSplitTargets", v); Refresh() end },
             { type="toggle", label="Strict Comparison Mode",
-              tooltip="Compare only against splits from the same key level (off: new key levels compare against your dungeon best).",
+              tooltip="Only compares against splits from the same key level.",
               disabled=function()
                   local mode = Cfg("objectiveCompareMode") or "NONE"
                   return mode ~= "LEVEL" and mode ~= "LEVEL_AFFIX"
@@ -1017,7 +1348,7 @@ initFrame:SetScript("OnEvent", function(self)
               get=function() return Cfg("objectiveCompareStrict") == true end,
               set=function(v) Set("objectiveCompareStrict", v); Refresh() end },
             { type="toggle", label="Fastest Run Splits",
-              tooltip="Compare against the splits of your fastest completed run instead of your best individual splits.",
+              tooltip="Compares against your fastest run, not your best splits.",
               disabled=function() return (Cfg("objectiveCompareMode") or "NONE") == "NONE" end,
               disabledTooltip="This option requires a Split Compare mode",
               get=function() return Cfg("showFastestRunSplits") == true end,
@@ -1046,29 +1377,50 @@ initFrame:SetScript("OnEvent", function(self)
         local t = TFB()
         return t and t[which]
     end
+    -- The runtime restyles first, the header sample paints second.
     local function TSBRefresh()
         if ns.TSB_Refresh then ns.TSB_Refresh() end
+        PvRepaint(tsbPv)
     end
     local function TFBRefresh()
         if ns.TFB_Refresh then ns.TFB_Refresh() end
+        PvRepaint(tfbPv)
     end
+
+    -- Where to Show labels, keyed by the content keys of ns.MTWhere: one
+    -- table for every Where to Show list of the module (Targeted Spell Bars,
+    -- Kick Tracker).
+    local WHERE_LABELS = {
+        open_world        = "Open World",
+        raid_mythic       = "Mythic Raid",
+        raid_heroic       = "Heroic Raid",
+        raid_normal_lfr   = "Normal/LFR Raid",
+        dungeon_mythic    = "Mythic Dungeons",
+        dungeon_nonmythic = "Non-Mythic Dungeons",
+        timewalking       = "Timewalking",
+        delve             = "Delve",
+        lair              = "Lair",
+        scenario          = "Scenario",
+        arena             = "Arena",
+        battleground      = "Battlegrounds",
+        in_combat         = "In Combat",
+        out_of_combat     = "Out of Combat",
+    }
+    ns._MT_WHERE_LABELS = WHERE_LABELS
+    -- The bar texture dropdown data, for the Kick Tracker page (its own file).
+    ns._MT_BuildBarTexDropdown = BuildBarTexDropdown
 
     -- Where to Show: same content-type list and multi-select checkbox
     -- dropdown (EllesmereUI.BuildVisOptsCBDropdown) as AuraBuffReminders.
-    local TSB_WHERE_ITEMS = {
-        { key="open_world",        label="Open World" },
-        { key="raid_mythic",       label="Mythic Raid" },
-        { key="raid_heroic",       label="Heroic Raid" },
-        { key="raid_normal_lfr",   label="Normal/LFR Raid" },
-        { key="dungeon_mythic",    label="Mythic Dungeons" },
-        { key="dungeon_nonmythic", label="Non-Mythic Dungeons" },
-        { key="timewalking",       label="Timewalking" },
-        { key="delve",             label="Delve" },
-        { key="lair",              label="Lair" },
-        { key="scenario",          label="Scenario" },
-        { key="in_combat",         label="In Combat" },
-        { key="out_of_combat",     label="Out of Combat" },
-    }
+    local TSB_WHERE_ITEMS = {}
+    do
+        local keys = { "open_world", "raid_mythic", "raid_heroic", "raid_normal_lfr",
+            "dungeon_mythic", "dungeon_nonmythic", "timewalking", "delve", "lair",
+            "scenario", "in_combat", "out_of_combat" }
+        for i = 1, #keys do
+            TSB_WHERE_ITEMS[i] = { key = keys[i], label = WHERE_LABELS[keys[i]] }
+        end
+    end
     local function TSBWhere()
         local c = TSB(); if not c then return nil end
         c.whereToShow = c.whereToShow or {}
@@ -1086,48 +1438,30 @@ initFrame:SetScript("OnEvent", function(self)
         TSBRefresh()
     end
 
-    -- Auto-disable the cast-bar previews when the options window closes so
-    -- sample bars never linger (same contract as the timer preview).
-    local function _installCastPreviewAutoOff()
-        local mf = _G.EllesmereUIFrame
-        if not mf or mf._eMTCastPreviewHook then return end
-        mf._eMTCastPreviewHook = true
-        mf:HookScript("OnHide", function()
-            if ns.TSB_IsPreview and ns.TSB_IsPreview() then ns.TSB_SetPreview(false) end
-            if ns.TFB_IsPreview then
-                if ns.TFB_IsPreview("target") then ns.TFB_SetPreview("target", false) end
-                if ns.TFB_IsPreview("focus") then ns.TFB_SetPreview("focus", false) end
-            end
-        end)
-    end
-
-    -- Inline preview eyeball on a DualRow region.
-    local function MakeEye(rgn, isOnFn, toggleFn)
-        local EYE_VISIBLE   = EllesmereUI.EYE_VISIBLE_ICON
-        local EYE_INVISIBLE = EllesmereUI.EYE_INVISIBLE_ICON
-        local btn = CreateFrame("Button", nil, rgn)
-        btn:SetSize(26, 26)
-        btn:SetPoint("RIGHT", rgn._lastInline or rgn._control, "LEFT", -8, 0)
-        rgn._lastInline = btn
-        btn:SetFrameLevel(rgn:GetFrameLevel() + 5)
-        btn:SetAlpha(0.4)
-        local tex = btn:CreateTexture(nil, "OVERLAY")
-        tex:SetAllPoints()
-        tex:SetTexture(isOnFn() and EYE_INVISIBLE or EYE_VISIBLE)
-        btn:SetScript("OnClick", function()
-            toggleFn(not isOnFn())
-            tex:SetTexture(isOnFn() and EYE_INVISIBLE or EYE_VISIBLE)
-        end)
-        btn:SetScript("OnEnter", function(s)
-            s:SetAlpha(0.7)
-            EllesmereUI.ShowWidgetTooltip(s, isOnFn() and "Hide the preview" or "Preview the bars at their position")
-        end)
-        btn:SetScript("OnLeave", function(s)
-            s:SetAlpha(0.4)
-            EllesmereUI.HideWidgetTooltip()
-        end)
-        return btn
-    end
+    -- The cast bar pages' header previews: the Cast Bars group's plain sample
+    -- row, and the Target and Focus cast bars side by side. A column whose
+    -- runtime export is missing hides instead of erroring. Each painter returns
+    -- two values, so the guard is a statement: an `and` chain would keep only
+    -- the width.
+    local tsbBuilder = PvBuilder(tsbPv, {
+        { title = "Cast Bars",
+          on = function() local c = TSB(); return c and c.enabled == true end,
+          paint = function(host)
+              if ns.TSB_PaintSample then return ns.TSB_PaintSample(host) end
+          end },
+    })
+    local tfbBuilder = PvBuilder(tfbPv, {
+        { title = "Target Cast Bar",
+          on = function() local c = TFBBar("target"); return c and c.enabled == true end,
+          paint = function(host)
+              if ns.TFB_PaintSample then return ns.TFB_PaintSample(host, "target") end
+          end },
+        { title = "Focus Cast Bar",
+          on = function() local c = TFBBar("focus"); return c and c.enabled == true end,
+          paint = function(host)
+              if ns.TFB_PaintSample then return ns.TFB_PaintSample(host, "focus") end
+          end },
+    })
 
     ---------------------------------------------------------------------------
     --  Targeted Spell Bars page
@@ -1145,7 +1479,7 @@ initFrame:SetScript("OnEvent", function(self)
             host = "engine",
             caps = { mode = true, params = true, bg = true },
             defaultColor = { r = 1, g = 0.2, b = 0.2 },
-            disabled = TsbOff, disabledTooltip = "Enable Targeted Spell Bars",
+            disabled = TsbOff, disabledTooltip = "Enable Cast Bars",
             isOff = function() local c = TSB(); return not (c and c.importantGlow == true) end,
             onChange = TSBRefresh,
             get = function(f)
@@ -1173,13 +1507,11 @@ initFrame:SetScript("OnEvent", function(self)
     end
 
     local function BuildTSBPage(pageName, parent, yOffset)
-        _installCastPreviewAutoOff()
-
         local W = EllesmereUI.Widgets
         local y = yOffset
         local _, row, h
 
-        if EllesmereUI.ClearContentHeader then EllesmereUI:ClearContentHeader() end
+        EllesmereUI:SetContentHeader(tsbBuilder)
         parent._showRowDivider = true
 
         local function On()
@@ -1187,13 +1519,15 @@ initFrame:SetScript("OnEvent", function(self)
             return c and c.enabled == true
         end
         local function Off() return not On() end
-        local REQ = "Enable Targeted Spell Bars"
+        local REQ = "Enable Cast Bars"
 
-        _, h = W:SectionHeader(parent, "TARGETED SPELL BARS", y); y = y - h
+        local hdr
+        hdr, h = W:SectionHeader(parent, "CAST BARS", y); y = y - h
+        EllesmereUI.BuildSectionUnlockJump(hdr, { key = "EMT_TargetedSpellBars", disabled = Off, disabledTooltip = REQ })
 
         row, h = W:DualRow(parent, y,
-            { type="toggle", text="Enable Targeted Spell Bars",
-              tooltip="Show one plain cast bar per enemy nameplate that is casting, gathered into a single movable group with the spell name, its target, and the cast timer.",
+            { type="toggle", text="Enable Cast Bars",
+              tooltip="Shows a cast bar for each casting enemy in one movable group.",
               getValue=On,
               setValue=function(v)
                   local c = TSB(); if not c then return end
@@ -1202,51 +1536,24 @@ initFrame:SetScript("OnEvent", function(self)
               end },
             { type="dropdown", text="Where to Show",
               disabled=Off, disabledTooltip=REQ,
-              tooltip="Limit the bars to the selected content and combat states; nothing selected shows them everywhere.",
               values={ _placeholder="..." }, order={ "_placeholder" },
               getValue=function() return "_placeholder" end, setValue=function() end });  y = y - h
         if not EllesmereUI._prebuilding then
-            MakeEye(row._leftRegion,
-                function() return ns.TSB_IsPreview and ns.TSB_IsPreview() or false end,
-                function(v)
-                    if Off() then return end
-                    if ns.TSB_SetPreview then ns.TSB_SetPreview(v) end
-                end)
-
             local rrgn = row._rightRegion
             if rrgn._control then rrgn._control:Hide() end
             local whereDD, whereRefresh = EllesmereUI.BuildVisOptsCBDropdown(
                 rrgn, 220, rrgn:GetFrameLevel() + 2, TSB_WHERE_ITEMS,
-                TSBWhereGet, TSBWhereSet)
-            EllesmereUI.PP.Point(whereDD, "RIGHT", rrgn, "RIGHT", -20, 0)
+                TSBWhereGet, TSBWhereSet,
+                nil, nil, nil, nil, nil, { disabled = Off, disabledTooltip = REQ, emptyLabel = "All" })
+            EllesmereUI.PanelPP.Point(whereDD, "RIGHT", rrgn, "RIGHT", -20, 0)
             rrgn._control = whereDD
             rrgn._lastInline = nil
-            -- Disabled while the feature is off: blocking overlay eats the
-            -- click and shows the requirement, dropdown dims.
-            local whereBlock = CreateFrame("Frame", nil, whereDD)
-            whereBlock:SetAllPoints()
-            whereBlock:SetFrameLevel(whereDD:GetFrameLevel() + 10)
-            whereBlock:EnableMouse(true)
-            whereBlock:SetScript("OnEnter", function()
-                EllesmereUI.ShowWidgetTooltip(whereDD, EllesmereUI.DisabledTooltip(REQ))
-            end)
-            whereBlock:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-            local function SyncWhereDisabled()
-                local off = Off()
-                whereDD:SetAlpha(off and 0.3 or 1)
-                whereBlock:SetShown(off)
-            end
-            SyncWhereDisabled()
-            EllesmereUI.RegisterWidgetRefresh(function()
-                whereRefresh()
-                SyncWhereDisabled()
-            end)
+            EllesmereUI.RegisterWidgetRefresh(whereRefresh)
         end
 
         _, h = W:DualRow(parent, y,
             { type="dropdown", text="Grow Direction",
               disabled=Off, disabledTooltip=REQ,
-              tooltip="Which way new bars stack as more enemies start casting.",
               values={ DOWN="Down", UP="Up" }, order={ "DOWN", "UP" },
               getValue=function()
                   local c = TSB()
@@ -1276,19 +1583,52 @@ initFrame:SetScript("OnEvent", function(self)
         _, h = W:DualRow(parent, y,
             { type="slider", text="Max Bars", min=1, max=10, step=1,
               disabled=Off, disabledTooltip=REQ,
-              tooltip="The most cast bars shown at once. Extra casters take a bar as soon as one frees up.",
               getValue=function() local c = TSB(); return (c and c.maxBars) or 5 end,
               setValue=function(v) local c = TSB(); if c then c.maxBars = v; TSBRefresh() end end },
             { type="dropdown", text="Bar Texture",
               disabled=Off, disabledTooltip=REQ,
               values=texValues, order=texOrder,
               getValue=function() local c = TSB(); return (c and c.texture) or "none" end,
-              setValue=function(v) local c = TSB(); if c then c.texture = v; TSBRefresh() end end });  y = y - h
+              setValue=function(v) local c = TSB(); if c then ns.MTO_PickBarTexture(c, "texture", v); TSBRefresh() end end });  y = y - h
 
-        _, h = W:DualRow(parent, y,
+        row, h = W:DualRow(parent, y,
             { type="multiSwatch", text="Background Color",
               disabled=Off, disabledTooltip=REQ,
               swatches = {
+                -- The background's Gradient (the parent's gradient swatch): from
+                -- the background color (its Start) to its own color, each stop at
+                -- its own opacity (the end's starts at the background's).
+                { tooltip = "Gradient", hasAlpha = true,
+                  getValue = function()
+                      local c = TSB()
+                      local col, bg = c and c.bgGradientColor, c and c.bgColor
+                      local a = (col and col.a) or (bg and bg.a) or 0.45
+                      if col then return col.r or 0.20, col.g or 0.20, col.b or 0.80, a end
+                      return 0.20, 0.20, 0.80, a
+                  end,
+                  setValue = function(r, g, b, a)
+                      local c = TSB(); if not c then return end
+                      c.bgGradientColor = { r = r, g = g, b = b, a = a }
+                      TSBRefresh()
+                  end,
+                  gradientPicker = EllesmereUI.GradientPickerKeys(TSB, "bgGradientEnabled", "bgGradientDir", TSBRefresh, {
+                      start = function()
+                          local c = TSB()
+                          local col = c and c.bgColor
+                          return (col and col.r) or 0, (col and col.g) or 0, (col and col.b) or 0, (col and col.a) or 0.45
+                      end,
+                      setStart = function(r, g, b, a)
+                          local c = TSB(); if not c then return end
+                          c.bgColor = { r = r, g = g, b = b, a = a }
+                          TSBRefresh()
+                      end,
+                      startHasAlpha = true,
+                      snapshot = function()
+                          local c = TSB()
+                          return c and EllesmereUI.KeySnapshot(c, TSBRefresh, "bgGradientEnabled", "bgGradientDir",
+                              "bgGradientColor", "bgColor")
+                      end,
+                  }) },
                 { tooltip = "Background Color", hasAlpha = true,
                   getValue = function()
                       local c = TSB()
@@ -1309,7 +1649,16 @@ initFrame:SetScript("OnEvent", function(self)
                   if v == nil then v = 1 end
                   return v
               end,
-              setValue=function(v) local c = TSB(); if c then c.borderSize = v; TSBRefresh() end end });  y = y - h
+              setValue=function(v) local c = TSB(); if c then ns.MTO_PickTsbBorderSize(c, v); TSBRefresh() end end });  y = y - h
+        -- Corner Radius of every cast bar (cornerRadius, unset = square; 0 clears
+        -- the key): the live bars, the Unlock Mode samples and the header sample.
+        EllesmereUI.BuildInlineCog(row._rightRegion, EllesmereUI.AuraRadiusCogCfg(nil,
+            function() local c = TSB(); return (c and c.cornerRadius) or 0 end,
+            function(v)
+                local c = TSB(); if not c then return end
+                ns.MTO_PickCastRadius(c, v)
+                TSBRefresh()
+            end, Off, REQ, "enabled"))
 
         row, h = W:DualRow(parent, y,
             { type="toggle", text="Show Icon",
@@ -1320,16 +1669,14 @@ initFrame:SetScript("OnEvent", function(self)
               disabled=Off, disabledTooltip=REQ,
               getValue=function() local c = TSB(); return not c or c.showSpellName ~= false end,
               setValue=function(v) local c = TSB(); if c then c.showSpellName = v and true or false; TSBRefresh() end end });  y = y - h
-        if not EllesmereUI._prebuilding then
+        do
             EllesmereUI.BuildInlineCog(row._leftRegion, { tip = "Spell Icon Settings",
                 title = "Spell Icon Settings",
                 rows = {
                     { type="toggle", label="Icon on Right",
-                      tooltip = "Attach the spell icon to the right of the cast bar instead of the left.",
                       get=function() local c = TSB(); return c and c.iconOnRight end,
                       set=function(v) local c = TSB(); if c then c.iconOnRight = v; TSBRefresh() end end },
                     { type="toggle", label="Show Icon Divider",
-                      tooltip = "Draw a 1px divider between the spell icon and the cast bar, matching the border color.",
                       get=function() local c = TSB(); return c and c.showIconDivider end,
                       set=function(v) local c = TSB(); if c then c.showIconDivider = v; TSBRefresh() end end },
                 },
@@ -1357,10 +1704,9 @@ initFrame:SetScript("OnEvent", function(self)
               setValue=function(v) local c = TSB(); if c then c.showTimer = v and true or false; TSBRefresh() end end },
             { type="toggle", text="Show Spell Target",
               disabled=Off, disabledTooltip=REQ,
-              tooltip="Show who each spell is being cast on, exactly like the nameplate cast bars.",
               getValue=function() local c = TSB(); return not c or c.showTarget ~= false end,
               setValue=function(v) local c = TSB(); if c then c.showTarget = v and true or false; TSBRefresh() end end });  y = y - h
-        if not EllesmereUI._prebuilding then
+        do
             EllesmereUI.BuildInlineCog(row._leftRegion, { tip = "Cast Timer Settings",
                 title = "Cast Timer",
                 rows = {
@@ -1417,8 +1763,8 @@ initFrame:SetScript("OnEvent", function(self)
 
         -- Row: Cast Colors (always-on kick-ready/uninterruptible tints, no
         -- off switch; 4 swatches + cog for the separate opt-in Important
-        -- Cast tint) | Important Cast Glow (dropdown-as-enable + inline
-        -- glow-color swatch + cog, same layout as the Nameplates module).
+        -- Cast tint) | Important Cast Glow (dropdown-as-enable + inline cog
+        -- + glow-color swatches, same layout as the Nameplates module).
         row, h = W:DualRow(parent, y,
             { type="multiSwatch", text="Cast Colors",
               disabled=Off, disabledTooltip=REQ,
@@ -1473,12 +1819,12 @@ initFrame:SetScript("OnEvent", function(self)
             GO.DropdownSpec(mtDesc, "Important Cast Glow",
                 "Glow the bar when the enemy casts a spell Blizzard flags as important."));  y = y - h
 
-        if not EllesmereUI._prebuilding then
+        do
             EllesmereUI.BuildInlineCog(row._leftRegion, { tip = "Important Cast Color",
                 title = "Important Cast Color",
                 rows = {
                     { type="toggle", label="Important Cast Color",
-                      tooltip="Tint the bar with the Important colour when the enemy casts a spell the game flags as important.",
+                      tooltip="Tints the bar for spells the game flags as important.",
                       get=function() local c = TSB(); return c and c.importantEnabled == true end,
                       set=function(v)
                           local c = TSB(); if not c then return end
@@ -1487,15 +1833,14 @@ initFrame:SetScript("OnEvent", function(self)
                       end },
                 },
             })
-
-            GO.AttachInline(row._rightRegion, mtDesc)
         end
+        GO.AttachInline(row._rightRegion, mtDesc)
 
         -- Row: Fade Out of Interrupt Range | Show Raid Target Marker.
         row, h = W:DualRow(parent, y,
             { type="toggle", text="Fade Out of Interrupt Range",
               disabled=Off, disabledTooltip=REQ,
-              tooltip="Fade a bar when the enemy is beyond your active interrupt spell's range. Has no effect for specs without an interrupt.",
+              tooltip="Does nothing for specs without an interrupt.",
               getValue=function() local c = TSB(); return c and c.oorEnabled == true end,
               setValue=function(v)
                   local c = TSB(); if not c then return end
@@ -1504,7 +1849,6 @@ initFrame:SetScript("OnEvent", function(self)
               end },
             { type="toggle", text="Show Raid Target Marker",
               disabled=Off, disabledTooltip=REQ,
-              tooltip="Show the enemy's raid target marker to the left of the spell name.",
               getValue=function() local c = TSB(); return c and c.showRaidMarker == true end,
               setValue=function(v)
                   local c = TSB(); if not c then return end
@@ -1512,7 +1856,7 @@ initFrame:SetScript("OnEvent", function(self)
                   TSBRefresh()
               end });  y = y - h
 
-        if not EllesmereUI._prebuilding then
+        do
             EllesmereUI.BuildInlineCog(row._leftRegion, { tip = "Range Fade Settings",
                 title = "Fade Out of Interrupt Range",
                 rows = {
@@ -1539,13 +1883,11 @@ initFrame:SetScript("OnEvent", function(self)
     --  Target/Focus Bars page
     ---------------------------------------------------------------------------
     local function BuildTFBPage(pageName, parent, yOffset)
-        _installCastPreviewAutoOff()
-
         local W = EllesmereUI.Widgets
         local y = yOffset
         local _, row, h
 
-        if EllesmereUI.ClearContentHeader then EllesmereUI:ClearContentHeader() end
+        EllesmereUI:SetContentHeader(tfbBuilder)
         parent._showRowDivider = true
 
         local texValues, texOrder = BuildBarTexDropdown()
@@ -1566,11 +1908,15 @@ initFrame:SetScript("OnEvent", function(self)
             local function Off() return not On() end
             local REQ = enableLabel
 
-            _, h = W:SectionHeader(parent, header, y); y = y - h
+            local hdr
+            hdr, h = W:SectionHeader(parent, header, y); y = y - h
+            EllesmereUI.BuildSectionUnlockJump(hdr, {
+                key = (which == "target") and "EMT_TargetCastBar" or "EMT_FocusCastBar",
+                disabled = Off, disabledTooltip = REQ })
 
             row, h = W:DualRow(parent, y,
                 { type="toggle", text=enableLabel,
-                  tooltip="A standalone cast bar for this unit, placeable anywhere in Unlock Mode. Runs alongside the Unit Frames cast bars.",
+                  tooltip="Separate from the Unit Frames cast bars.",
                   getValue=On,
                   setValue=function(v)
                       local c = C(); if not c then return end
@@ -1581,17 +1927,10 @@ initFrame:SetScript("OnEvent", function(self)
                   disabled=Off, disabledTooltip=REQ,
                   values=texValues, order=texOrder,
                   getValue=function() local c = C(); return (c and c.texture) or "none" end,
-                  setValue=function(v) local c = C(); if c then c.texture = v; TFBRefresh() end end });  y = y - h
-            if not EllesmereUI._prebuilding then
-                MakeEye(row._leftRegion,
-                    function() return ns.TFB_IsPreview and ns.TFB_IsPreview(which) or false end,
-                    function(v)
-                        if Off() then return end
-                        if ns.TFB_SetPreview then ns.TFB_SetPreview(which, v) end
-                    end)
-            end
+                  setValue=function(v) local c = C(); if c then ns.MTO_PickBarTexture(c, "texture", v); TFBRefresh() end end });  y = y - h
 
-            _, h = W:DualRow(parent, y,
+            local sizeRow
+            sizeRow, h = W:DualRow(parent, y,
                 { type="slider", text="Width", min=80, max=600, step=1, pixel=true,
                   disabled=Off, disabledTooltip=REQ,
                   getValue=function() local c = C(); return (c and c.width) or 260 end,
@@ -1600,6 +1939,15 @@ initFrame:SetScript("OnEvent", function(self)
                   disabled=Off, disabledTooltip=REQ,
                   getValue=function() local c = C(); return (c and c.height) or 22 end,
                   setValue=function(v) local c = C(); if c then c.height = v; TFBRefresh() end end });  y = y - h
+            -- Corner Radius of this bar (cornerRadius, unset = square; 0 clears
+            -- the key): the live bar, its preview and the header sample.
+            EllesmereUI.BuildInlineCog(sizeRow._rightRegion, EllesmereUI.AuraRadiusCogCfg(nil,
+                function() local c = C(); return (c and c.cornerRadius) or 0 end,
+                function(v)
+                    local c = C(); if not c then return end
+                    ns.MTO_PickCastRadius(c, v)
+                    TFBRefresh()
+                end, Off, REQ, "enabled"))
 
             row, h = W:DualRow(parent, y,
                 { type="toggle", text="Show Spell Name",
@@ -1610,10 +1958,9 @@ initFrame:SetScript("OnEvent", function(self)
                   disabled=Off, disabledTooltip=REQ,
                   getValue=function() local c = C(); return not c or c.showTimer ~= false end,
                   setValue=function(v) local c = C(); if c then c.showTimer = v and true or false; TFBRefresh() end end });  y = y - h
-            if not EllesmereUI._prebuilding then
+            do
                 EllesmereUI.BuildInlineCog(row._leftRegion, { tip = "Spell Name Settings",
                     title = "Spell Name",
-                    icon = EllesmereUI.RESIZE_ICON,
                     disabled = Off, disabledTooltip = REQ,
                     rows = {
                         { type="slider", label="Text Size", min=6, max=22, step=1,
@@ -1623,7 +1970,6 @@ initFrame:SetScript("OnEvent", function(self)
                 })
                 EllesmereUI.BuildInlineCog(row._rightRegion, { tip = "Cast Timer Settings",
                     title = "Cast Timer",
-                    icon = EllesmereUI.RESIZE_ICON,
                     disabled = Off, disabledTooltip = REQ,
                     rows = {
                         { type="slider", label="Text Size", min=6, max=22, step=1,
@@ -1640,7 +1986,6 @@ initFrame:SetScript("OnEvent", function(self)
                   setValue=function(v) local c = C(); if c then c.showIcon = v and true or false; TFBRefresh() end end },
                 { type="toggle", text="Show Spell Target",
                   disabled=Off, disabledTooltip=REQ,
-                  tooltip="Show who the spell is being cast on, exactly like the nameplate cast bars.",
                   -- Per bar; an unset bar inherits the former shared toggle.
                   getValue=function()
                       local c = C()
@@ -1652,7 +1997,7 @@ initFrame:SetScript("OnEvent", function(self)
                       return v
                   end,
                   setValue=function(v) local c = C(); if c then c.showTarget = v and true or false; TFBRefresh() end end });  y = y - h
-            if not EllesmereUI._prebuilding then
+            do
                 -- Colors are shared by both bars; only the text size is per bar.
                 EllesmereUI.BuildInlineCog(row._rightRegion, { tip = "Spell Target Settings",
                     title = "Spell Target",
@@ -1685,7 +2030,7 @@ initFrame:SetScript("OnEvent", function(self)
         BuildBarSection("target", "TARGET CAST BAR", "Enable Target Cast Bar")
         BuildBarSection("focus", "FOCUS CAST BAR", "Enable Focus Cast Bar")
 
-        -- ── CAST COLORS AND EFFECTS (shared by both bars) ─────────────────
+        -- CAST COLORS AND EFFECTS (shared by both bars)
         _, h = W:SectionHeader(parent, "CAST COLORS AND EFFECTS", y); y = y - h
 
         local function SharedOff() return not AnyOn() end
@@ -1750,7 +2095,7 @@ initFrame:SetScript("OnEvent", function(self)
               } },
             { type="dropdown", text="Kick Ready Mid-Cast Hint",
               disabled=SharedOff, disabledTooltip=SHARED_REQ,
-              tooltip="Shows where your interrupt will be ready during a cast. \"Tick\" marks the exact spot on the cast bar; \"Tick + Bar\" also colours the window during which your interrupt will be available.",
+              tooltip="Marks where your interrupt will be ready during a cast.",
               values=kickHintValues, order=kickHintOrder,
               getValue=function()
                   local t = TFB()
@@ -1773,20 +2118,18 @@ initFrame:SetScript("OnEvent", function(self)
                   end
                   TFBRefresh()
               end });  y = y - h
-        if not EllesmereUI._prebuilding then
+        do
             EllesmereUI.BuildInlineCog(row._leftRegion, { tip = "Cast Color Settings",
                 title = "Cast Color",
                 rows = {
                     { type="toggle", label="Show Shield Icon",
-                      tooltip="Show a shield icon on the cast bar when the cast cannot be interrupted.",
                       get=function() local t = TFB(); return not t or t.showShield ~= false end,
                       set=function(v) local t = TFB(); if t then t.showShield = v and true or false; TFBRefresh() end end },
                     { type="toggle", label="Show Spark",
-                      tooltip="Show the bright spark at the leading edge of the cast bar fill.",
                       get=function() local t = TFB(); return not t or t.showSpark ~= false end,
                       set=function(v) local t = TFB(); if t then t.showSpark = v and true or false; TFBRefresh() end end },
                     { type="toggle", label="Important Cast Color",
-                      tooltip="Tint the cast bar with the Important colour when the unit casts a spell the game flags as important. Your interrupt being on cooldown still takes priority.",
+                      tooltip="Tints the bar for spells the game flags as important.",
                       get=function() local t = TFB(); return t and t.importantEnabled == true end,
                       set=function(v)
                           local t = TFB(); if not t then return end
@@ -1829,11 +2172,10 @@ initFrame:SetScript("OnEvent", function(self)
         row, h = W:DualRow(parent, y,
             { type="toggle", text="Show Interrupted Flash Effect",
               disabled=SharedOff, disabledTooltip=SHARED_REQ,
-              tooltip="Flash the cast bar and show \"Interrupted\" for a moment when the cast is interrupted.",
               getValue=function() local t = TFB(); return not t or t.interruptedFlash ~= false end,
               setValue=function(v) local t = TFB(); if t then t.interruptedFlash = v and true or false; TFBRefresh() end end },
             { type="label", text="" });  y = y - h
-        if not EllesmereUI._prebuilding then
+        do
             EllesmereUI.BuildInlineCog(row._leftRegion, { tip = "Interrupted Flash Settings",
                 title = "Interrupted Flash",
                 rows = {
@@ -1941,11 +2283,11 @@ initFrame:SetScript("OnEvent", function(self)
 
         row, h = W:DualRow(parent, y,
             { type="toggle", text="Enable Run Summary",
-              tooltip="Records every finished Mythic+ key and shows an overview of the group when the run ends. Nothing is registered or created while this is off.",
+              tooltip="Shows a group overview when a key ends.",
               getValue=RSOn,
               setValue=function(v) RSSet("enabled", v and true or false); EllesmereUI:RefreshPage() end },
             { type="toggle", text="Show After Looting",
-              tooltip="Open the overview once the end of run chest has been looted. With this off it opens as soon as the key ends. /ov reopens it at any time.",
+              tooltip="Waits for the end chest to be looted. /ov reopens it.",
               disabled=RSOff, disabledTooltip=REQ,
               getValue=function() return RSGet("showAfterLoot", true) == true end,
               setValue=function(v) RSSet("showAfterLoot", v and true or false) end });  y = y - h
@@ -1962,7 +2304,7 @@ initFrame:SetScript("OnEvent", function(self)
 
         row, h = W:DualRow(parent, y,
             { type="slider", text="Text Size", min=10, max=20, step=1,
-              tooltip="Size of the player rows. The title and column headers keep their own size.",
+              tooltip="Affects player rows only, not the title or headers.",
               disabled=RSOff, disabledTooltip=REQ,
               getValue=function() return RSGet("textSize", 14) end,
               setValue=function(v) RSSet("textSize", v) end },
@@ -1976,26 +2318,26 @@ initFrame:SetScript("OnEvent", function(self)
               getValue=function() return RSGet("showSpecIcons", true) == true end,
               setValue=function(v) RSSet("showSpecIcons", v and true or false) end },
             { type="toggle", text="Item Level",
-              tooltip="Shown in grey next to each name. Item levels are read by inspecting party members during the run, so a member who stayed out of range shows none.",
+              tooltip="Members who stayed out of inspect range show none.",
               disabled=RSOff, disabledTooltip=REQ,
               getValue=function() return RSGet("colItemLevel", true) == true end,
               setValue=function(v) RSSet("colItemLevel", v and true or false) end });  y = y - h
 
         row, h = W:DualRow(parent, y,
             { type="toggle", text="M+ Score",
-              tooltip="Current season score plus the gain from this run. Your own gain is the exact value the server reports; for party members it is their score before the key subtracted from their score after it.",
+              tooltip="Season score plus the gain from this run.",
               disabled=RSOff, disabledTooltip=REQ,
               getValue=function() return RSGet("colScore", true) == true end,
               setValue=function(v) RSSet("colScore", v and true or false) end },
             { type="toggle", text="Loot",
-              tooltip="What each player looted. Your own chest reward always appears; other players' items only when the server announces the loot to the group, which it does not always do for the end of run chest.",
+              tooltip="Other players' loot shows only if the server announces it.",
               disabled=RSOff, disabledTooltip=REQ,
               getValue=function() return RSGet("colLoot", true) == true end,
               setValue=function(v) RSSet("colLoot", v and true or false) end });  y = y - h
 
         row, h = W:DualRow(parent, y,
             { type="toggle", text="DPS",
-              tooltip="Read from Blizzard's own damage meter. With that meter switched off this column, Damage Taken and Interrupts stay empty.",
+              tooltip="Needs Blizzard's damage meter on, as do Damage Taken and Interrupts.",
               disabled=RSOff, disabledTooltip=REQ,
               getValue=function() return RSGet("colDps", true) == true end,
               setValue=function(v) RSSet("colDps", v and true or false) end },
@@ -2021,8 +2363,9 @@ initFrame:SetScript("OnEvent", function(self)
     -- RegisterModule
     EllesmereUI:RegisterModule("EllesmereUIMythicTimer", {
         title       = "Mythic+ Tools",
-        description = "Mythic+ timer, targeted spell bars, and standalone cast bars.",
-        pages    = { PAGE_DISPLAY, PAGE_TSB, PAGE_TFB, PAGE_RS },
+        description = "Mythic+ timer, Kick Tracker, cast bars and target/focus bars.",
+        pages    = { PAGE_DISPLAY, PAGE_KT, PAGE_TSB, PAGE_TFB, PAGE_RS },
+        tabLabels = { [PAGE_TSB] = "Cast Bars" },
         buildPage = function(pageName, parent, yOffset)
             if pageName == PAGE_TSB then
                 return BuildTSBPage(pageName, parent, yOffset)
@@ -2030,8 +2373,26 @@ initFrame:SetScript("OnEvent", function(self)
                 return BuildTFBPage(pageName, parent, yOffset)
             elseif pageName == PAGE_RS then
                 return BuildRSPage(pageName, parent, yOffset)
+            elseif pageName == PAGE_KT then
+                -- EUI_MythicTimer_KickTracker_Options.lua (loads before this file)
+                return ns._KT_BuildPage(pageName, parent, yOffset)
             end
             return BuildPage(pageName, parent, yOffset)
+        end,
+        -- The header previews of the Kick Tracker and cast bar pages (the
+        -- same answer buildPage gave, so a kept page keeps its header).
+        getHeaderBuilder = function(pageName)
+            if pageName == PAGE_TSB then return tsbBuilder
+            elseif pageName == PAGE_TFB then return tfbBuilder
+            elseif pageName == PAGE_KT then return ns._KT_HeaderBuilder end
+            return nil
+        end,
+        -- A kept page shown again: its preview paints again (the Fonts and
+        -- Textures pages and a profile switch write its keys from elsewhere).
+        onPageCacheRestore = function(pageName)
+            if pageName == PAGE_TSB then PvUpdate(tsbPv, false)
+            elseif pageName == PAGE_TFB then PvUpdate(tfbPv, false)
+            elseif pageName == PAGE_KT and ns._KT_RestorePreview then ns._KT_RestorePreview() end
         end,
         onReset  = function()
             -- Lite DB stores data at EllesmereUIDB.profiles[X].addons.EllesmereUIMythicTimer

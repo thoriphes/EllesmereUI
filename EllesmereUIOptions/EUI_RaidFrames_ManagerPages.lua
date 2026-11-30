@@ -1,4 +1,4 @@
-﻿if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_ClientGate.lua)
+if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_ClientGate.lua)
 -- EUI_RaidFrames_ManagerPages.lua
 -- 12.1 redesigned manager options: the Debuff Manager page (sidebar of
 -- tiles with the undeletable Base Icons tile first) plus the Buff Manager v2
@@ -29,7 +29,7 @@ local POS_ORDER = EllesmereUI.POSITION_GRID_ORDER
 local GROW_VALUES = EllesmereUI.GROW_DIR_VALUES_FULL
 local GROW_ORDER = EllesmereUI.GROW_DIR_ORDER_FULL
 
-local CAT_VALUES = { boss = "Boss", role = "Role", priority = "Important",
+local CAT_VALUES = { boss = "Boss", role = "Boss Role", priority = "Important",
     cc = "Crowd Control", raid = "Raid", raidcombat = "Raid In Combat", dispel = "Dispellable",
     nonplayer = "Non-Player" }
 local CAT_ORDER = { "nonplayer", "priority", "boss", "role", "cc", "raid", "raidcombat", "dispel" }
@@ -74,6 +74,100 @@ local dmSpecSel = "allspecs"
 local dmInhSel = nil
 
 local function L(s) return EllesmereUI.L(s) or s end
+
+-- An aura border's Border Style pick, through the border's suffix writer
+-- set(k, v) (k = "Texture", "Color", ...: the base debuffs' debuffBorder<k>,
+-- a Debuff Manager tile's border<k>, a Buff Manager indicator's indBorder<k>):
+-- the style, its offsets and shifts cleared, the style's color, its default
+-- size and the exact size cleared. The Border Style rows below and the
+-- Appearance look controls (EUI_Appearance_Adapters_Frames.lua) both call it.
+-- Nothing here repaints.
+function ns.RFO_PickAuraBorderStyle(set, v)
+    local color = EllesmereUI.GetBorderStyleSelectDefaults(v)
+    set("Texture", v)
+    set("TextureOffset", nil); set("TextureOffsetY", nil)
+    set("TextureShiftX", nil); set("TextureShiftY", nil)
+    set("Color", color)
+    local size = EllesmereUI.GetBorderDefaultSize("unitframes", v)
+    if size then set("Size", size) end
+    set("SizePx", false)
+end
+
+-- The managers share the unit-frame aura border controls and size/offset helpers.
+function ns.RFO_AuraBorderSettings(parent, y, W, get, set, apply, disabled, dispel)
+    local function Val(k, fallback)
+        local v = get(k); if v ~= nil then return v end; return fallback
+    end
+    local values, order = EllesmereUI.GetBorderTextureDropdown()
+    local row, h = W:DualRow(parent, y,
+        { type="dropdown", text="Border Style", values=values, order=order,
+          disabled=disabled, disabledTooltip="Hide Icons", requireState="disabled",
+          getValue=function() return Val("Texture", "solid") end,
+          setValue=function(v)
+              ns.RFO_PickAuraBorderStyle(set, v)
+              apply(); EllesmereUI:RefreshPage(true)
+          end },
+        EllesmereUI.BorderPxSliderCfg({ trackWidth=120,
+          disabled=disabled, disabledTooltip="Hide Icons", requireState="disabled",
+          getStep=function() return Val("Size", 1) end,
+          setStep=function(v) set("Size", v) end,
+          getTex=function() return Val("Texture", "solid") end,
+          getPx=function() return get("SizePx") end,
+          setPx=function(v) set("SizePx", v) end, apply=apply })); y = y - h
+    local tex = Val("Texture", "solid")
+    EllesmereUI.BuildInlineCog(row._rightRegion, EllesmereUI.AuraRadiusCogCfg(tex,
+        function() return Val("CornerRadius", 0) end,
+        function(v) set("CornerRadius", v); apply() end, disabled, "Hide Icons"))
+    if not EllesmereUI._prebuilding then
+        local rgn = row._rightRegion
+        local swatch, refresh = EllesmereUI.BuildColorSwatch(rgn, row:GetFrameLevel() + 3,
+            function()
+                local c = Val("Color", {})
+                return c.r or 0, c.g or 0, c.b or 0, c.a or 1
+            end,
+            function(r, g, b, a) set("Color", { r=r, g=g, b=b, a=a }); apply() end, true, EllesmereUI.INLINE_SWATCH_SIZE)
+        swatch:SetPoint("RIGHT", rgn._lastInline or rgn._control, "LEFT", -8, 0)
+        rgn._lastInline = swatch
+        EllesmereUI.RegisterWidgetRefresh(refresh)
+    end
+    if EllesmereUI._prebuilding or (tex ~= "solid" and tex ~= "") then
+        local rows = {}
+        for i, axis in ipairs({ "X", "Y" }) do
+            rows[#rows + 1] = { type="slider", label="Shift " .. axis, min=-10, max=10, step=1,
+                get=function()
+                    local v = get("TextureShift" .. axis); if v ~= nil then return v end
+                    local _, _, sx, sy = EllesmereUI.GetBorderDefaults("unitframes", Val("Texture", "solid"), Val("Size", 1))
+                    return i == 1 and sx or sy
+                end,
+                set=function(v) set("TextureShift" .. axis, v); apply() end }
+        end
+        local offX, offY = EllesmereUI.BorderOffsetCogRows({ addonKey="unitframes",
+            getTex=function() return Val("Texture", "solid") end,
+            getStep=function() return Val("Size", 1) end,
+            getSizeKey=function() return Val("Size", 1) end,
+            getPx=function() return get("SizePx") end,
+            getX=function() return get("TextureOffset") end,
+            setX=function(v) set("TextureOffset", v) end,
+            getY=function() return get("TextureOffsetY") end,
+            setY=function(v) set("TextureOffsetY", v) end, apply=apply })
+        rows[#rows + 1] = offX
+        rows[#rows + 1] = offY
+        if dispel then
+            -- Rounded icons (a Corner Radius on a style that rounds) draw the
+            -- rounded ring instead, so it greys there.
+            rows[#rows + 1] = { type="toggle", label="Textured Dispel Ring",
+                disabled=function()
+                    return (tonumber(Val("CornerRadius", 0)) or 0) > 0 and EllesmereUI.RoundedStyleOK(Val("Texture", "solid"))
+                end,
+                disabledTooltip="This option requires a Corner Radius of 0. Rounded icons draw a rounded dispel ring.",
+                get=function() return Val("DispelTextured", false) end,
+                set=function(v) set("DispelTextured", v); apply() end }
+        end
+        EllesmereUI.BuildInlineCog(row._leftRegion, { title="Border Options", rows=rows,
+            disabled=disabled, disabledTooltip="Hide Icons", requireState="disabled" })
+    end
+    return y
+end
 
 -- Stable random preview swipe seeds (fraction remaining, 0.2-0.9), keyed by preview
 -- slot index -- generated once and reused so refreshes never reshuffle the frozen swipe
@@ -180,23 +274,20 @@ end
 -- base pane, the tile table for grid tiles).
 local TILE_FILTER_ITEMS = {
     { key = "nonplayer", label = "Non-Player Auras",
-      tooltip = "Debuffs not caused by any player or player pet (this is what shows most pve debuffs)." },
+      tooltip = "Debuffs not from players or their pets, like most PvE debuffs." },
     { key = "priority", label = "Important",
-      tooltip = "Debuffs Blizzard flags as priority for raid frames." },
-    { key = "cc", label = "Crowd Control",
-      tooltip = "Loss-of-control debuffs." },
-    { key = "boss", label = "Boss Debuffs",
-      tooltip = "Debuffs applied by boss encounters." },
-    { key = "role", label = "Role Debuffs",
-      tooltip = "Debuffs flagged as relevant to your role." },
+      tooltip = "Debuffs Blizzard marks as priority." },
+    { key = "cc", label = "Crowd Control" },
+    { key = "boss", label = "Boss Debuffs" },
+    { key = "role", label = "Boss Role Debuffs",
+      tooltip = "Debuffs Blizzard marks as relevant to your role." },
     { key = "raid", label = "Raid",
       tooltip = "Blizzard's curated raid-frame debuff set." },
     { key = "raidcombat", label = "Raid In Combat",
       tooltip = "The stricter in-combat subset of the raid set." },
-    { key = "dispel_you", label = "Dispellable By You",
-      tooltip = "Debuffs you can dispel." },
+    { key = "dispel_you", label = "Dispellable By You" },
     { key = "dispel_typed", label = "Dispels",
-      tooltip = "Any debuff with a dispel type (Magic, Curse, Disease, Poison, Bleed), even if you cannot remove it." },
+      tooltip = "Any debuff with a dispel type, even if you cannot remove it." },
 }
 -- Single-lane filter checkbox dropdown for per-filter ICON EFFECTS blocks
 -- (`claim` is the effect entry's claim-shaped target set). The two dispel
@@ -231,7 +322,7 @@ local function BuildFilterCBDropdown(rgn, claim, dm)
             DmApply()
         end,
         nil, 12)
-    PP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
+    EllesmereUI.PanelPP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
     rgn._control = cbDD
     rgn._lastInline = nil
 end
@@ -244,40 +335,36 @@ local TILE_CA_ALL = "__caAll"
 local TILE_CA_DUR = "__caDur"
 local TILE_LANE_ITEMS = {
     { key = TILE_CA_ALL, label = "All Debuffs",
-      tooltip = "Show every debuff in this indicator. Use the Hide lane below to remove specific filters." },
+      tooltip = "Shows every debuff. Use the Hide lane to exclude some." },
     { key = TILE_CA_DUR, label = "Has Duration",
-      tooltip = "Only show debuffs that have a duration, excluding permanent ones. Combines with the filters below; checked alone it shows every timed debuff." },
+      tooltip = "Skips permanent debuffs that have no duration." },
     { isHeader = true, label = "Show", rightLabel = "Hide" },
     { key = "nonplayer", label = "Non-Player Auras", dual = true,
-      tooltip = "Debuffs not caused by any player or player pet (this is what shows most pve debuffs)." },
+      tooltip = "Debuffs not from players or their pets, like most PvE debuffs." },
     { key = "priority", label = "Important", dual = true,
-      tooltip = "Debuffs Blizzard flags as priority for raid frames." },
-    { key = "cc", label = "Crowd Control", dual = true,
-      tooltip = "Loss-of-control debuffs." },
-    { key = "boss", label = "Boss Debuffs", dual = true,
-      tooltip = "Debuffs applied by boss encounters." },
-    { key = "role", label = "Role Debuffs", dual = true,
-      tooltip = "Debuffs flagged as relevant to your role." },
+      tooltip = "Debuffs Blizzard marks as priority." },
+    { key = "cc", label = "Crowd Control", dual = true },
+    { key = "boss", label = "Boss Debuffs", dual = true },
+    { key = "role", label = "Boss Role Debuffs", dual = true,
+      tooltip = "Debuffs Blizzard marks as relevant to your role." },
     { key = "raid", label = "Raid", dual = true,
       tooltip = "Blizzard's curated raid-frame debuff set." },
     { key = "raidcombat", label = "Raid In Combat", dual = true,
       tooltip = "The stricter in-combat subset of the raid set." },
-    { key = "dispel_you", label = "Dispellable By You", dual = true,
-      tooltip = "Debuffs you can dispel." },
+    { key = "dispel_you", label = "Dispellable By You", dual = true },
     { key = "dispel_typed", label = "Dispels", dual = true,
-      tooltip = "Any debuff with a dispel type (Magic, Curse, Disease, Poison, Bleed), even if you cannot remove it." },
+      tooltip = "Any debuff with a dispel type, even if you cannot remove it." },
     { isHeader = true, label = "Less Common Filters" },
-    { key = "castbyme", label = "Cast By You", dual = true,
-      tooltip = "Debuffs applied by you or your pet." },
+    { key = "castbyme", label = "Cast By You", dual = true },
     { key = "anyplayer", label = "From Any Player", dual = true,
-      tooltip = "Debuffs caused by any player or player pet. The opposite of Non-Player Auras; checking one clears the other." },
-    { key = "magic", label = "Magic", dual = true, tooltip = "Debuffs with the Magic dispel type." },
-    { key = "curse", label = "Curse", dual = true, tooltip = "Debuffs with the Curse dispel type." },
-    { key = "poison", label = "Poison", dual = true, tooltip = "Debuffs with the Poison dispel type." },
-    { key = "disease", label = "Disease", dual = true, tooltip = "Debuffs with the Disease dispel type." },
-    { key = "bleed", label = "Bleed", dual = true, tooltip = "Debuffs with the Bleed dispel type." },
+      tooltip = "The opposite of Non-Player Auras; checking one clears the other." },
+    { key = "magic", label = "Magic", dual = true },
+    { key = "curse", label = "Curse", dual = true },
+    { key = "poison", label = "Poison", dual = true },
+    { key = "disease", label = "Disease", dual = true },
+    { key = "bleed", label = "Bleed", dual = true },
     { key = "canapply", label = "Can Apply Aura", dual = true,
-      tooltip = "Debuffs your own class is able to apply." },
+      tooltip = "Debuffs your class can apply." },
 }
 -- Two-lane filter write (base grid and tiles): the show lane lives in
 -- `show`, the hide lane in `owner.neg`, and the dispel / nonplayer flavors
@@ -318,10 +405,10 @@ local function TileLaneItems(t)
             items[#items + 1] = { isHeader = true, label = "Match Mode" }
             items[#items + 1] = { key = TILE_MATCH_ANY, label = EllesmereUI.L("Match Any Filter"), isModifier = true,
                 lockedFn = Locked, lockedTooltip = lockTip,
-                tooltip = EllesmereUI.L("Shows debuffs that match any checked Show filter (the default).") }
+                tooltip = EllesmereUI.L("Shows debuffs matching any checked Show filter.") }
             items[#items + 1] = { key = TILE_MATCH_ALL, label = EllesmereUI.L("Match All Filters"), isModifier = true,
                 lockedFn = Locked, lockedTooltip = lockTip,
-                tooltip = EllesmereUI.L("Shows only debuffs that match every checked Show filter (dispel types count as one); the rest stay where they already show.") }
+                tooltip = EllesmereUI.L("Shows only debuffs matching every checked Show filter.") }
         end
     end
     return items
@@ -431,7 +518,7 @@ local function BuildTileFiltersDD(rgn, t, dm)
         { separatorFn = function()
             return ns.DM_TileMatchOn(t) and " & " or ", "
         end })
-    PP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
+    EllesmereUI.PanelPP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
     rgn._control = cbDD
     rgn._lastInline = nil
     if cbRefresh then EllesmereUI.RegisterWidgetRefresh(cbRefresh) end
@@ -543,7 +630,7 @@ local function BuildFxEffects(frame, sy, fxOwner)
                 function(r, g, b)
                     e.borderColor = { r = r, g = g, b = b }
                     DmApply()
-                end, false, 20)
+                end, false, EllesmereUI.INLINE_SWATCH_SIZE)
             swatch:SetPoint("RIGHT", rgn._lastInline or rgn._control, "LEFT", -8, 0)
             rgn._lastInline = swatch
         end
@@ -633,14 +720,14 @@ local function BuildBaseDetailDM(frame, fontPath)
         local matchLockTip = EllesmereUI.L("Uncheck All Debuffs to choose how the Show filters combine.")
         local FILTER_ITEMS = {
             { key = DM_ALL_KEY, label = "All Debuffs",
-              tooltip = "Show every debuff. Use the Hide lane below to remove specific filters." },
+              tooltip = "Shows every debuff. Use the Hide lane to exclude some." },
             { key = DM_DUR_KEY, label = "Has Duration",
-              tooltip = "Only show debuffs that have a duration, excluding permanent ones. Combines with the filters below; checked alone it shows every timed debuff." },
+              tooltip = "Skips permanent debuffs that have no duration." },
             -- Hide Exhaustion: a view over the profile's hideLustDebuff (on by
             -- default), which every raid and party debuff display reads. Kept out
             -- of the summary, so the default reads as before.
             { key = DM_HIDE_EXH, label = "Hide Exhaustion",
-              tooltip = "Hides Sated, Exhaustion, Temporal Displacement and the other Bloodlust lockout debuffs.",
+              tooltip = "Hides Bloodlust lockout debuffs like Sated.",
               excludeFromSummaryFn = function() return true end },
             -- Match Mode: modifier rows (out of the summary and the count), a
             -- radio pair over dm.match (nil = Match Any = the union). Locked
@@ -648,21 +735,20 @@ local function BuildBaseDetailDM(frame, fontPath)
             { isHeader = true, label = "Match Mode" },
             { key = DM_MATCH_ANY, label = EllesmereUI.L("Match Any Filter"), isModifier = true,
               lockedFn = AllOn, lockedTooltip = matchLockTip,
-              tooltip = EllesmereUI.L("Shows debuffs that match any checked Show filter (the default).") },
+              tooltip = EllesmereUI.L("Shows debuffs matching any checked Show filter.") },
             { key = DM_MATCH_ALL, label = EllesmereUI.L("Match All Filters"), isModifier = true,
               lockedFn = AllOn, lockedTooltip = matchLockTip,
-              tooltip = EllesmereUI.L("Shows only debuffs that match every checked Show filter (dispel types count as one); opposites like Non-Player Auras with Cast By You, or a filter an indicator shows, show nothing.") },
+              tooltip = EllesmereUI.L("Shows only debuffs matching every checked Show filter.") },
             { isHeader = true, label = "Show", rightLabel = "Hide" },
             { key = "nonplayer", label = "Non-Player Auras", dual = true, showLockedFn = AllOn,
-              tooltip = "Debuffs not caused by any player or player pet (this is what shows most pve debuffs)." },
+              tooltip = "Debuffs not from players or their pets, like most PvE debuffs." },
             { key = "priority", label = "Important", dual = true, showLockedFn = AllOn,
-              tooltip = "Debuffs Blizzard flags as priority for raid frames." },
+              tooltip = "Debuffs Blizzard marks as priority." },
             { key = "cc", label = "Crowd Control", dual = true, showLockedFn = AllOn,
-              tooltip = "Loss-of-control debuffs. When shown, these lead the row and carry the CC glow." },
-            { key = "boss", label = "Boss Debuffs", dual = true, showLockedFn = AllOn,
-              tooltip = "Debuffs applied by boss encounters." },
-            { key = "role", label = "Role Debuffs", dual = true, showLockedFn = AllOn,
-              tooltip = "Debuffs flagged as relevant to your role." },
+              tooltip = "These lead the row and carry the CC glow." },
+            { key = "boss", label = "Boss Debuffs", dual = true, showLockedFn = AllOn },
+            { key = "role", label = "Boss Role Debuffs", dual = true, showLockedFn = AllOn,
+              tooltip = "Debuffs Blizzard marks as relevant to your role." },
             { key = "raid", label = "Raid", dual = true, showLockedFn = AllOn,
               tooltip = "Blizzard's curated raid-frame debuff set." },
             { key = "raidcombat", label = "Raid In Combat", dual = true, showLockedFn = AllOn,
@@ -670,29 +756,22 @@ local function BuildBaseDetailDM(frame, fontPath)
             -- Two flavors of ONE dispel category (mutually exclusive across rows
             -- AND lanes -- either lane's check flips the mode, the widget
             -- refreshes both rows):
-            { key = "dispel_you", label = "Dispellable By You", dual = true, showLockedFn = AllOn,
-              tooltip = "Debuffs you can dispel." },
+            { key = "dispel_you", label = "Dispellable By You", dual = true, showLockedFn = AllOn },
             { key = "dispel_typed", label = "Dispels", dual = true, showLockedFn = AllOn,
-              tooltip = "Any debuff with a dispel type (Magic, Curse, Disease, Poison, Bleed), even if you cannot remove it." },
+              tooltip = "Any debuff with a dispel type, even if you cannot remove it." },
             -- Less common filters: same two-lane rows, engine-evaluated like the
             -- rest. From Any Player is the other flavor of Non-Player Auras.
             { isHeader = true, label = "Less Common Filters" },
-            { key = "castbyme", label = "Cast By You", dual = true, showLockedFn = AllOn,
-              tooltip = "Debuffs applied by you or your pet." },
+            { key = "castbyme", label = "Cast By You", dual = true, showLockedFn = AllOn },
             { key = "anyplayer", label = "From Any Player", dual = true, showLockedFn = AllOn,
-              tooltip = "Debuffs caused by any player or player pet. The opposite of Non-Player Auras; checking one clears the other." },
-            { key = "magic", label = "Magic", dual = true, showLockedFn = AllOn,
-              tooltip = "Debuffs with the Magic dispel type." },
-            { key = "curse", label = "Curse", dual = true, showLockedFn = AllOn,
-              tooltip = "Debuffs with the Curse dispel type." },
-            { key = "poison", label = "Poison", dual = true, showLockedFn = AllOn,
-              tooltip = "Debuffs with the Poison dispel type." },
-            { key = "disease", label = "Disease", dual = true, showLockedFn = AllOn,
-              tooltip = "Debuffs with the Disease dispel type." },
-            { key = "bleed", label = "Bleed", dual = true, showLockedFn = AllOn,
-              tooltip = "Debuffs with the Bleed dispel type." },
+              tooltip = "The opposite of Non-Player Auras; checking one clears the other." },
+            { key = "magic", label = "Magic", dual = true, showLockedFn = AllOn },
+            { key = "curse", label = "Curse", dual = true, showLockedFn = AllOn },
+            { key = "poison", label = "Poison", dual = true, showLockedFn = AllOn },
+            { key = "disease", label = "Disease", dual = true, showLockedFn = AllOn },
+            { key = "bleed", label = "Bleed", dual = true, showLockedFn = AllOn },
             { key = "canapply", label = "Can Apply Aura", dual = true, showLockedFn = AllOn,
-              tooltip = "Debuffs your own class is able to apply." },
+              tooltip = "Debuffs your class can apply." },
         }
         -- Hovering a dimmed Show box explains the dim (the lane is inert
         -- while All Debuffs already shows everything). Has Duration is an
@@ -841,7 +920,7 @@ local function BuildBaseDetailDM(frame, fontPath)
             { separatorFn = function()
                 return (dm.match == "all" and not AllOn()) and " & " or ", "
             end })
-        PPl.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
+        EllesmereUI.PanelPP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
         rgn._control = cbDD
         rgn._lastInline = nil
         if cbRefresh then EllesmereUI.RegisterWidgetRefresh(cbRefresh) end
@@ -862,12 +941,21 @@ local function BuildBaseDetailDM(frame, fontPath)
           setValue = function(v) p.debuffCap = v; DmApply() end }); sy = sy - hh
     do
         local rgn = sizeRow._leftRegion
+        -- Cropped Icons (debuffIconCrop, off) and its Adjust Crop
+        -- (debuffIconCropPercent, unset = 10): the icons go shorter than wide,
+        -- only their top and bottom cut (ns.RFC_IconH, ns.RFC_IconCropCoords).
         EllesmereUI.BuildInlineCog(rgn, {
             title = "Icon Zoom",
             rows = {
                 { type = "slider", label = "Zoom", min = 0, max = 0.20, step = 0.01,
                   get = function() return p.debuffIconZoom or 0.08 end,
                   set = function(v) p.debuffIconZoom = v; DmApply() end },
+                { type = "toggle", label = "Cropped Icons",
+                  get = function() return p.debuffIconCrop == true end,
+                  set = function(v) p.debuffIconCrop = v and true or false; DmApply() end },
+                EllesmereUI.CropRow(function() return p.debuffIconCropPercent end,
+                    function(v) p.debuffIconCropPercent = v; DmApply() end,
+                    function() return p.debuffIconCrop ~= true end, "Cropped Icons"),
             },
         })
     end
@@ -889,7 +977,6 @@ local function BuildBaseDetailDM(frame, fontPath)
     do
         local rgn = posRow2._leftRegion
         EllesmereUI.BuildInlineCog(rgn, {
-            icon = EllesmereUI.DIRECTIONS_ICON,
             title = "Position Offset",
             rows = {
                 { type = "slider", label = "Offset X", min = -50, max = 50, step = 1,
@@ -902,16 +989,18 @@ local function BuildBaseDetailDM(frame, fontPath)
         })
     end
 
-    -- Row: Icons Per Row (end of CORE). The key predates this UI (its row
+    -- Row: Icons Per Row | Spacing. The key predates this UI (its row
     -- died with the Auras tab): >= 2 wraps -- rows for horizontal growth,
     -- COLUMNS for vertical (12.1 flow axis) -- with the stored
     -- debuffWrapDirection convention deciding the stack side.
     _, hh = W:DualRow(frame, sy,
         { type = "slider", text = "Icons Per Row", min = 0, max = 20, step = 1, trackWidth = 120,
-          tooltip = "Wraps into a new row (or column for vertical growth) after this many icons; below 2 keeps one continuous run.",
+          tooltip = "Icons wrap to a new row after this many. Below 2 means no wrapping.",
           getValue = function() return p.debuffPerRow or 5 end,
           setValue = function(v) p.debuffPerRow = v; DmApply() end },
-        { type = "label", text = "" }); sy = sy - hh
+        { type = "slider", pixel = true, text = "Spacing", min = -1, max = 10, step = 1, trackWidth = 120,
+          getValue = function() return p.debuffSpacing or 1 end,
+          setValue = function(v) p.debuffSpacing = v; DmApply() end }); sy = sy - hh
 
     -- Display: the legacy debuff style keys (retired Auras tab), which the
     -- base grid and icon tiles read directly. CC glow settings are
@@ -919,31 +1008,11 @@ local function BuildBaseDetailDM(frame, fontPath)
     -- sync from these keys unless an old party override exists.
     _, hh = W:SectionHeader(frame, "DISPLAY", sy); sy = sy - hh
 
-    -- Row: Border (+ swatch) | Spacing
-    local bRow
-    bRow, hh = W:DualRow(frame, sy,
-        { type = "slider", text = "Border", min = 0, max = 4, step = 1, trackWidth = 120,
-          getValue = function() return p.debuffBorderSize or 1 end,
-          setValue = function(v) p.debuffBorderSize = v; DmApply() end },
-        { type = "slider", pixel = true, text = "Spacing", min = -1, max = 10, step = 1, trackWidth = 120,
-          getValue = function() return p.debuffSpacing or 1 end,
-          setValue = function(v) p.debuffSpacing = v; DmApply() end }); sy = sy - hh
-    do
-        local rgn = bRow._leftRegion
-        local swatch = EllesmereUI.BuildColorSwatch(rgn, bRow:GetFrameLevel() + 3,
-            function()
-                local c = p.debuffBorderColor or { r = 0, g = 0, b = 0 }
-                return c.r or 0, c.g or 0, c.b or 0, 1
-            end,
-            function(r, g, b)
-                p.debuffBorderColor = { r = r, g = g, b = b }
-                DmApply()
-            end, false, 20)
-        swatch:SetPoint("RIGHT", rgn._lastInline or rgn._control, "LEFT", -8, 0)
-        rgn._lastInline = swatch
-    end
+    sy = ns.RFO_AuraBorderSettings(frame, sy, W,
+        function(k) return p["debuffBorder" .. k] end,
+        function(k, v) p["debuffBorder" .. k] = v end, DmApply, nil, true)
 
-    -- Row: Show Duration Text (+ swatch + cog) | Show Stacks (+ swatch + cog)
+    -- Row: Show Duration Text (+ cog + swatch) | Show Stacks (+ cog + swatch)
     local dtRow
     dtRow, hh = W:DualRow(frame, sy,
         { type = "toggle", text = "Show Duration Text",
@@ -954,20 +1023,7 @@ local function BuildBaseDetailDM(frame, fontPath)
           setValue = function(v) p.debuffShowStacks = v; DmApply() end }); sy = sy - hh
     do
         local rgn = dtRow._leftRegion
-        local swatch = EllesmereUI.BuildColorSwatch(rgn, dtRow:GetFrameLevel() + 3,
-            function()
-                local c = p.debuffDurTextColor or { r = 1, g = 1, b = 1 }
-                return c.r or 1, c.g or 1, c.b or 1, 1
-            end,
-            function(r, g, b)
-                p.debuffDurTextColor = { r = r, g = g, b = b }
-                DmApply()
-            end, false, 20)
-        swatch:SetPoint("RIGHT", rgn._lastInline or rgn._control, "LEFT", -8, 0)
-        rgn._lastInline = swatch
-
         EllesmereUI.BuildInlineCog(rgn, {
-            icon = EllesmereUI.RESIZE_ICON,
             title = "Duration Text",
             rows = {
                 { type = "slider", label = "Text Size", min = 6, max = 26, step = 1,
@@ -981,23 +1037,22 @@ local function BuildBaseDetailDM(frame, fontPath)
                   set = function(v) p.debuffDurTextOffsetY = v; DmApply() end },
             },
         })
-    end
-    do
-        local rgn = dtRow._rightRegion
+
         local swatch = EllesmereUI.BuildColorSwatch(rgn, dtRow:GetFrameLevel() + 3,
             function()
-                local c = p.debuffStacksTextColor or { r = 1, g = 1, b = 1 }
+                local c = p.debuffDurTextColor or { r = 1, g = 1, b = 1 }
                 return c.r or 1, c.g or 1, c.b or 1, 1
             end,
             function(r, g, b)
-                p.debuffStacksTextColor = { r = r, g = g, b = b }
+                p.debuffDurTextColor = { r = r, g = g, b = b }
                 DmApply()
-            end, false, 20)
+            end, false, EllesmereUI.INLINE_SWATCH_SIZE)
         swatch:SetPoint("RIGHT", rgn._lastInline or rgn._control, "LEFT", -8, 0)
         rgn._lastInline = swatch
-
+    end
+    do
+        local rgn = dtRow._rightRegion
         EllesmereUI.BuildInlineCog(rgn, {
-            icon = EllesmereUI.RESIZE_ICON,
             title = "Stacks Text",
             rows = {
                 { type = "slider", label = "Text Size", min = 6, max = 26, step = 1,
@@ -1011,6 +1066,18 @@ local function BuildBaseDetailDM(frame, fontPath)
                   set = function(v) p.debuffStacksOffsetY = v; DmApply() end },
             },
         })
+
+        local swatch = EllesmereUI.BuildColorSwatch(rgn, dtRow:GetFrameLevel() + 3,
+            function()
+                local c = p.debuffStacksTextColor or { r = 1, g = 1, b = 1 }
+                return c.r or 1, c.g or 1, c.b or 1, 1
+            end,
+            function(r, g, b)
+                p.debuffStacksTextColor = { r = r, g = g, b = b }
+                DmApply()
+            end, false, EllesmereUI.INLINE_SWATCH_SIZE)
+        swatch:SetPoint("RIGHT", rgn._lastInline or rgn._control, "LEFT", -8, 0)
+        rgn._lastInline = swatch
     end
 
     -- Row: Tooltips | Show Duration Swipe. The swipe toggle was not in
@@ -1092,9 +1159,9 @@ local function BuildTileDetail(frame, fontPath, t)
         -- (nil = inherit; getters show the effective value).
         local p = DmProfile() or {}
         local dm = DmTable() or {}
-        local PP = EllesmereUI.PP or EllesmereUI.PanelPP
         local function TEff(key, baseKey, default)
             local v = t[key]
+            if key == "borderSizePx" and v == nil and (t.borderSize ~= nil or t.borderTexture ~= nil) then return false end
             if v == nil then v = p[baseKey] end
             if v == nil then v = default end
             return v
@@ -1135,12 +1202,25 @@ local function BuildTileDetail(frame, fontPath, t)
               setValue = function(v) TSet("cap", v) end }); sy = sy - hh
         do
             local rgn = sizeRow._leftRegion
+            -- Cropped Icons and Adjust Crop as views over the base keys (nil =
+            -- inherit, ns.DM_TileIconH); a Square tile never crops.
+            local function IsSquare() return t.type == "square" end
             EllesmereUI.BuildInlineCog(rgn, {
                 title = "Icon Zoom",
                 rows = {
                     { type = "slider", label = "Zoom", min = 0, max = 0.20, step = 0.01,
                       get = function() return TEff("iconZoom", "debuffIconZoom", 0.08) end,
                       set = function(v) TSet("iconZoom", v) end },
+                    { type = "toggle", label = "Cropped Icons", hidden = IsSquare,
+                      get = function() return TEff("iconCrop", "debuffIconCrop", false) == true end,
+                      set = function(v) TSet("iconCrop", v and true or false) end },
+                    (function()
+                        local row = EllesmereUI.CropRow(function() return TEff("iconCropPercent", "debuffIconCropPercent") end,
+                            function(v) TSet("iconCropPercent", v) end,
+                            function() return TEff("iconCrop", "debuffIconCrop", false) ~= true end, "Cropped Icons")
+                        row.hidden = IsSquare
+                        return row
+                    end)(),
                 },
             })
         end
@@ -1161,7 +1241,6 @@ local function BuildTileDetail(frame, fontPath, t)
         do
             local rgn = posRow2._leftRegion
             EllesmereUI.BuildInlineCog(rgn, {
-                icon = EllesmereUI.DIRECTIONS_ICON,
                 title = "Position Offset",
                 rows = {
                     { type = "slider", label = "Offset X", min = -50, max = 50, step = 1,
@@ -1174,44 +1253,26 @@ local function BuildTileDetail(frame, fontPath, t)
             })
         end
 
-        -- Row: Icons Per Row (end of CORE). Tile-local key, no base
+        -- Row: Icons Per Row | Spacing. Tile-local key, no base
         -- inheritance: >= 2 wraps the tile's run -- rows for horizontal
         -- growth, COLUMNS for vertical -- stacking away from the anchored
         -- edge (position rule).
         _, hh = W:DualRow(frame, sy,
             { type = "slider", text = "Icons Per Row", min = 0, max = 20, step = 1, trackWidth = 120,
-              tooltip = "Wraps into a new row (or column for vertical growth) after this many icons; below 2 keeps one continuous run.",
+              tooltip = "Icons wrap to a new row after this many. Below 2 means no wrapping.",
               getValue = function() return t.iconsPerRow or 0 end,
               setValue = function(v) TSet("iconsPerRow", v) end },
-            { type = "label", text = "" }); sy = sy - hh
-
-        _, hh = W:SectionHeader(frame, "DISPLAY", sy); sy = sy - hh
-
-        -- Row: Border (+ swatch) | Spacing
-        local bRow
-        bRow, hh = W:DualRow(frame, sy,
-            { type = "slider", text = "Border", min = 0, max = 4, step = 1, trackWidth = 120,
-              getValue = function() return TEff("borderSize", "debuffBorderSize", 1) end,
-              setValue = function(v) TSet("borderSize", v) end },
             { type = "slider", pixel = true, text = "Spacing", min = -1, max = 10, step = 1, trackWidth = 120,
               getValue = function() return t.spacing or 1 end,
               setValue = function(v) TSet("spacing", v) end }); sy = sy - hh
-        do
-            local rgn = bRow._leftRegion
-            local swatch = EllesmereUI.BuildColorSwatch(rgn, bRow:GetFrameLevel() + 3,
-                function()
-                    local c = t.borderColor or p.debuffBorderColor or { r = 0, g = 0, b = 0 }
-                    return c.r or 0, c.g or 0, c.b or 0, 1
-                end,
-                function(r, g, b)
-                    t.borderColor = { r = r, g = g, b = b }
-                    DmApply()
-                end, false, 20)
-            swatch:SetPoint("RIGHT", rgn._lastInline or rgn._control, "LEFT", -8, 0)
-            rgn._lastInline = swatch
-        end
 
-        -- Row: Show Duration Text (+ swatch + cog) | Show Stacks (+ swatch + cog)
+        _, hh = W:SectionHeader(frame, "DISPLAY", sy); sy = sy - hh
+
+        sy = ns.RFO_AuraBorderSettings(frame, sy, W,
+            function(k) return TEff("border" .. k, "debuffBorder" .. k) end,
+            function(k, v) t["border" .. k] = v end, DmApply, nil, true)
+
+        -- Row: Show Duration Text (+ cog + swatch) | Show Stacks (+ cog + swatch)
         local dtRow
         dtRow, hh = W:DualRow(frame, sy,
             { type = "toggle", text = "Show Duration Text",
@@ -1222,20 +1283,7 @@ local function BuildTileDetail(frame, fontPath, t)
               setValue = function(v) TSet("showStacks", v and true or false) end }); sy = sy - hh
         do
             local rgn = dtRow._leftRegion
-            local swatch = EllesmereUI.BuildColorSwatch(rgn, dtRow:GetFrameLevel() + 3,
-                function()
-                    local c = t.durTextColor or p.debuffDurTextColor or { r = 1, g = 1, b = 1 }
-                    return c.r or 1, c.g or 1, c.b or 1, 1
-                end,
-                function(r, g, b)
-                    t.durTextColor = { r = r, g = g, b = b }
-                    DmApply()
-                end, false, 20)
-            swatch:SetPoint("RIGHT", rgn._lastInline or rgn._control, "LEFT", -8, 0)
-            rgn._lastInline = swatch
-
             EllesmereUI.BuildInlineCog(rgn, {
-                icon = EllesmereUI.RESIZE_ICON,
                 title = "Duration Text",
                 rows = {
                     { type = "slider", label = "Text Size", min = 6, max = 26, step = 1,
@@ -1249,23 +1297,22 @@ local function BuildTileDetail(frame, fontPath, t)
                       set = function(v) TSet("durTextOffsetY", v) end },
                 },
             })
-        end
-        do
-            local rgn = dtRow._rightRegion
+
             local swatch = EllesmereUI.BuildColorSwatch(rgn, dtRow:GetFrameLevel() + 3,
                 function()
-                    local c = t.stacksTextColor or p.debuffStacksTextColor or { r = 1, g = 1, b = 1 }
+                    local c = t.durTextColor or p.debuffDurTextColor or { r = 1, g = 1, b = 1 }
                     return c.r or 1, c.g or 1, c.b or 1, 1
                 end,
                 function(r, g, b)
-                    t.stacksTextColor = { r = r, g = g, b = b }
+                    t.durTextColor = { r = r, g = g, b = b }
                     DmApply()
-                end, false, 20)
+                end, false, EllesmereUI.INLINE_SWATCH_SIZE)
             swatch:SetPoint("RIGHT", rgn._lastInline or rgn._control, "LEFT", -8, 0)
             rgn._lastInline = swatch
-
+        end
+        do
+            local rgn = dtRow._rightRegion
             EllesmereUI.BuildInlineCog(rgn, {
-                icon = EllesmereUI.RESIZE_ICON,
                 title = "Stacks Text",
                 rows = {
                     { type = "slider", label = "Text Size", min = 6, max = 26, step = 1,
@@ -1279,6 +1326,18 @@ local function BuildTileDetail(frame, fontPath, t)
                       set = function(v) TSet("stacksOffsetY", v) end },
                 },
             })
+
+            local swatch = EllesmereUI.BuildColorSwatch(rgn, dtRow:GetFrameLevel() + 3,
+                function()
+                    local c = t.stacksTextColor or p.debuffStacksTextColor or { r = 1, g = 1, b = 1 }
+                    return c.r or 1, c.g or 1, c.b or 1, 1
+                end,
+                function(r, g, b)
+                    t.stacksTextColor = { r = r, g = g, b = b }
+                    DmApply()
+                end, false, EllesmereUI.INLINE_SWATCH_SIZE)
+            swatch:SetPoint("RIGHT", rgn._lastInline or rgn._control, "LEFT", -8, 0)
+            rgn._lastInline = swatch
         end
 
         -- Row: Tooltips | Show Duration Swipe (base pane parity)
@@ -1347,7 +1406,7 @@ local function BuildTileDetail(frame, fontPath, t)
                 c.r, c.g, c.b = r, g, b
                 t.color = c
                 DmApply()
-            end, false, 20)
+            end, false, EllesmereUI.INLINE_SWATCH_SIZE)
         -- Label slots have no _control: anchor to the region itself.
         swatch:SetPoint("RIGHT", rgn, "RIGHT", -20, 0)
         rgn._lastInline = swatch
@@ -1373,7 +1432,6 @@ local function BuildTileDetail(frame, fontPath, t)
         do
             local rgn = coreRow._rightRegion
             EllesmereUI.BuildInlineCog(rgn, {
-                icon = EllesmereUI.DIRECTIONS_ICON,
                 title = "Position Offset",
                 rows = {
                     { type = "slider", label = "Offset X", min = -50, max = 50, step = 1,
@@ -1440,7 +1498,7 @@ local function BuildTileDetail(frame, fontPath, t)
                 function(r, g, b)
                     t.color = { r = r, g = g, b = b }
                     DmApply()
-                end, false, 20)
+                end, false, EllesmereUI.INLINE_SWATCH_SIZE)
             colorSwatch:SetPoint("RIGHT", rgn._lastInline or rgn._control, "LEFT", -8, 0)
             rgn._lastInline = colorSwatch
         end
@@ -1455,7 +1513,7 @@ local function BuildTileDetail(frame, fontPath, t)
                 function(r, g, b)
                     t.barBgColor = { r = r, g = g, b = b }
                     DmApply()
-                end, false, 20)
+                end, false, EllesmereUI.INLINE_SWATCH_SIZE)
             bgSwatch:SetPoint("RIGHT", rgn._lastInline or rgn._control, "LEFT", -8, 0)
             rgn._lastInline = bgSwatch
         end
@@ -1711,6 +1769,9 @@ function ns.DMP_RefreshPreview()
         local sv = cfg.sv or p
         local anchor = string.upper(cfg.pos or "center")
         local sz = cfg.size or 18
+        -- Cropped Icons: the icons' height, as the live flow lays them out
+        -- (ns.RFC_IconH; a square run, cfg.color, never crops).
+        local szH = ns.RFC_IconH(sv, sz, cfg.color ~= nil)
         local gap = cfg.spacing or 1
         local dir = cfg.grow or "LEFT"
         local cursor = 0
@@ -1740,12 +1801,15 @@ function ns.DMP_RefreshPreview()
         for i = 1, cfg.count do
             local fr = GetIcon()
             fr._dmSel = cfg.selKey
-            fr:SetSize(sz, sz)
+            fr:SetSize(sz, szH)
             fr:ClearAllPoints()
+            -- Lines stack across the run: rows by the icons' height, columns
+            -- (vertical growth) by their width.
+            local vertical = dir == "DOWN" or dir == "UP"
             local lineOff = 0
             if per > 0 then
                 if i > 1 and (i - 1) % per == 0 then cursor = lineStart end
-                lineOff = math.floor((i - 1) / per) * (sz + gap)
+                lineOff = math.floor((i - 1) / per) * ((vertical and sz or szH) + gap)
             end
             local gx, gy = 0, 0
             if dir == "RIGHT" or dir == "CENTER" then
@@ -1755,10 +1819,10 @@ function ns.DMP_RefreshPreview()
                 gx = -cursor; cursor = cursor + sz + gap
                 gy = (cfg.wrapV == "UP") and lineOff or -lineOff
             elseif dir == "DOWN" then
-                gy = -cursor; cursor = cursor + sz + gap
+                gy = -cursor; cursor = cursor + szH + gap
                 gx = (cfg.wrapH == "LEFT") and -lineOff or lineOff
             elseif dir == "UP" then
-                gy = cursor; cursor = cursor + sz + gap
+                gy = cursor; cursor = cursor + szH + gap
                 gx = (cfg.wrapH == "LEFT") and -lineOff or lineOff
             end
             fr:SetPoint(selfPoint, host, anchor, (cfg.offX or 0) + gx, (cfg.offY or 0) + gy)
@@ -1769,19 +1833,15 @@ function ns.DMP_RefreshPreview()
             else
                 fr._tex:SetTexture(SampleDebuffTexture(i))
                 local z = sv.debuffIconZoom or 0.08
-                fr._tex:SetTexCoord(z, 1 - z, z, 1 - z)
-            end
-            fr:SetAlpha(cfg.alpha)
-            if fr._borderFrame and PP then
-                local bsz = sv.debuffBorderSize or 1
-                if bsz > 0 then
-                    local bc = sv.debuffBorderColor or { r = 0, g = 0, b = 0 }
-                    PP.UpdateBorder(fr._borderFrame, bsz, bc.r or 0, bc.g or 0, bc.b or 0, 1)
-                    fr._borderFrame:Show()
+                local cl, cr, ct, cb = ns.RFC_IconCropCoords(sv, z)
+                if cl then
+                    fr._tex:SetTexCoord(cl, cr, ct, cb)
                 else
-                    fr._borderFrame:Hide()
+                    fr._tex:SetTexCoord(z, 1 - z, z, 1 - z)
                 end
             end
+            fr:SetAlpha(cfg.alpha)
+            ns.RFC_PreviewAuraBorder(fr, fr._borderFrame, sv, "debuffBorder")
             local cd = fr._cooldown
             if cd then
                 local wantSwipe = sv.debuffShowSwipe ~= false
@@ -2343,6 +2403,7 @@ function ns.DMP_BuildPage(pageName, parent, yOffset)
         local addBg = addBtn:CreateTexture(nil, "BACKGROUND")
         addBg:SetAllPoints()
         addBg:SetColorTexture(accentColor.r, accentColor.g, accentColor.b, 0.8)
+        EllesmereUI.RoundBody(addBtn, addBg)
 
         local addLabel = addBtn:CreateFontString(nil, "OVERLAY")
         -- Drop shadow via the shadow FontObject, primed BEFORE SetFont
@@ -2387,7 +2448,7 @@ function ns.DMP_BuildPage(pageName, parent, yOffset)
                 local bg = popup:CreateTexture(nil, "BACKGROUND")
                 bg:SetAllPoints()
                 bg:SetColorTexture(0.067, 0.067, 0.067, 0.95)
-                EllesmereUI.MakeBorder(popup, 1, 1, 1, 0.2, PP)
+                EllesmereUI.MakeRoundedBorder(popup, 1, 1, 1, 0.2, bg)
 
                 -- Pending filter picks for the new tile (wiped on hide)
                 popup._dmFilters = {}
@@ -2493,6 +2554,7 @@ function ns.DMP_BuildPage(pageName, parent, yOffset)
                 local cBg = cBtn:CreateTexture(nil, "BACKGROUND")
                 cBg:SetAllPoints()
                 cBg:SetColorTexture(accentColor.r, accentColor.g, accentColor.b, 0.8)
+                EllesmereUI.RoundBody(cBtn, cBg)
                 local cTx = cBtn:CreateFontString(nil, "OVERLAY")
                 cTx:SetPoint("CENTER")
                 cTx:SetFont(fontPath, 12, "")
@@ -2557,6 +2619,9 @@ function ns.DMP_BuildPage(pageName, parent, yOffset)
         tileY = tileY - ADD_BTN_PAD - ADD_BTN_H - ADD_BTN_PAD
     end
 
+    -- Override list (BM parity; builder lives in the Buff Manager file).
+    tileY = ns.BM_BuildOverrideList(sidebarChild, tileY, sidebarW, fontPath, "dm")
+
     sidebarChild:SetHeight(max(10, math.abs(tileY)))
 
     -------------------------------------------------------------------
@@ -2597,7 +2662,7 @@ function ns.DMP_BuildPage(pageName, parent, yOffset)
         local eyeTex = eyeBtn:CreateTexture(nil, "OVERLAY")
         eyeTex:SetAllPoints()
         eyeTex:SetTexture(ns._dmAllVisible and EYE_INVIS or EYE_VIS)
-        eyeBtn:SetAlpha(0.4)
+        EllesmereUI.SetGlyphAlpha(eyeBtn, 0.4)
 
         eyeBtn:SetScript("OnClick", function()
             ns._dmAllVisible = not ns._dmAllVisible
@@ -2605,11 +2670,11 @@ function ns.DMP_BuildPage(pageName, parent, yOffset)
             if ns.DMP_RefreshPreview then ns.DMP_RefreshPreview() end
         end)
         eyeBtn:SetScript("OnEnter", function(self)
-            self:SetAlpha(0.7)
+            EllesmereUI.SetGlyphAlpha(self, 0.7)
             EllesmereUI.ShowWidgetTooltip(self, "Toggle All Indicators")
         end)
         eyeBtn:SetScript("OnLeave", function(self)
-            self:SetAlpha(0.4)
+            EllesmereUI.SetGlyphAlpha(self, 0.4)
             EllesmereUI.HideWidgetTooltip()
         end)
     end
@@ -2922,7 +2987,7 @@ function ns.BMP_ShowFilterEditor(show, hide)
     popup:EnableMouse(true)
     local popBg = EllesmereUI.SolidTex(popup, "BACKGROUND", 0.077, 0.068, 0.058, 1)
     popBg:SetAllPoints()
-    EllesmereUI.MakeBorder(popup, 1, 1, 1, 0.15)
+    EllesmereUI.MakeRoundedBorder(popup, 1, 1, 1, 0.15, popBg)
     local ppScale = EllesmereUI.GetPopupScale() or 1
     popup:SetScale(ppScale)
 
@@ -3022,7 +3087,8 @@ function ns.BMP_ShowFilterEditor(show, hide)
     side:SetFrameLevel(popup:GetFrameLevel() + 1)
     local sideBg = EllesmereUI.SolidTex(side, "BACKGROUND", 0, 0, 0, 0.35)
     sideBg:SetAllPoints()
-    EllesmereUI.MakeBorder(side, 1, 1, 1, 0.10)
+    -- Flush with the popup's bottom-right corner: same shape, rows clipped to it.
+    EllesmereUI.MakeRoundedBorder(side, 1, 1, 1, 0.10, sideBg, nil, true)
 
     -- Sidebar content scrolls when it outgrows the popup (standard smooth
     -- scroll + thin custom bar; bar shows only on overflow).
@@ -3296,7 +3362,9 @@ function ns.BMP_ShowFilterEditor(show, hide)
             cancelText = EllesmereUI.L("Cancel"),
             onConfirm = function(text)
                 local id = tonumber(text or "")
-                if id and ns.BM2_AddCustomSpell(sel.id, id) then
+                -- Typed: the ID tracks that aura alone (a Search Spells
+                -- pick above keeps the buff's other versions).
+                if id and ns.BM2_AddCustomSpell(sel.id, id, true) then
                     Apply()
                     Rebuild()
                 end
@@ -3361,13 +3429,15 @@ function ns.BMP_ShowFilterEditor(show, hide)
         local boxBg = box:CreateTexture(nil, "BACKGROUND")
         boxBg:SetAllPoints()
         boxBg:SetColorTexture(0.114, 0.106, 0.099, 1)
-        local boxBrd = EllesmereUI.MakeBorder(box, 0.4, 0.4, 0.4, 0.6)
+        local boxBrd = EllesmereUI.MakeRoundedBorder(box, 0.4, 0.4, 0.4, 0.6, boxBg)
         local chk = box:CreateTexture(nil, "ARTWORK")
         chk:SetPoint("TOPLEFT", box, "TOPLEFT", 2, -2)
         chk:SetPoint("BOTTOMRIGHT", box, "BOTTOMRIGHT", -2, 2)
         chk:SetColorTexture(eg.r, eg.g, eg.b, 1)
+        EllesmereUI.RoundBody(box, chk, 2)
         local on = sel.spells[id] and true or false
         local ico = srow:CreateTexture(nil, "ARTWORK")
+        EllesmereUI.SkipListClip(ico)
         ico:SetSize(22, 22)
         ico:SetPoint("LEFT", box, "RIGHT", 6, 0)
         local tex = C_Spell and C_Spell.GetSpellTexture and C_Spell.GetSpellTexture(id)
@@ -3561,14 +3631,15 @@ function ns.BMP_BuildAssignedFilters(parent, sy, ind, fontPath)
                 EllesmereUI:RefreshPage()
             end,
             nil, 12)
-        PP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
+        EllesmereUI.PanelPP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
         rgn._control = cbDD
         rgn._lastInline = nil
         EllesmereUI.RegisterWidgetRefresh(cbDDRefresh)
     end
 
     -- RIGHT: Extra Spells searchable checkbox dropdown; "Custom Spell ID"
-    -- rides the menu as a pinned top action above the search bar.
+    -- rides the menu as a pinned top action above the search bar
+    -- (ns.BM2_SpellIdAction).
     do
         local rgn = row._rightRegion
         if rgn._control then rgn._control:Hide() end
@@ -3578,23 +3649,25 @@ function ns.BMP_BuildAssignedFilters(parent, sy, ind, fontPath)
             for i = 1, #sp do if sp[i] == id then return true end end
             return false
         end
-        local function ShowCustomIdPopup()
-            EllesmereUI:ShowInputPopup({
-                title = EllesmereUI.L("Add Spell ID"),
-                message = EllesmereUI.L("Enter the spell ID to track on this indicator."),
-                confirmText = EllesmereUI.L("Add"),
-                cancelText = EllesmereUI.L("Cancel"),
-                onConfirm = function(text)
-                    local id = tonumber(text or "")
-                    if id and id > 0 and not HasDirect(id) then
-                        ind.spells = ind.spells or {}
-                        ind.spells[#ind.spells + 1] = id
-                        if ns.ReloadFrames then ns.ReloadFrames() end
-                        EllesmereUI:RefreshPage(true)
-                    end
-                end,
-            })
-        end
+        -- A typed ID tracks that aura alone, not the rest of its curated
+        -- family; typing one already picked from Presets narrows it the same
+        -- way. (WoW Forever writes no mark: a typed rank stands for every
+        -- rank, and one that came with a profile stays as it is.)
+        local idAction = ns.BM2_SpellIdAction(function(id)
+            local ex = ind.exactSpells
+            local was = ex and ex[id]
+            local added = not HasDirect(id)
+            if added then
+                ind.spells = ind.spells or {}
+                ind.spells[#ind.spells + 1] = id
+            end
+            ns.BM2_SetSpellExact(ind, id, true)
+            ex = ind.exactSpells
+            if added or (ex and ex[id]) ~= was then
+                if ns.ReloadFrames then ns.ReloadFrames() end
+                EllesmereUI:RefreshPage(true)
+            end
+        end)
         -- Universe = curated preset primaries (name-sorted) plus any custom
         -- ids already on the indicator that fall outside it.
         -- Two groups: "Selected" = everything currently assigned (universe
@@ -3647,9 +3720,7 @@ function ns.BMP_BuildAssignedFilters(parent, sy, ind, fontPath)
             end
             table.sort(selected, ByLabel)
             table.sort(rest, ByLabel)
-            local items = {
-                { isTopAction = true, label = "Custom Spell ID", onClick = ShowCustomIdPopup },
-            }
+            local items = { idAction }
             if #selected > 0 then
                 items[#items + 1] = { isHeader = true, label = "Selected" }
                 for i = 1, #selected do items[#items + 1] = selected[i] end
@@ -3670,11 +3741,14 @@ function ns.BMP_BuildAssignedFilters(parent, sy, ind, fontPath)
                     for i = #ind.spells, 1, -1 do
                         if ind.spells[i] == k then table.remove(ind.spells, i) end
                     end
+                    -- The typed mark leaves with the entry: a later pick from
+                    -- Presets keeps the curated family.
+                    ns.BM2_SetSpellExact(ind, k, false)
                 end
                 if ns.ReloadFrames then ns.ReloadFrames() end
             end,
             nil, 10, true)
-        PP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
+        EllesmereUI.PanelPP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
         rgn._control = cbDD
         rgn._lastInline = nil
         EllesmereUI.RegisterWidgetRefresh(cbDDRefresh)
@@ -3688,7 +3762,7 @@ function ns.BMP_BuildAssignedFilters(parent, sy, ind, fontPath)
     local showInCfg = { type = "dropdown", text = "Show In",
         values = { both = "Raid and Party", raid = "Raid Only", party = "Party Only" },
         order = { "both", "raid", "party" },
-        tooltip = "Party frames in arenas and small raids count as Party; Friendly Boss frames count as Raid.",
+        tooltip = "Arena and small-raid party frames count as Party; boss frames as Raid.",
         disabled = function() return ind.anchorTo ~= nil end,
         disabledTooltip = "Remove the Anchor To position",
         getValue = function()
@@ -3702,7 +3776,13 @@ function ns.BMP_BuildAssignedFilters(parent, sy, ind, fontPath)
         setValue = function(v)
             if v == "raid" or v == "party" then ind.showIn = v else ind.showIn = nil end
             if ns.BM2_Invalidate then ns.BM2_Invalidate() end
-            if ns.ReloadFrames then ns.ReloadFrames() end
+            -- Frames and preview: the preview shows the indicator only on the
+            -- side of its Raid / Party switch that renders it.
+            if ns._bmReloadAndUpdate then
+                ns._bmReloadAndUpdate()
+            elseif ns.ReloadFrames then
+                ns.ReloadFrames()
+            end
         end }
 
     -- CUSTOM ORDER (icon/square indicators, beside Show In): opt-in fixed
@@ -3747,7 +3827,7 @@ function ns.BMP_BuildAssignedFilters(parent, sy, ind, fontPath)
         local orow
         orow, hh = W:DualRow(parent, sy, showInCfg,
             { type = "toggle", text = "Custom Order",
-              tooltip = "Show this indicator's buffs in the exact order you arrange (the first 10 arranged buffs are guaranteed; any beyond follow the default sorting).",
+              tooltip = "Shows buffs in your arranged order. Only the first 10 are guaranteed.",
               getValue = function() return ind.customOrder == true end,
               setValue = function(v)
                   ind.customOrder = v or nil

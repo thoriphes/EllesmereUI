@@ -149,7 +149,8 @@ end
 -------------------------------------------------------------------------------
 --  Dynamic Profession: a dynamicprofession slot names a POSITION (1/2 = the
 --  two primary professions in GetProfessions order, 3/4/5 = Cooking, Fishing,
---  Archaeology), resolved live to that profession's opener spell, or with
+--  Archaeology; on WoW Forever 5 is First Aid, which holds that third
+--  GetProfessions slot there), resolved live to that profession's opener spell, or with
 --  slot.extra its second non-passive spell. slot.specialization resolves the
 --  first known specialization ability for Mining, Herbalism, or Skinning.
 --  Unlearned positions and professions with no second ability resolve to nil
@@ -233,7 +234,16 @@ ns.ProfessionPositionName = function(index, extra, specialization)
     local base
     if index == 3 then base = COOKING or "Cooking"
     elseif index == 4 then base = FISHING or "Fishing"
-    elseif index == 5 then base = ARCHAEOLOGY or "Archaeology"
+    elseif index == 5 then
+        -- WoW Forever's professions book reads GetProfessions as prof1, prof2,
+        -- First Aid, fishing, cooking: there the position is First Aid, named
+        -- by its skill line (129) as the client spells it.
+        if EllesmereUI.IS_FOREVER then
+            base = C_TradeSkillUI.GetTradeSkillDisplayName(129)
+            if type(base) ~= "string" or base == "" then base = EllesmereUI.L("First Aid") end
+        else
+            base = ARCHAEOLOGY or "Archaeology"
+        end
     else base = EllesmereUI.Lf("Profession %1$d", index or 0)
     end
     if specialization then
@@ -264,6 +274,32 @@ function ns.OutfitSlots()
                 kind = "outfit", id = info.outfitID, name = info.name,
                 icon = ns.OutfitIcon(info) or { atlas = "poi-transmogrifier" },
             }
+        end
+    end
+    return out
+end
+
+-- Set IDs are character-local even when the palette is shared.
+local function EquipmentSetOwner()
+    local guid = UnitGUID("player")
+    if not issecretvalue(guid) then return guid end
+end
+
+function ns.EquipmentSetInfo(slot)
+    if type(slot.id) ~= "number" or type(slot.owner) ~= "string"
+        or slot.owner ~= EquipmentSetOwner() then return end
+    return C_EquipmentSet.GetEquipmentSetInfo(slot.id)
+end
+
+function ns.EquipmentSetSlots()
+    local out = {}
+    local owner = EquipmentSetOwner()
+    if not owner then return out end
+    for _, id in ipairs(C_EquipmentSet.GetEquipmentSetIDs()) do
+        local name, icon = C_EquipmentSet.GetEquipmentSetInfo(id)
+        if name then
+            out[#out + 1] = { kind = "equipmentset", id = id, owner = owner,
+                             name = name, icon = icon }
         end
     end
     return out
@@ -397,17 +433,19 @@ do
     -- Forever also splits the spellbook and the talents into two micro
     -- buttons. Its combined button still exists but opens on whichever tab
     -- was last shown, so there the spellbook entry clicks the spellbook's own
-    -- button and a Talents entry follows it.
+    -- button and a Talents entry follows it. Forever Essentials' routes come
+    -- first: they open its Classic Spellbook and Classic Talents while those
+    -- are on and click the micro buttons otherwise.
     if EllesmereUI.IS_FOREVER then
         for _, def in ipairs(PANELS) do
             if def.key == "greatvault" then def.fire = nil end
         end
         for i, def in ipairs(PANELS) do
             if def.key == "spellbook" then
-                def.button, def.label, def.default = "SpellbookMicroButton", "SPELLBOOK", "Spellbook"
+                def.button, def.label, def.default = { "EUI_SpellbookRoute", "SpellbookMicroButton" }, "SPELLBOOK", "Spellbook"
                 tinsert(PANELS, i + 1, { key = "talents",
                     icon = ART .. "menu-achievements.png",
-                    button = "TalentMicroButton",
+                    button = { "EUI_TalentsRoute", "TalentMicroButton" },
                     label = "TALENTS",                  default = "Talents" })
                 break
             end
@@ -480,6 +518,71 @@ do
                 out[#out + 1] = { kind = "panel", key = def.key }
             end
         end
+        return out
+    end
+end
+
+-------------------------------------------------------------------------------
+--  Emotes: one entry per emote the client knows, stored by TOKEN ("DANCE"),
+--  which is the same in every language, while the command is not ("/dance",
+--  "/danse" on a French client). The command is looked up from the token when
+--  the attributes are written and fired as macro text from the secure button,
+--  the markers' route. An entry is named by its command, slash included, in
+--  the client's language. Every emote draws one glyph
+--  (media\micromenu\quickdraw-emote.png), and the paint writes the name in its
+--  empty lower band.
+-------------------------------------------------------------------------------
+do
+    ns.EMOTE_ICON = "Interface\\AddOns\\EllesmereUI\\media\\micromenu\\quickdraw-emote.png"
+
+    -- token -> { token, command, name }, and the same records as a list,
+    -- built on first use (the emote strings are global strings).
+    local byToken, list
+
+    local function Build()
+        byToken, list = {}, {}
+        -- Indexes have gaps, so the walk runs to the client's own ceiling
+        -- rather than stopping at the first missing one.
+        for i = 1, (MAXEMOTEINDEX or 1000) do
+            local token = _G["EMOTE" .. i .. "_TOKEN"]
+            local cmd = _G["EMOTE" .. i .. "_CMD1"]
+            -- Several indexes alias one token; the first is the emote's own.
+            if type(token) == "string" and type(cmd) == "string"
+               and cmd:sub(1, 1) == "/" and not byToken[token] then
+                -- Named by the command it fires (some locales list an English
+                -- command first, frFR HELLO among them).
+                local rec = { token = token, command = cmd, name = cmd }
+                byToken[token] = rec
+                list[#list + 1] = rec
+            end
+        end
+    end
+
+    local function Emote(slot)
+        if not slot or type(slot.token) ~= "string" then return nil end
+        if not byToken then Build() end
+        return byToken[slot.token]
+    end
+
+    -- The command this entry fires, or nil for a token this client has not got.
+    ns.EmoteCommand = function(slot)
+        local rec = Emote(slot)
+        return rec and rec.command
+    end
+
+    -- The name drawn on the entry: its command. A token this client does not
+    -- know still names itself, as a command the way the game's own read.
+    ns.EmoteName = function(slot)
+        local rec = Emote(slot)
+        if rec then return rec.name end
+        return slot and type(slot.token) == "string" and ("/" .. slot.token:lower()) or nil
+    end
+
+    -- Candidate slots for the picker, one per emote.
+    ns.EmoteSlots = function()
+        if not list then Build() end
+        local out = {}
+        for i = 1, #list do out[i] = { kind = "emote", token = list[i].token } end
         return out
     end
 end

@@ -93,6 +93,12 @@ local _rules     = {}                                  -- all live rules this sp
 local _auraRules = {}                                  -- subset: aura trigger
 local _customRules = {}                                -- subset: function trigger
 local _castMap   = {}                                  -- castSpellID -> { rule, ... }
+-- Cast rules with an item whose data had not loaded when they were mapped
+-- (login, /reload): rule -> { itemID = true }. ITEM_DATA_LOAD_RESULT maps them
+-- again as the data lands, registered only while a rule waits. Settled: the
+-- items whose load answered since the last re-arm, never waited on again.
+local _pendingCastRules = {}
+local _settledCastItems = {}
 local _needAura  = false
 local _needCast  = false
 local _windows   = setmetatable({}, { __mode = "k" })  -- rule -> { start, dur, expiry }
@@ -117,8 +123,18 @@ local _hasUserRules = false                             -- any profile (user) ru
 -- answers hang on a druid exception aura (_formAuraRules) re-evaluate alone
 -- when the UNIT_AURA payload shows one coming or going (ns.CdmFormAuraEdge).
 local _needUsable, _needForms, _needFormAuras, _formSeen = false, false, false, nil
+-- Any cd-state rule with a Stance Bar hide (EllesmereUICdmStanceBar.lua): a
+-- stance bar page change (UPDATE_BONUS_ACTIONBAR, UPDATE_STEALTH for Prowl),
+-- and the player's UNIT_AURA for a WoW Forever druid's powershift.
+local _needStance = false
 local _formAuraRules = {}
 local _formAuraQueued = false
+-- The cd-state rules on Hidden Until Castable (CD_STATE_HIDE power; spells
+-- only): the player's power joins the edges while one exists. Power moves on
+-- every frame while a resource regenerates or decays, so its events only ask
+-- these rules, once a frame (_power.Flush), and a rule is evaluated when its
+-- "cannot cast" answer flipped (rule._castNo, the last one).
+local _power = { rules = {} }
 
 -- CD-ready sound "armed" state, keyed by ability so it survives the rule-object
 -- churn of FakeActive_Rearm (rebuilds are frequent in M+ and would otherwise eat
@@ -129,7 +145,7 @@ local _cdrArmedByKey = {}
 local GetOverlay, ResolveSwipeColor, IconTexture, ApplyToFrame, ApplyRule, RaiseOverlayBorders, RestoreOverlayBorders
 local EnsureTicker, OpenWindow, CloseWindow, CloseAll, CastWindow
 local OpenFromAura, EvalCustom, InitialStamp, OnEvent, UpdateListeners
-local ResolveCastSpells, PresetAltItemIDs
+local ResolveCastSpells, PresetAltItemIDs, RetryPendingCasts
 local PresetOnCD, ApplyCdState, RestoreAllCdState, EvalCdStateNow, QueueCdStateEval, QueueFormAuraEval
 
 -- ---------------------------------------------------------------------------
@@ -279,7 +295,7 @@ RestoreOverlayBorders = function(iconFrame, o)
     o._brdSavedLvl, o._sbSavedLvl, o._brdRaised = nil, nil, false
 end
 
--- Active swipe colour: class, custom, or default gold. Drives our own swipe.
+-- Active swipe color: class, custom, or default gold. Drives our own swipe.
 ResolveSwipeColor = function(ss)
     local cr, cg, cb
     if ss and ss.activeSwipeClassColor then
@@ -420,7 +436,7 @@ ApplyToFrame = function(iconFrame, rule, win)
         end
         -- Feed the active glow + border the underlying icon's shape / border so
         -- Shape Glow masks to the shape (it reads the shape from its glow frame's
-        -- parent FC) and Active Border can recolour the real (now-raised) border.
+        -- parent FC) and Active Border can recolor the real (now-raised) border.
         local ufd  = ns._hookFrameData and ns._hookFrameData[iconFrame]
         local uifc = ns._ecmeFC and ns._ecmeFC[iconFrame]
         o.borderFrame = (ufd and ufd.borderFrame) or nil
@@ -458,8 +474,15 @@ end
 -- moves between bars. Those settings must not decorate a native viewer icon
 -- when the spell is later added through normal CDM tracking.
 local function IsInjectedFrame(f)
-    return (f._isCustomSpellFrame or f._isRacialFrame or f._isPresetFrame
-            or f._isItemPresetFrame or f._isTrinketFrame) and true or false
+    if f._isCustomSpellFrame or f._isRacialFrame or f._isPresetFrame
+       or f._isItemPresetFrame or f._isTrinketFrame then
+        return true
+    end
+    -- Blizzard's own potion / healthstone row claimed under an item preset key
+    -- (EUI_CDM_HookReanchor.lua, Phase 1) renders as that preset: its settings
+    -- are the preset menu's, like a racial Blizzard tracks natively.
+    local fc = ns._ecmeFC and ns._ecmeFC[f]
+    return ns.IsItemPresetKey(fc and fc.spellID)
 end
 ns.CdmIsInjectedFrame = IsInjectedFrame
 
@@ -736,7 +759,7 @@ end
                         tc:SetFrameLevel(cd:GetFrameLevel() + 5)
                         local fs = tc:CreateFontString(nil, "OVERLAY")
                         local cdFont = (EllesmereUI.GetFontPath("cdm"))
-                            or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\Expressway.TTF"
+                            or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\EUI Highway.ttf"
                         local fsScale = (scale and scale > 0.01) and scale or 1
                         local cdSize = ((ss and ss.cooldownFontSize) or (bd and bd.cooldownFontSize) or 12) / fsScale
                         if EllesmereUI.ApplyIconTextFont then
@@ -978,25 +1001,31 @@ InitialStamp = function()
     for i = 1, #_customRules do EvalCustom(_customRules[i]) end
 end
 
--- updateInfo: UNIT_AURA's payload (UNIT_SPELLCAST_SUCCEEDED's cast GUID, unused)
+-- updateInfo: UNIT_AURA's payload (UNIT_SPELLCAST_SUCCEEDED's cast GUID, unused);
+-- ITEM_DATA_LOAD_RESULT brings the item ID in unit and the success flag in updateInfo
 OnEvent = function(self, event, unit, updateInfo, spellID)
-    if event == "UNIT_AURA" then
+    if event == "UNIT_POWER_FREQUENT" or event == "RUNE_POWER_UPDATE" then
+        -- Hidden Until Castable: its rules are asked on the next frame.
+        _power.frame:Show()
+    elseif event == "UNIT_AURA" then
         -- Registered for aura rules, or for form rules: a powershift's return,
         -- and the exception auras a form rule can hang on
         if _needAura then
             for i = 1, #_auraRules do OpenFromAura(_auraRules[i]) end
             for i = 1, #_customRules do EvalCustom(_customRules[i]) end
         end
-        if _needForms then
+        if _needForms or (_needStance and ns.CdmStanceBarFormAura) then
             local form = ns.CdmCurrentFormID()
             if form ~= _formSeen then
                 _formSeen = form
-                ns.CdmRetryUnreadForms()
+                if _needForms then ns.CdmRetryUnreadForms() end
                 QueueCdStateEval()
             elseif _needFormAuras and ns.CdmFormAuraEdge(updateInfo, "preset") then
                 QueueFormAuraEval()
             end
         end
+    elseif event == "ITEM_DATA_LOAD_RESULT" then
+        RetryPendingCasts(unit, updateInfo)
     elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
         _lastCast = spellID
         local hits = spellID and _castMap[spellID]
@@ -1023,6 +1052,9 @@ OnEvent = function(self, event, unit, updateInfo, spellID)
         if unit == 13 or unit == 14 then
             ns.FakeActive_Rearm()
         end
+    elseif event == "UPDATE_BONUS_ACTIONBAR" or event == "UPDATE_STEALTH" then
+        -- A Stance Bar edge.
+        QueueCdStateEval()
     elseif event == "PLAYER_REGEN_ENABLED" or event == "SPELL_UPDATE_USABLE"
         or event == "UPDATE_SHAPESHIFT_FORM" then
         -- Combat end: cooldown reads were secret-dropped during combat, so any
@@ -1044,18 +1076,43 @@ UpdateListeners = function()
             _events = CreateFrame("Frame")
             _events:SetScript("OnEvent", OnEvent)
         end
-        if _needAura or _needForms then _events:RegisterUnitEvent("UNIT_AURA", "player")
+        if _needAura or _needForms or (_needStance and ns.CdmStanceBarFormAura) then
+            _events:RegisterUnitEvent("UNIT_AURA", "player")
         else _events:UnregisterEvent("UNIT_AURA") end
         if _needCast then _events:RegisterUnitEvent("UNIT_SPELLCAST_SUCCEEDED", "player")
         else _events:UnregisterEvent("UNIT_SPELLCAST_SUCCEEDED") end
+        if next(_pendingCastRules) then _events:RegisterEvent("ITEM_DATA_LOAD_RESULT")
+        else _events:UnregisterEvent("ITEM_DATA_LOAD_RESULT") end
         if _needForms then _events:RegisterEvent("UPDATE_SHAPESHIFT_FORM")
         else _events:UnregisterEvent("UPDATE_SHAPESHIFT_FORM") end
+        if _needStance then
+            _events:RegisterEvent("UPDATE_BONUS_ACTIONBAR")
+            _events:RegisterEvent("UPDATE_STEALTH")
+        else
+            _events:UnregisterEvent("UPDATE_BONUS_ACTIONBAR")
+            _events:UnregisterEvent("UPDATE_STEALTH")
+        end
         -- Combat end re-syncs cd-state once: cooldown reads secret-drop during
         -- combat, so the first plain read corrects anything painted fail-open.
         if #_cdStateRules > 0 then _events:RegisterEvent("PLAYER_REGEN_ENABLED")
         else _events:UnregisterEvent("PLAYER_REGEN_ENABLED") end
         if _needUsable then _events:RegisterEvent("SPELL_UPDATE_USABLE")
         else _events:UnregisterEvent("SPELL_UPDATE_USABLE") end
+        -- Every power type; a Death Knight's runes come back through
+        -- RUNE_POWER_UPDATE.
+        if #_power.rules > 0 then
+            if not _power.frame then
+                _power.frame = CreateFrame("Frame")
+                _power.frame:Hide()
+                _power.frame:SetScript("OnUpdate", _power.Flush)
+            end
+            _events:RegisterUnitEvent("UNIT_POWER_FREQUENT", "player")
+            _events:RegisterEvent("RUNE_POWER_UPDATE")
+        else
+            _events:UnregisterEvent("UNIT_POWER_FREQUENT")
+            _events:UnregisterEvent("RUNE_POWER_UPDATE")
+            if _power.frame then _power.frame:Hide() end
+        end
         -- Trinket swaps only matter when the player actually uses custom states.
         if _hasUserRules then _events:RegisterEvent("PLAYER_EQUIPMENT_CHANGED")
         else _events:UnregisterEvent("PLAYER_EQUIPMENT_CHANGED") end
@@ -1064,11 +1121,38 @@ UpdateListeners = function()
     end
 end
 
+-- Item ID -> the cast spell IDs the consumables catalogue knows ahead
+-- (EllesmereUI.CONSUMABLES spellIDs, the IDs the Tracking Bars potion presets
+-- trigger on too), so a potion or healthstone rule maps before its item data
+-- has loaded.
+local _knownItemCasts
+local function KnownItemCasts(itemID)
+    if not _knownItemCasts then
+        local families = EllesmereUI.CONSUMABLES
+        _knownItemCasts = {}
+        -- A family's own item wins over another family's alternate: 224464 is
+        -- the Demonic Healthstone, also listed as a Healthstone alternate.
+        for _, family in pairs(families) do
+            if family.spellIDs then _knownItemCasts[family.itemID] = family.spellIDs end
+        end
+        for _, family in pairs(families) do
+            if family.spellIDs then
+                for _, id in ipairs(family.altItemIDs or {}) do
+                    if not _knownItemCasts[id] then _knownItemCasts[id] = family.spellIDs end
+                end
+            end
+        end
+    end
+    return _knownItemCasts[itemID]
+end
+
 -- Spell ids whose successful cast should open a rule's window. For positive
 -- keys: the spell (and its live override). For negative keys (item presets):
--- the item's on-use spell. -13 / -14 are the equipped trinket slots.
+-- the item's on-use spell and the cast IDs known ahead for it. -13 / -14 are
+-- the equipped trinket slots. An item key also returns the items whose on-use
+-- spell cannot be read yet ({ itemID = true }: data not loaded).
 ResolveCastSpells = function(key)
-    local out = {}
+    local out, pending = {}, nil
     if key > 0 then
         out[#out + 1] = key
         if C_SpellBook and C_SpellBook.FindSpellOverrideByID then
@@ -1076,6 +1160,29 @@ ResolveCastSpells = function(key)
             if ov and ov > 0 and ov ~= key then out[#out + 1] = ov end
         end
     else
+        pending = {}
+        local seen = {}
+        local function ItemSpell(itemID)
+            local known = KnownItemCasts(itemID)
+            if known then
+                for _, spellID in ipairs(known) do
+                    if not seen[spellID] then
+                        seen[spellID] = true
+                        out[#out + 1] = spellID
+                    end
+                end
+            end
+            local _, spellID = C_Item.GetItemSpell(itemID)
+            if spellID then
+                if not seen[spellID] then
+                    seen[spellID] = true
+                    out[#out + 1] = spellID
+                end
+            elseif not known and not _settledCastItems[itemID] and C_Item.IsItemDataCachedByID
+                and not C_Item.IsItemDataCachedByID(itemID) then
+                pending[itemID] = true
+            end
+        end
         local itemID
         local slot = ns.SlotIDFromKey and ns.SlotIDFromKey(key)
         if slot then
@@ -1090,35 +1197,23 @@ ResolveCastSpells = function(key)
             -- an on-use spell, hence the dedupe.
             local chain = ns.GetPresetPotChain and ns.GetPresetPotChain(itemID)
             if chain then
-                local seen = {}
                 for i = 1, #chain do
-                    local _, spID = C_Item.GetItemSpell(chain[i])
-                    if spID and not seen[spID] then
-                        seen[spID] = true
-                        out[#out + 1] = spID
-                    end
+                    ItemSpell(chain[i])
                 end
             else
-                local _, spID = C_Item.GetItemSpell(itemID)
-                if spID then out[#out + 1] = spID end
+                ItemSpell(itemID)
                 -- Other family presets (primary id only): map each alternate's
                 -- on-use spell too (Demonic Healthstone, other mana pot ranks).
                 local alts = PresetAltItemIDs(itemID)
                 if alts then
-                    local seen = {}
-                    if spID then seen[spID] = true end
                     for i = 1, #alts do
-                        local _, altSp = C_Item.GetItemSpell(alts[i])
-                        if altSp and not seen[altSp] then
-                            seen[altSp] = true
-                            out[#out + 1] = altSp
-                        end
+                        ItemSpell(alts[i])
                     end
                 end
             end
         end
     end
-    return out
+    return out, pending
 end
 
 -- ---------------------------------------------------------------------------
@@ -1255,7 +1350,7 @@ local function FrameBaseAlpha(fc)
 end
 
 -- cas is the rule's styling entry (passed in so a trinket, whose frame key is a
--- slot, still gets the per-item glow colour). Marks the frame "touched" so the
+-- slot, still gets the per-item glow color). Marks the frame "touched" so the
 -- restore pass below can find it even after the trinket has been swapped out.
 -- hide and glow are the two halves of the effect (ns.CdStateOf), each applied
 -- on its own: the hide runs on hideCD (the form alone, or unusable counting as
@@ -1438,11 +1533,18 @@ local function EvalCdStateRule(rule, icons, FCt)
     local hide, glow = ns.CdStateOf(cas)
     local soundKey = cas and cas.cdReadySoundKey
     if soundKey == "none" then soundKey = nil end
-    if hide or glow or soundKey then
-        local onCD = PresetOnCD(rule.spellID)
+    local stance = ns.CdmStanceBarOf(cas)
+    if hide or glow or soundKey or stance then
+        -- WoW Forever: a typed spell's icon reads another rank of it
+        -- (ns._cdmRankOf, kept by the injection); the cooldown, the usable
+        -- test and the form test are that rank's, the rule stays the typed ID's.
+        local cdKey = rule.spellID
+        local rankOf = ns._cdmRankOf
+        if rankOf then cdKey = rankOf[cdKey] or cdKey end
+        local onCD = PresetOnCD(cdKey)
         -- Separate read for the Hidden (CD Ready) effects: a charge spell is
         -- ready only at max charges (items fall through to "not onCD").
-        local ready = PresetCdReady(rule.spellID, onCD)
+        local ready = PresetCdReady(cdKey, onCD)
         -- Hidden Until Usable paints as Hidden (On CD) with "not usable"
         -- counting as unavailable, Hidden Outside Form/Stance with only the
         -- form deciding (ns.CD_STATE_HIDE); the glow and the sound below keep
@@ -1452,9 +1554,20 @@ local function EvalCdStateRule(rule, icons, FCt)
         if m and (m.usable or m.form) then
             hide = m.shift and "hiddenOnCDShift" or "hiddenOnCD"
             if m.form then
-                hideCD = PresetSpellTest(rule.spellID, ns.CdmSpellOutsideForm)
+                hideCD = PresetSpellTest(cdKey, ns.CdmSpellOutsideForm)
             elseif not onCD then
-                hideCD = PresetSpellTest(rule.spellID, ns.CdmSpellNotUsable)
+                hideCD = PresetSpellTest(cdKey, m.power and ns.CdmSpellNotCastable or ns.CdmSpellNotUsable)
+            end
+        end
+        -- Stance Bar: hidden on (or off) a stance bar page whatever the
+        -- cooldown, with its own Shift Icons choice; alone it never hides on
+        -- the cooldown.
+        if stance then
+            local sHide, sShift = ns.CdmStanceBarHidden(stance)
+            if sHide then
+                hide, hideCD = sShift and "hiddenOnCDShift" or "hiddenOnCD", true
+            elseif not hide then
+                hide, hideCD = "hiddenOnCD", false
             end
         end
         local sid = rule.spellID
@@ -1510,6 +1623,29 @@ EvalCdStateNow = function()
     end
 end
 
+-- Hidden Until Castable on a preset or a spell added by ID: one probe a
+-- frame, however many power events came (energy and combo points, runic power
+-- and each rune), and only a rule whose answer flipped is evaluated. The test
+-- is the evaluator's own (the drawn rank's on WoW Forever).
+_power.Flush = function(self)
+    self:Hide()
+    local icons = ns.cdmBarIcons
+    local FCt = ns._ecmeFC
+    if not icons or not FCt then return end
+    local rankOf = ns._cdmRankOf
+    local rules = _power.rules
+    for i = 1, #rules do
+        local rule = rules[i]
+        local key = rule.spellID
+        if rankOf then key = rankOf[key] or key end
+        local no = PresetSpellTest(key, ns.CdmSpellNotCastable)
+        if no ~= rule._castNo then
+            rule._castNo = no
+            EvalCdStateRule(rule, icons, FCt)
+        end
+    end
+end
+
 -- After an exception aura came or went (ns.CdmFormAuraEdge): only the form
 -- rules that hang on one, unless a full pass is queued for the same frame.
 local function RunFormAuraEval()
@@ -1530,14 +1666,57 @@ QueueFormAuraEval = function()
 end
 
 local function MapCast(rule)
-    local spells = ResolveCastSpells(rule.triggerSpellID or rule.spellID)
+    local spells, pending = ResolveCastSpells(rule.triggerSpellID or rule.spellID)
+    _pendingCastRules[rule] = pending and next(pending) and pending or nil
+    -- WoW Forever: a cast reports the rank cast, which for a typed spell is
+    -- the rank its icon reads (ns._cdmRankOf).
+    local rankOf = ns._cdmRankOf
+    local rk = rankOf and not rule.triggerSpellID and rankOf[rule.spellID]
+    if rk then spells[#spells + 1] = rk end
     for i = 1, #spells do
         local sp = spells[i]
         local list = _castMap[sp]
         if not list then list = {}; _castMap[sp] = list end
-        list[#list + 1] = rule
+        -- A rule maps again when one of its items loads (RetryPendingCasts):
+        -- a spell it already had keeps one entry.
+        local found = false
+        for j = 1, #list do
+            if list[j] == rule then found = true; break end
+        end
+        if not found then list[#list + 1] = rule end
     end
     _needCast = true
+end
+
+-- ITEM_DATA_LOAD_RESULT: each rule waiting on the item maps again once it has
+-- loaded (its other items may still wait), or stops waiting on it after a
+-- failed load. Either way the item is settled until the next re-arm, and the
+-- listener goes once no rule waits.
+RetryPendingCasts = function(itemID, success)
+    local changed = false
+    for rule, pending in pairs(_pendingCastRules) do
+        if pending[itemID] then
+            _settledCastItems[itemID] = true
+            if success then
+                MapCast(rule)
+            else
+                pending[itemID] = nil
+                if not next(pending) then _pendingCastRules[rule] = nil end
+            end
+            changed = true
+        end
+    end
+    if changed and not next(_pendingCastRules) then UpdateListeners() end
+end
+
+-- The rank a typed spell's icon reads changed (the injection, WoW Forever):
+-- its cast rules map the new rank and the state rules read it at once.
+function ns.FakeActive_RankChanged(sid)
+    for i = 1, #_rules do
+        local rule = _rules[i]
+        if rule.spellID == sid and rule.trigger == "cast" then MapCast(rule) end
+    end
+    QueueCdStateEval()
 end
 
 local function AddRule(rule)
@@ -1579,7 +1758,7 @@ function ns.FakeActive_OnIconRestyled(iconFrame)
     local bd = barKey and ns.barDataByKey and ns.barDataByKey[barKey]
     IconTexture(iconFrame, o, o._rule)
     if ns.ApplyShapeToOverlay then ns.ApplyShapeToOverlay(iconFrame, o.icon, o.cd, bd) end
-    -- Re-apply Duration Text styling too (the font/size/colour may have changed).
+    -- Re-apply Duration Text styling too (the font/size/color may have changed).
     if ns.StyleOverlayCooldownText then
         ns.StyleOverlayCooldownText(o.cd, bd, o._ss, iconFrame:GetScale())
     end
@@ -1594,10 +1773,10 @@ function ns.FakeActive_OnIconRestyled(iconFrame)
     o._brdRaised = false
     RaiseOverlayBorders(iconFrame, o, bd)
     -- Re-feed the active glow / border the underlying shape + border refs, then
-    -- re-apply so a glow-colour / active-border edit takes effect live (the glow
-    -- only restarts if its style/colour actually changed). ApplyShapeToCDMIcon
-    -- just reset the shape border to its configured colour, so drop the stale
-    -- saved colour first to re-capture it for restore-on-falloff.
+    -- re-apply so a glow-color / active-border edit takes effect live (the glow
+    -- only restarts if its style/color actually changed). ApplyShapeToCDMIcon
+    -- just reset the shape border to its configured color, so drop the stale
+    -- saved color first to re-capture it for restore-on-falloff.
     local ufd  = ns._hookFrameData and ns._hookFrameData[iconFrame]
     local uifc = ns._ecmeFC and ns._ecmeFC[iconFrame]
     o.borderFrame = (ufd and ufd.borderFrame) or nil
@@ -1654,10 +1833,14 @@ function ns.FakeActive_Rearm()
     RestoreAllCdState()  -- un-hide / un-glow icons from the outgoing rule set
     CloseAll()
     wipe(_rules); wipe(_auraRules); wipe(_customRules); wipe(_castMap); wipe(_cdStateRules)
+    wipe(_pendingCastRules)
+    wipe(_settledCastItems)
     -- Re-read rather than wipe: a re-arm during the login window would leave
     -- the map empty and the lazy refresh in KeyMatches would just rebuild it.
     RefreshSlotItemKeys()
     _needAura, _needCast, _armed, _hasUserRules, _needUsable, _needForms, _needFormAuras = false, false, false, false, false, false, false
+    _needStance = false
+    wipe(_power.rules)
     if FA121 then FA121.BeginSweep() end
 
     -- 1. Built-in rules (class/spec gated).
@@ -1696,7 +1879,8 @@ function ns.FakeActive_Rearm()
             -- Explicit false = a per-trinket "None" blocking the slot's bar-apply
             -- value from showing through; ns.CdStateOf reads it as none.
             local hide, glow = ns.CdStateOf(cas)
-            local hasCd = hide ~= nil or glow ~= nil
+            local stance = ns.CdmStanceBarOf(cas)
+            local hasCd = hide ~= nil or glow ~= nil or stance ~= nil
             local hasSound = cas.cdReadySoundKey ~= nil and cas.cdReadySoundKey ~= "none"
             -- Keep Colored (On CD) and Ignore Resource Cost need no rule of their
             -- own -- preset frames read them directly (PresetKeepsColor,
@@ -1718,7 +1902,12 @@ function ns.FakeActive_Rearm()
                 _cdStateRules[#_cdStateRules + 1] = rule
                 local m = hide and ns.CD_STATE_HIDE[hide]
                 if m and m.usable then _needUsable = true end
+                -- An item key never reads unusable (PresetSpellTest).
+                if m and m.power and matchKey > 0 then
+                    _power.rules[#_power.rules + 1] = rule
+                end
                 if m and m.form then _needForms = true end
+                if stance then _needStance = true end
             end
         end
         local eq13 = GetInventoryItemID and GetInventoryItemID("player", 13) or nil
@@ -1757,6 +1946,19 @@ function ns.FakeActive_Rearm()
     SyncFormAuraRules()
     _armed = #_rules > 0
     UpdateListeners()
+    -- Ask once for each item a cast trigger waits on; the answers arrive through
+    -- ITEM_DATA_LOAD_RESULT, registered just above.
+    if next(_pendingCastRules) and C_Item and C_Item.RequestLoadItemDataByID then
+        local requested = {}
+        for _, pending in pairs(_pendingCastRules) do
+            for itemID in pairs(pending) do
+                if not requested[itemID] then
+                    requested[itemID] = true
+                    C_Item.RequestLoadItemDataByID(itemID)
+                end
+            end
+        end
+    end
     if #_cdStateRules > 0 then
         -- Apply + wire the engine-edge hooks now so the rebuild doesn't flash
         -- the icon visible; from here every transition is edge-driven.

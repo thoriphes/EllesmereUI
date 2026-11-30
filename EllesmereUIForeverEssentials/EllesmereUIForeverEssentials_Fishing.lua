@@ -9,7 +9,9 @@ if not (EllesmereUI and EllesmereUI.IS_FOREVER) then return end
 --                   Bobber Indicator (cog) shows whether it does.
 --  Double-Click     a pole in hand: a quick second right-click on the world
 --                   casts (its own Apply Lure in its cog).
---  Fishing Sounds   music and ambience down, effects up, for the session.
+--  Fishing Sounds   sound and effects on and up, music and ambience down,
+--                   for the session (the game's sound off before: the
+--                   effects alone).
 --
 --  Every action is a real key press or click on a secure button, bound out
 --  of combat only. A session starts with a cast and ends on moving, combat
@@ -18,6 +20,11 @@ if not (EllesmereUI and EllesmereUI.IS_FOREVER) then return end
 -------------------------------------------------------------------------------
 local _, module = ...
 local BUTTON_NAME = "EllesmereUIFishingCastButton"
+-- Wheel chords have no release event, including modified wheel bindings.
+local function IsWheelKey(key)
+    local base = key and key:match("[^%-]+$")
+    return base == "MOUSEWHEELDOWN" or base == "MOUSEWHEELUP"
+end
 
 -- Settings live in EllesmereUIDB.fishing; unset keys read these. key: the
 -- Fishing Key (nil: none); held: [set] = { [cvar] = the value before };
@@ -50,10 +57,23 @@ local REEL_CVARS = {
 }
 -- The splash of the bobber over the music.
 local SOUND_CVARS = {
+    Sound_EnableSFX = function() return 1 end,
     Sound_MusicVolume = function(before) return before * 0.3 end,
     Sound_AmbienceVolume = function(before) return before * 0.3 end,
     Sound_SFXVolume = function(before) return math.max(before, 0.8) end,
     Sound_EnableSoundWhenGameIsInBG = function() return 1 end,
+}
+-- The game's sound off as the session starts: it goes on for the effects
+-- alone, with music, ambience and speech silent.
+local function Silent() return 0 end
+local SOUND_OFF_CVARS = {
+    Sound_EnableAllSound = function() return 1 end,
+    Sound_EnableSFX = SOUND_CVARS.Sound_EnableSFX,
+    Sound_MusicVolume = Silent,
+    Sound_AmbienceVolume = Silent,
+    Sound_DialogVolume = Silent,
+    Sound_SFXVolume = SOUND_CVARS.Sound_SFXVolume,
+    Sound_EnableSoundWhenGameIsInBG = SOUND_CVARS.Sound_EnableSoundWhenGameIsInBG,
 }
 
 local function KeyOn() return F.Get("key") ~= nil end
@@ -145,6 +165,11 @@ local function Hold(set, cvars)
         end
     end
     cfg.held[set] = was
+end
+
+local function Held(set)
+    local held = F.Read().held
+    return held ~= nil and held[set] ~= nil
 end
 
 local function Release(set)
@@ -251,6 +276,9 @@ local function BindCast()
     end
     ClearOverrideBindings(castButton)
     local key = F.Get("key")
+    -- A wheel notch has no release, so a wheel key acts on its press; an armed
+    -- double-click keeps the release until Disarm puts the key's phase back.
+    castButton:SetAttribute("useOnKeyDown", not clickArmed and IsWheelKey(key))
     if key then SetOverrideBindingClick(castButton, true, key, BUTTON_NAME) end
 end
 
@@ -266,6 +294,7 @@ local function Disarm()
     if clickArmed and not InCombatLockdown() then
         ClearOverrideBindings(clickOwner)
         clickArmed = false
+        castButton:SetAttribute("useOnKeyDown", IsWheelKey(F.Get("key")))
         UpdateCastButton()  -- back to what the key does
     end
 end
@@ -275,7 +304,11 @@ end
 -------------------------------------------------------------------------------
 local function StartSession()
     if ReelOn() then Hold("reel", REEL_CVARS) end
-    if F.Get("sound") then Hold("sound", SOUND_CVARS) end
+    if F.Get("sound") and not Held("sound") then
+        -- Asked only as the hold is taken: once held, the game's sound reads on.
+        local off = C_CVar.GetCVar("Sound_EnableAllSound") == "0"
+        Hold("sound", off and SOUND_OFF_CVARS or SOUND_CVARS)
+    end
     if inSession then return end
     inSession = true
     ev:RegisterEvent("PLAYER_STARTED_MOVING")
@@ -296,18 +329,24 @@ end
 local function BuildButton()
     if castButton then return end
     castButton = CreateFrame("Button", BUTTON_NAME, UIParent, "SecureActionButtonTemplate")
-    -- Acts on the release: the session starts just before a cast, and the
-    -- double-click's second right-click casts as it comes up.
+    -- Acts on the release of a keyboard key and on the press of a wheel key (a
+    -- notch has no release; useOnKeyDown follows the key), and the double-click's
+    -- second right-click casts as it comes up (arming holds useOnKeyDown false).
     castButton:RegisterForClicks("AnyUp", "AnyDown")
-    castButton:SetAttribute("useOnKeyDown", false)
+    castButton:SetAttribute("useOnKeyDown", IsWheelKey(F.Get("key")))
     castButton:Hide()
-    -- The key's press sets what its release does (pole, lure or cast), out of
-    -- combat; in combat the release does what was set last.
+    -- The press sets what the click does (pole, lure or cast), out of combat; in
+    -- combat it does what was set last. The session starts in the phase the
+    -- click acts on.
     castButton:SetScript("PreClick", function(self, _, down)
         if InCombatLockdown() then return end
         if down then
-            UpdateCastButton()
-        elseif self:GetAttribute("type") == "spell" then
+            -- An armed double-click keeps reading its own Apply Lure, not the key's.
+            UpdateCastButton(clickArmed)
+        end
+        local onDown = self:GetAttribute("useOnKeyDown")
+        if ((onDown and down) or (not onDown and not down))
+           and self:GetAttribute("type") == "spell" then
             StartSession()
         end
     end)
@@ -334,6 +373,7 @@ local function OnWorldMouseDown(_, button)
         return
     end
     UpdateCastButton(true)
+    castButton:SetAttribute("useOnKeyDown", false)
     SetOverrideBindingClick(clickOwner, true, "BUTTON2", BUTTON_NAME)
     clickArmed = true
     armedAt = GetTime()
@@ -378,6 +418,7 @@ ev:SetScript("OnEvent", function(_, event, _, arg2, arg3)
         if event == "PLAYER_REGEN_DISABLED" then
             ClearOverrideBindings(clickOwner)
             clickArmed = false
+            castButton:SetAttribute("useOnKeyDown", IsWheelKey(F.Get("key")))
         end
         lineOut = false
         EndSession()

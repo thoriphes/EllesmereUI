@@ -54,6 +54,21 @@ I.reflowDirtySetters[#I.reflowDirtySetters + 1] = function(v) _tbbReflowDirty = 
 -- Smooth-fill switch memo for the tick: GetTBBSmoothSettings walks the profile store,
 -- and its result can only change with the active profile name or the live spec-profile bucket, both re-read per tick without a call.
 local _tickSm, _tickSmProf, _tickSmSp
+-- Relaxed Animations (EllesmereUI_Motion.lua); nil while the feature is off.
+-- The Tracking Bars' one setter: it also puts the engine's table on
+-- ns._motion, which the presets, cooldown and build files read at their
+-- seams (a harness loads the cooldown file whole over a stand-in). A bar the
+-- tick shows fades in (M.Arrive, "element"), except under a Decimals timer
+-- twin (bar._tbbEngineFS: its timer is a frame of its own over the bar,
+-- drawn at the bar's opacity, so it would not fade with it) and a game-drawn
+-- bar (bar._tbbEngineMode: its twin carries the opacity). The opacity lerp
+-- at the end of the tick may write the bar's alpha while the fade plays; that
+-- write is lost when the fade lands on the alpha the bar had at its show, and
+-- the lerp goes on from there to its target. While the feature is on, the
+-- idle sleeper never parks the tick with a lerp still on its way, so the bar
+-- always ends where the lerp takes it.
+local M
+EllesmereUI.Motion.setters[#EllesmereUI.Motion.setters + 1] = function(v) M = v; ns._motion = v end
 
 -------------------------------------------------------------------------------
 --  "Only In Combat" gate
@@ -137,6 +152,37 @@ local function TBBUsesVisCondition(cfg)
     return false
 end
 
+-- Name, icon, auto fill color and stacks on a mirrored bar change only when
+-- Blizzard refreshes the bound frame's data: on player and target aura events
+-- and target changes (the wake frame counts both), a new binding or slot, and
+-- the active edge. So the tick re-reads them on those edges, once more on the
+-- tick after (Blizzard cleans a dirty frame in its own OnUpdate, which may run
+-- after ours), and at least every TBB_CONTENT_REFRESH seconds for the edges it
+-- does not count (totems, spell overrides, icon updates). Every path that
+-- leaves the active mirror, and every settings apply, clears bar._cChild, so a
+-- return is always an edge. An unreadable cooldownID fails open to every tick.
+local TBB_CONTENT_REFRESH = 0.25
+local function TBBContentDue(bar, blzChild, cfg, wasShown, now)
+    local cd = blzChild.cooldownID
+    local pGen, tGen = _tbbWake._fbPGen, _tbbWake._fbTGen
+    local sticky = _tbbStickyCdID[cfg]
+    if not wasShown or bar._cChild ~= blzChild or bar._cPGen ~= pGen
+       or bar._cTGen ~= tGen or bar._cSticky ~= sticky
+       or issecretvalue(cd) or bar._cCdID ~= cd then
+        bar._cChild, bar._cPGen, bar._cTGen, bar._cSticky = blzChild, pGen, tGen, sticky
+        bar._cCdID = not issecretvalue(cd) and cd or nil
+        bar._cAgain = true
+        bar._cAt = now
+        return true
+    end
+    if bar._cAgain or now - bar._cAt >= TBB_CONTENT_REFRESH then
+        bar._cAgain = nil
+        bar._cAt = now
+        return true
+    end
+    return false
+end
+
 -------------------------------------------------------------------------------
 --  Main Tick: UpdateTrackedBuffBarTimers
 --  Direct reskin of Blizzard's BuffBarCooldownViewer StatusBars: reads
@@ -150,10 +196,13 @@ function ns.UpdateTrackedBuffBarTimers()
 
     -- Liveness for the idle sleeper: set by any branch below that is actually animating or tracking something this tick.
     local tickLive = false
+    local now = GetTime()
 
     -- Resolved once per tick, not per bar: the bind-miss fallback below asks the target
     -- for a debuff the player applied, and there is no point asking with nothing targeted.
     local hasTarget = UnitExists and UnitExists("target") and true or false
+    -- Aura restriction, asked once per pass and only when a custom-ID bar needs it.
+    local auraClear
 
     -- Profile-wide smooth-fill switches, resolved once per tick for every fill site (absent buffs key = enabled; absent cooldowns key = OFF).
     local sm
@@ -183,11 +232,12 @@ function ns.UpdateTrackedBuffBarTimers()
             if ns.HideTBBPlaceholders then ns.HideTBBPlaceholders() end
             -- Auras may have moved while the preview was up: re-pair on the first real mirror tick.
             SetAssignDirty(true)
-            -- The preview may have written the self-timed bars' timer text: drop
-            -- their bucket stamps so the next live tick rewrites it.
+            -- The preview may have written the self-timed bars' timer text and
+            -- the mirrored bars' name, icon and stacks: drop their stamps so the
+            -- next live tick rewrites them.
             for bi = 1, #tbbFrames do
                 local b = tbbFrames[bi]
-                if b then b._stTxtKey = nil end
+                if b then b._stTxtKey = nil; b._cChild = nil end
             end
         end
     end
@@ -207,7 +257,6 @@ function ns.UpdateTrackedBuffBarTimers()
     -- one found long past its end (the tick was parked) clears silently.
     local lossLatch = ns._tbbPresetLoss
     if next(lossLatch) then
-        local now = GetTime()
         for pk, at in pairs(lossLatch) do
             if now >= at then
                 lossLatch[pk] = nil
@@ -224,6 +273,15 @@ function ns.UpdateTrackedBuffBarTimers()
             -- skip
         elseif ns._tbbPlaceholderMode then
             tickLive = true
+            -- An engine bar (EllesmereUICdmTbbDecimals.lua): the preview shows the
+            -- bar itself whole, its game-drawn twin off.
+            if bar._tbbEngineMode then
+                bar._tbbIdleHidden = nil
+                bar._tbbIdleSet = nil
+                ns.TBBTwin_Set(bar, false)
+            end
+            -- A Decimals timer twin stands aside for the preview's own text.
+            ns.TBBEngineTimerOff(bar)
             if not bar:IsShown() then bar:Show() end
         elseif cfg.enabled == false then
             bar:Hide()
@@ -251,6 +309,24 @@ function ns.UpdateTrackedBuffBarTimers()
         else
             local blzChild = assignment[cfg]
             if blzChild then ns.HookPandemicState(blzChild) end
+            -- Engine mode (EllesmereUICdmTbbDecimals.lua): no Blizzard bar frame
+            -- draws this aura, so the bar's game-drawn twin does, in and out of
+            -- restriction. A Blizzard frame that now pairs takes the bar back.
+            local engine = bar._tbbEngineMode and not blzChild
+            -- A spell Blizzard's catalogue says is unlearned: no twin, no aura read,
+            -- the inactive look below (hidden, or the empty bar with Hide When Inactive off).
+            local unlearned = bar._tbbUnlearned and not blzChild
+            -- No Blizzard frame and no twin yet: have the engine file look again
+            -- (once per rebuild; Blizzard's frames can come after the last one).
+            if not blzChild and not bar._tbbEngineMode and not unlearned
+               and ns.TBBDecimals_RequestSync then
+                ns.TBBDecimals_RequestSync(bar)
+            end
+            if bar._tbbEngineMode and not engine then
+                bar._tbbIdleHidden = nil
+                bar._tbbIdleSet = nil
+                ns.TBBTwin_Set(bar, false)
+            end
 
             -- Active state MUST come from the CooldownViewer item's IsActive() (real
             -- aura state: expirationTime > now, or infinite auras), NEVER IsShown(): a
@@ -267,6 +343,21 @@ function ns.UpdateTrackedBuffBarTimers()
                 end
             end
 
+            -- Custom-ID engine bar: its twin's ids decide its group slot, read only in a
+            -- pass where auras are not restricted. Restricted or unknown keeps the slot.
+            if engine and bar._tbbCustom then
+                if auraClear == nil then
+                    local akr = EllesmereUI.AuraKit and EllesmereUI.AuraKit.AurasRestricted
+                    auraClear = not (akr and akr())
+                end
+                if not auraClear then
+                    bar._tbbSlotUp, bar._tbbSlotGen = nil, nil
+                elseif bar._tbbSlotGen ~= _tbbWake._fbPGen then
+                    bar._tbbSlotGen = _tbbWake._fbPGen
+                    bar._tbbSlotUp = ns.TBBTwin_AuraUp(bar)
+                end
+            end
+
             -- Blizzard viewer bind-miss / not-tracked-at-all fallback: covers (1) the
             -- buff-bar viewer failing to bind a freshly applied aura (auraInstanceID
             -- never set, IsActive stuck false until another bar's activation forces a
@@ -276,7 +367,7 @@ function ns.UpdateTrackedBuffBarTimers()
             -- player-aura query, no scanning), drive the bar from the aura data --
             -- reads only, our own frames only, NEVER pokes the Blizzard frame.
             local fbAura
-            if not isActive and not cfg.spellIDs
+            if not isActive and not unlearned and not cfg.spellIDs
                and cfg.spellID and cfg.spellID > 0
                and C_UnitAuras and C_UnitAuras.GetPlayerAuraBySpellID then
                 -- Each half re-queries only after its own aura edge (the wake frame
@@ -287,7 +378,11 @@ function ns.UpdateTrackedBuffBarTimers()
                     bar._fbCfg, bar._fbSpell, bar._fbBase = cfg, cfg.spellID, cfg.baseSpellID
                     bar._fbPGen, bar._fbTGen = nil, nil
                 end
-                if bar._fbPGen ~= _tbbWake._fbPGen then
+                if engine then
+                    -- The engine slot draws the player's own aura; only the
+                    -- target half below still reads here.
+                    bar._fbPAura, bar._fbPGen = false, nil
+                elseif bar._fbPGen ~= _tbbWake._fbPGen then
                     bar._fbPGen = _tbbWake._fbPGen
                     local a = C_UnitAuras.GetPlayerAuraBySpellID(cfg.spellID)
                     if not a and cfg.baseSpellID and cfg.baseSpellID > 0 then
@@ -321,11 +416,22 @@ function ns.UpdateTrackedBuffBarTimers()
 
             if isActive then
                 local wasShown = bar:IsShown()
-                if not wasShown then bar:Show() end
+                if not wasShown then
+                    bar:Show()
+                    if M and not (bar._tbbEngineFS or bar._tbbEngineMode) then M.Arrive(bar, "element") end
+                end
                 local sb = bar._bar
+                -- Name, icon, auto fill color and stacks: on edges only (TBBContentDue).
+                local content = TBBContentDue(bar, blzChild, cfg, wasShown, now)
+                -- WoW Forever: a buff whose bar Blizzard draws against a wrong duration
+                -- and without stacks (EUI_CDM_ForeverLinkedAura.lua): its full duration.
+                if content then
+                    local linked = ns.CDM_LinkedAuraBarFull
+                    bar._linkedFull = linked and linked(blzChild) or nil
+                end
 
                 -- Stacks (gated)
-                if _anyStacks then UpdateStacks(bar, blzChild, cfg) end
+                if _anyStacks and content then UpdateStacks(bar, blzChild, cfg) end
 
                 if blizzBar then
                     -- Mirror Blizzard's bar onto ours. Secret values pass natively to widget
@@ -349,6 +455,15 @@ function ns.UpdateTrackedBuffBarTimers()
                                 sb:SetValue(bar._stackCount or 0)
                             end
                         end
+                    elseif bar._linkedFull then
+                        -- Blizzard's time left over the full duration, not over the
+                        -- refreshed aura's duration (its time left: a full bar).
+                        sb:SetMinMaxValues(0, bar._linkedFull)
+                        if smooth then
+                            sb:SetValue(blizzBar:GetValue(), smooth)
+                        else
+                            sb:SetValue(blizzBar:GetValue())
+                        end
                     elseif smooth then
                         sb:SetMinMaxValues(blizzBar:GetMinMaxValues())
                         sb:SetValue(blizzBar:GetValue(), smooth)
@@ -359,7 +474,7 @@ function ns.UpdateTrackedBuffBarTimers()
                     if cfg.showSpark and bar._spark then bar._spark:Show() end
 
                     -- Auto fill color from Blizzard's bar texture
-                    if (cfg.fillColorMode or "auto") == "auto" then
+                    if content and (cfg.fillColorMode or "auto") == "auto" then
                         -- Cache texture refs: GetStatusBarTexture() allocates userdata per call.
                         local blizzFillTex = bar._cachedBlizzFillTex
                         if not blizzFillTex then
@@ -370,13 +485,9 @@ function ns.UpdateTrackedBuffBarTimers()
                             local br, bg, bb, ba = blizzFillTex:GetVertexColor()
                             if br then
                                 if bar._gradientActive and bar._gradTex then
-                                    local c1 = bar._gradColor1 or CreateColor(0,0,0,1)
-                                    local c2 = bar._gradColor2 or CreateColor(0,0,0,1)
-                                    bar._gradColor1 = c1
-                                    bar._gradColor2 = c2
-                                    c1.r, c1.g, c1.b, c1.a = br, bg, bb, ba or 1
-                                    c2.r, c2.g, c2.b, c2.a = cfg.gradientR or 0.20, cfg.gradientG or 0.20, cfg.gradientB or 0.80, cfg.gradientA or 1
-                                    bar._gradTex:SetGradient(cfg.gradientDir or "HORIZONTAL", c1, c2)
+                                    -- Painted only when it changed; a secret color stays flat.
+                                    EllesmereUI.Gradient.Paint(bar._gradTex, cfg.gradientDir or "HORIZONTAL", br, bg, bb, ba or 1,
+                                        cfg.gradientR or 0.20, cfg.gradientG or 0.20, cfg.gradientB or 0.80, cfg.gradientA or 1)
                                 else
                                     local ourFillTex = bar._cachedOurFillTex
                                     if not ourFillTex then
@@ -409,7 +520,10 @@ function ns.UpdateTrackedBuffBarTimers()
                     --     family (exact config ids or the bound slot's
                     --     cooldownInfo override/spellID/linkedSpellIDs).
                     --  3. The configured spell's name (deterministic).
-                    if bar._nameText and bar._nameText:IsShown() then
+                    -- None of it runs for a bar with a custom name: the build painted
+                    -- that, and nothing else writes the label.
+                    if content and bar._nameText and bar._nameText:IsShown()
+                       and not ns.TBBCustomName(cfg) then
                         local nameStr
                         -- auraInstanceID may itself be SECRET on the active frame
                         -- (probe-confirmed): type() reads the tag without touching
@@ -488,9 +602,9 @@ function ns.UpdateTrackedBuffBarTimers()
                             bar._nameSet = true
                         end
                     end
-                    -- Timer: engine-bound decimal mirror first (the engine formats the secret
-                    -- remaining time into a hidden FS we copy). Fallback: passthrough from
-                    -- Blizzard's FontString every frame (it changes constantly).
+                    -- Timer: a Decimals timer twin first (the engine formats the secret
+                    -- remaining time and draws it over the bar itself). Fallback: passthrough
+                    -- from Blizzard's FontString every frame (it changes constantly).
                     if MirrorEngineTimer(bar, cfg) then
                         bar._timerText:Show()
                     else
@@ -506,14 +620,14 @@ function ns.UpdateTrackedBuffBarTimers()
                     -- Icon source priority: 1) Blizzard's icon texture on the bound
                     -- frame (SetBarContent already resolved the override/variant form,
                     -- so mirroring the file can never disagree with Blizzard's own CDM;
-                    -- mirrored every tick like the fill color, passes through even when
-                    -- secret since SetTexture accepts secrets); 2) live aura data
+                    -- mirrored on the content edges like the fill color, passes through
+                    -- even when secret since SetTexture accepts secrets); 2) live aura data
                     -- (frames without an icon region), so dynamic buffs (Roll the
                     -- Bones) show the rolled buff; 3) effective config spell
                     -- (override-resolved saved id). Every non-config write clears
                     -- _lastIconSID so the config fallback can't skip its SetTexture
                     -- against a stale cache and strand another source's icon.
-                    if bar._icon and bar._icon:IsShown() then
+                    if content and bar._icon and bar._icon:IsShown() then
                         local gotIcon = false
                         if bar._cachedBlizzIconOwner ~= blzChild then
                             local iconRegion = blzChild.Icon
@@ -524,7 +638,7 @@ function ns.UpdateTrackedBuffBarTimers()
                         if blzIconTex then
                             local file = blzIconTex:GetTexture()
                             if file then
-                                bar._icon._tex:SetTexture(file)
+                                ns.SetTBBIconTexture(bar._icon, file)
                                 bar._lastIconSID = nil
                                 gotIcon = true
                             end
@@ -534,7 +648,7 @@ function ns.UpdateTrackedBuffBarTimers()
                                 blzChild.auraDataUnit, blzChild.auraInstanceID)
                             -- Instance ids recycle onto other buffs; only trust a match.
                             if ok and ad and ad.icon and CfgWantsSID(cfg, ad.spellId) then
-                                bar._icon._tex:SetTexture(ad.icon)
+                                ns.SetTBBIconTexture(bar._icon, ad.icon)
                                 bar._lastIconSID = nil
                                 gotIcon = true
                             end
@@ -544,7 +658,7 @@ function ns.UpdateTrackedBuffBarTimers()
                             if iconSID and iconSID ~= bar._lastIconSID then
                                 local spInfo = C_Spell.GetSpellInfo(iconSID)
                                 if spInfo and spInfo.iconID then
-                                    bar._icon._tex:SetTexture(spInfo.iconID)
+                                    ns.SetTBBIconTexture(bar._icon, spInfo.iconID)
                                     bar._lastIconSID = iconSID
                                 end
                             end
@@ -553,6 +667,7 @@ function ns.UpdateTrackedBuffBarTimers()
 
                     -- Pandemic glow: the ShowPandemicStateFrame hook sets _pandemicState.
                     -- Requires the user to enable pandemic alerts in Blizzard CDM settings.
+                    -- _anyPandemic is never set on WoW Forever (ns.CDM_NO_PANDEMIC).
                     if _anyPandemic and cfg.pandemicGlow then
                         local inPandemic = blzChild and _pandemicState[blzChild]
                         -- Fallback for auras Blizzard never pandemic-flags (currently only
@@ -598,8 +713,19 @@ function ns.UpdateTrackedBuffBarTimers()
             elseif fbAura then
                 -- Bind-miss fallback: self-drive fill/timer from the live aura until
                 -- Blizzard's frame catches up; isActive then resumes the normal mirror path seamlessly.
+                -- An engine bar shows a target debuff this way (plain reads, out of
+                -- restriction): its twin (the player's own aura) stands aside meanwhile.
+                if engine then
+                    bar._tbbIdleHidden = nil
+                    bar._tbbIdleSet = nil
+                    ns.TBBTwin_Set(bar, false)
+                end
+                bar._cChild = nil
                 local wasShown = bar:IsShown()
-                if not wasShown then bar:Show() end
+                if not wasShown then
+                    bar:Show()
+                    if M and not (bar._tbbEngineFS or bar._tbbEngineMode) then M.Arrive(bar, "element") end
+                end
                 local sb = bar._bar
                 local dur = fbAura.duration
                 local exp = fbAura.expirationTime
@@ -637,9 +763,10 @@ function ns.UpdateTrackedBuffBarTimers()
                         if cfg.showTimer and bar._timerText then
                             local remaining = exp - GetTime()
                             if remaining < 0 then remaining = 0 end
-                            if not MirrorEngineTimer(bar, cfg) then
-                                bar._timerText:SetText(FormatTime(remaining))
-                            end
+                            -- A readable time: the bar's own text (a Decimals twin
+                            -- reads the player's auras, and this one may be the target's).
+                            ns.TBBEngineTimerOff(bar)
+                            bar._timerText:SetText(FormatTime(remaining))
                             bar._timerText:Show()
                         elseif bar._timerText then
                             bar._timerText:Hide()
@@ -662,10 +789,9 @@ function ns.UpdateTrackedBuffBarTimers()
                             sb:SetValue(remaining)
                         end
                         if cfg.showTimer and bar._timerText then
-                            -- Engine-bound decimal mirror first; the clean local format is the fallback.
-                            if not MirrorEngineTimer(bar, cfg) then
-                                bar._timerText:SetText(FormatTime(remaining))
-                            end
+                            -- A readable time: the bar's own text (as above).
+                            ns.TBBEngineTimerOff(bar)
+                            bar._timerText:SetText(FormatTime(remaining))
                             bar._timerText:Show()
                         elseif bar._timerText then
                             bar._timerText:Hide()
@@ -675,8 +801,8 @@ function ns.UpdateTrackedBuffBarTimers()
                         sb:SetMinMaxValues(0, 1)
                         sb:SetValue(1)
                         if bar._timerText then
-                            -- The engine-bound decimal mirror can render the secret remaining
-                            -- time we cannot; otherwise no readable time -> no text.
+                            -- A Decimals twin can draw the secret remaining time we
+                            -- cannot; otherwise no readable time -> no text.
                             bar._timerText:SetShown(MirrorEngineTimer(bar, cfg))
                         end
                     end
@@ -686,14 +812,15 @@ function ns.UpdateTrackedBuffBarTimers()
                 -- unavailable, and for override/variant spells the build-time saved-form
                 -- icon can be the wrong form, so the live aura is the truth. Icon passes
                 -- through even when secret (SetTexture accepts secrets); name applies
-                -- only on a clean read (font strings need a plain string).
+                -- only on a clean read (font strings need a plain string) and never
+                -- over a bar's custom name.
                 if bar._icon and bar._icon:IsShown() and fbAura.icon then
-                    bar._icon._tex:SetTexture(fbAura.icon)
+                    ns.SetTBBIconTexture(bar._icon, fbAura.icon)
                     bar._lastIconSID = nil
                 end
                 local fbName = fbAura.name
                 if bar._nameText and bar._nameText:IsShown() and fbName
-                   and not (isSec and isSec(fbName)) then
+                   and not (isSec and isSec(fbName)) and not ns.TBBCustomName(cfg) then
                     bar._nameText:SetText(fbName)
                     bar._nameSet = true
                 end
@@ -703,8 +830,55 @@ function ns.UpdateTrackedBuffBarTimers()
                     bar._stackCount = 0
                 end
                 if bar._pandemicGlowActive then ClearPandemic(bar) end
+            elseif engine then
+                -- Engine mode (EllesmereUICdmTbbDecimals.lua): Lua cannot know whether
+                -- the aura is up, so the bar stays shown in its IDLE look (an empty
+                -- bar, or nothing at all under Hide When Inactive: the opacity pass
+                -- below) and its game-drawn twin shows the active look over it while
+                -- the aura is up. It keeps its group slot, unless it is a custom-ID bar below.
+                bar._cChild = nil
+                if _anyPandemic and bar._pandemicGlowActive then ClearPandemic(bar) end
+                -- A custom-ID bar whose aura is known to be down gives up its slot.
+                if bar._tbbCustom and bar._tbbSlotUp == false and cfg.hideWhenInactive ~= false then
+                    if bar:IsShown() then bar:Hide() end
+                elseif not bar:IsShown() then
+                    bar:Show()
+                end
+                bar._tbbIdleHidden = cfg.hideWhenInactive ~= false
+                if not bar._tbbIdleSet then
+                    bar._tbbIdleSet = true
+                    local sbI = bar._bar
+                    if sbI then sbI:SetMinMaxValues(0, 1); sbI:SetValue(0) end
+                    if bar._timerText then bar._timerText:Hide() end
+                    if bar._spark then bar._spark:Hide() end
+                    if bar._stacksText then bar._stacksText:Hide() end
+                    bar._stackCount = 0
+                end
+                -- Icon: the configured spell (the twin shows the same art).
+                if bar._icon and bar._icon:IsShown() then
+                    local iconSID = EffectiveIconSpellID(cfg)
+                    if iconSID and iconSID ~= bar._lastIconSID then
+                        local spInfo = C_Spell.GetSpellInfo(iconSID)
+                        if spInfo and spInfo.iconID then
+                            ns.SetTBBIconTexture(bar._icon, spInfo.iconID)
+                            bar._lastIconSID = iconSID
+                        end
+                    end
+                end
+                -- Deferred tick marks, as on a mirrored bar.
+                local sbE = bar._bar
+                if bar._ticksDirty and sbE then
+                    local bw = sbE:GetWidth()
+                    if bw and bw > 0 then
+                        ApplyTBBTickMarks(sbE, cfg, bar._threshTicks,
+                            cfg.verticalOrientation, bar._tickOverlay)
+                        bar._ticksDirty = nil
+                    end
+                end
+                ns.TBBTwin_Set(bar, true)
             else
                 -- Inactive: clear transient state
+                bar._cChild = nil
                 bar._cachedBlizzFillTex = nil
                 bar._cachedOurFillTex = nil
                 bar._cachedBlizzIconTex = nil
@@ -713,9 +887,13 @@ function ns.UpdateTrackedBuffBarTimers()
                 if _anyPandemic and bar._pandemicGlowActive then ClearPandemic(bar) end
                 if bar._stacksText then bar._stacksText:Hide() end
                 bar._stackCount = 0
+                ns.TBBEngineTimerOff(bar)
                 if cfg.hideWhenInactive == false then
                     -- "Hide When Inactive" off: keep the bar on screen as an empty idle bar (name visible, no fill/timer/spark).
-                    if not bar:IsShown() then bar:Show() end
+                    if not bar:IsShown() then
+                        bar:Show()
+                        if M and not (bar._tbbEngineFS or bar._tbbEngineMode) then M.Arrive(bar, "element") end
+                    end
                     local sb = bar._bar
                     if sb then sb:SetMinMaxValues(0, 1); sb:SetValue(0) end
                     if bar._timerText then bar._timerText:Hide() end
@@ -736,11 +914,17 @@ function ns.UpdateTrackedBuffBarTimers()
     -- Deferred name fill: retry each tick when BuildTrackedBuffBars could not resolve the spell name (spell data not loaded yet).
     for i, cfg in ipairs(bars) do
         local bar = tbbFrames[i]
-        if bar and bar._nameText and not bar._nameSet and cfg.spellID and cfg.spellID > 0 then
-            local si = C_Spell.GetSpellInfo(cfg.spellID)
-            if si and si.name then
-                bar._nameText:SetText(si.name)
+        if bar and bar._nameText and not bar._nameSet then
+            local customName = ns.TBBCustomName(cfg)
+            if customName then
+                bar._nameText:SetText(customName)
                 bar._nameSet = true
+            elseif cfg.spellID and cfg.spellID > 0 then
+                local si = C_Spell.GetSpellInfo(cfg.spellID)
+                if si and si.name then
+                    bar._nameText:SetText(si.name)
+                    bar._nameSet = true
+                end
             end
         end
     end
@@ -769,14 +953,24 @@ function ns.UpdateTrackedBuffBarTimers()
     -- Smooth opacity lerp
     local dt = tbbTickFrame and tbbTickFrame._lastDt or 0.016
     local lerpSpeed = dt * 8
+    local lerping = false
     for _, f in ipairs(tbbFrames) do
         if f and f._opacityTarget then
-            local cur = f:GetAlpha()
             local tgt = f._opacityTarget
-            if abs(cur - tgt) > 0.005 then
-                f:SetAlpha(cur + (tgt - cur) * min(1, lerpSpeed))
-            elseif cur ~= tgt then
-                f:SetAlpha(tgt)
+            if f._tbbEngineMode then
+                -- A game-drawn bar (EllesmereUICdmTbbDecimals.lua): its twin carries
+                -- the bar's opacity; the bar itself shows only its idle look, none
+                -- under Hide When Inactive. Set straight (the twin does not lerp).
+                local want = f._tbbIdleHidden and 0 or tgt
+                if abs(f:GetAlpha() - want) > 0.005 then f:SetAlpha(want) end
+            else
+                local cur = f:GetAlpha()
+                if abs(cur - tgt) > 0.005 then
+                    f:SetAlpha(cur + (tgt - cur) * min(1, lerpSpeed))
+                    if M then lerping = true end
+                elseif cur ~= tgt then
+                    f:SetAlpha(tgt)
+                end
             end
         end
     end
@@ -784,7 +978,9 @@ function ns.UpdateTrackedBuffBarTimers()
     -- Idle sleeper: after ~0.5s of ticks with nothing live, park the OnUpdate entirely and
     -- let the wake listeners re-arm it. The settle window lets smooth fills and the opacity
     -- lerp converge (both ease within ~0.35s) before updates stop, and stays short so wake bursts remain cheap.
-    if tickLive then
+    -- Relaxed Animations on: a lerp still on its way (its writes a fade-in took)
+    -- keeps the tick awake until it lands.
+    if tickLive or lerping then
         _tbbWake._idleTicks = 0
     elseif tbbTickFrame and tbbTickFrame:IsShown() then
         local n = _tbbWake._idleTicks + 1

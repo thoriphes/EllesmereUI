@@ -582,6 +582,7 @@ local CCN_EVENTS = {
     CHAT_MSG_RAID = true, CHAT_MSG_RAID_LEADER = true,
     CHAT_MSG_RAID_WARNING = true,
 }
+ns._chatCCNEvents = CCN_EVENTS -- read only, for Click to Edit Anything's name parts
 
 local _ccnOn = false
 local ROSTER_LOW = {} -- lowered short name -> class colorStr ("ffrrggbb")
@@ -817,6 +818,7 @@ local function StampDisplay(msg, when)
     if not _stampAllOn or _protActive then return msg end
     if type(msg) ~= "string" then return msg end
     if issecretvalue and issecretvalue(msg) then return msg end
+    if msg == "" then return msg end
     if HasTimestampPrefix(msg) then return msg end
     local ok, ts = pcall(date, _stampFmt, when and math.floor(when) or nil)
     if ok and type(ts) == "string" and ts ~= "" then
@@ -885,7 +887,7 @@ local function EngineTail(cf, msg, r, g, b, chatTypeID, accessID, typeID, event,
         EngineTabObserver(cf, event)
     end
     if EngineIdleObserver then
-        EngineIdleObserver(cf, event)
+        EngineIdleObserver(cf, event, chatTypeID)
     end
 end
 

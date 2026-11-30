@@ -453,6 +453,7 @@ local function ApplyPreviewScale(cfg, comp)
     -- key and scale the resolved edge/offset geometry separately; Solid continues
     -- to use the compensated borderSize above.
     out.borderTextureSizeOverride = cfg.borderSize or 1
+    if cfg.borderCornerRadius then out.borderCornerRadius = cfg.borderCornerRadius * comp end
     out.borderTextureScaleOverride = comp
     -- PabShapeBorderSize is keyed by the raw 0-4 level, so it must run BEFORE scaling
     -- (unlike out.borderSize above) -- resolve the level, then scale the result,
@@ -791,6 +792,7 @@ local function ApplyPreviewFx(btn, e)
         end
         local bc = e.borderColor or { r = 0, g = 0, b = 0 }
         PP.UpdateBorder(host, bSize, bc.r or 0, bc.g or 0, bc.b or 0, 1)
+        EllesmereUI.RoundAuraOverlay(host, btn.auraRound)
         host:Show()
     elseif btn.fxBorder then
         btn.fxBorder:Hide()
@@ -882,11 +884,12 @@ local function RenderPreviewIcons(box, icons, isBuff, cfg, fontPath, pool)
     -- worst-case cell grid (which left too much gap around every normal icon). Shape-
     -- expanded the same as the live bar's own button SetSize (BuildStyle/
     -- EnsurePabSizedStyle), so preview spacing/footprint matches the real bar.
-    local slotSize = {}
+    local slotSize, slotHeight = {}, cfg.iconShape == "cropped" and {} or nil
     for i = 1, total do
         local e = fxBySlot and fxBySlot[i]
         local sz = e and tonumber(e.size)
         slotSize[i] = PabShapedSize((sz and sz > 0) and sz or iconSize, cfg.iconShape)
+        if slotHeight then slotHeight[i] = ns.PAB_CroppedHeight(slotSize[i], cfg) end
     end
 
     local rowWidth, rowHeight, colOffset, rowYOffset = {}, {}, {}, {}
@@ -901,8 +904,8 @@ local function RenderPreviewIcons(box, icons, isBuff, cfg, fontPath, pool)
         for i = 1, total do
             local r = math.floor((i - 1) / cols)
             colOffset[i] = runningX[r] or 0
-            runningX[r] = (runningX[r] or 0) + slotSize[i] + pad
-            rowHeight[r] = math.max(rowHeight[r] or 0, slotSize[i])
+            runningX[r] = (runningX[r] or 0) + (vertical and slotHeight and slotHeight[i] or slotSize[i]) + pad
+            rowHeight[r] = math.max(rowHeight[r] or 0, (not vertical) and slotHeight and slotHeight[i] or slotSize[i])
         end
         for r = 0, rows - 1 do
             rowWidth[r] = math.max(0, runningX[r] - pad) -- drop the trailing gap
@@ -946,7 +949,7 @@ local function RenderPreviewIcons(box, icons, isBuff, cfg, fontPath, pool)
             -- in CornerFor/BuildContainerSpec used by the real (non-preview) bars.
             local btnX, btnY
             if centeredVertical then
-                btnY = halfPrimary - withinLineStep - slotSize[i] / 2
+                btnY = halfPrimary - withinLineStep - (slotHeight and slotHeight[i] or slotSize[i]) / 2
                 btnX = -halfCross + acrossLinesStep + slotSize[i] / 2
             elseif vertical then
                 btnY = growUp and (-halfPrimary + withinLineStep) or (halfPrimary - withinLineStep)
@@ -957,7 +960,7 @@ local function RenderPreviewIcons(box, icons, isBuff, cfg, fontPath, pool)
             end
             btn:ClearAllPoints()
             btn:SetPoint(centeredVertical and "CENTER" or corner, box, "CENTER", btnX, btnY)
-            btn:SetSize(slotSize[i], slotSize[i])
+            btn:SetSize(slotSize[i], slotHeight and slotHeight[i] or slotSize[i])
 
             local slot = slots[i]
             local dispel
@@ -1002,6 +1005,9 @@ local function RenderPreviewIcons(box, icons, isBuff, cfg, fontPath, pool)
 
             -- Mirrors EllesmereUI_AuraKit.lua's ApplyStyleToRegions, unguarded (plain regions).
             local shapeActive = style.iconShape and style.iconShape ~= "none" and style.shapeMaskPath
+            if shapeActive and btn.auraRound and btn.auraRound.on then
+                EllesmereUI.RoundAuraCorners(btn, btn, btn.icon, btn.cooldown, btn.border, 0)
+            end
             if shapeActive then
                 btn.shapeMask:SetTexture(style.shapeMaskPath, "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
                 btn.shapeMask:SetAllPoints(btn)
@@ -1038,6 +1044,8 @@ local function RenderPreviewIcons(box, icons, isBuff, cfg, fontPath, pool)
                     EllesmereUI.HideBorderStyle(btn.border)
                     if btn.borderState and btn.borderState._secretBorderEdges then
                         for _, tex in pairs(btn.borderState._secretBorderEdges) do tex:Hide() end
+                        -- The set is off: its drawn geometry goes with it.
+                        btn.borderState._sbEdge = nil
                     end
                     PP:ApplyMaskedShapeBorder(btn.border, btn.shapeMask, style.shapeBorderPath, style.shapeBorderSize or size, br, bg, bb, ba)
                     btn.border:Show()
@@ -1051,6 +1059,13 @@ local function RenderPreviewIcons(box, icons, isBuff, cfg, fontPath, pool)
                         appliedSize, br, bg, bb, ba, b.texture or "solid",
                         b.offsetX, b.offsetY, b.shiftX, b.shiftY,
                         b.addonKey or "unitframes", b.sizeKey or size, b.edgeScale, b.edgePx)
+                    -- The border Gradient as the live icons draw it (PAB_ApplyExtraText),
+                    -- over the flat border just drawn; a dispel-colored sample keeps
+                    -- the flat dispel color.
+                    local grad = style.pabBorderGradient
+                    if grad and not (dispel and dcMap and dcMap[dispel]) then
+                        grad.paint(btn.border, br, bg, bb, grad.r, grad.g, grad.b, ba, grad.dir)
+                    end
                     btn.borderMade = true
                 end
             else
@@ -1097,6 +1112,9 @@ local function RenderPreviewIcons(box, icons, isBuff, cfg, fontPath, pool)
                 end
                 btn._cdShapeApplied = cdMaskKey
             end
+            local b = style.border
+            EllesmereUI.PreviewAuraCorners(btn, btn.icon, btn.cooldown, btn.border,
+                not shapeActive and b and b.cornerRadius, b and b.texture, b and b.size)
 
             if slot.kind ~= "placeholder" then
                 btn.textHost:SetAllPoints(btn)
@@ -1106,11 +1124,20 @@ local function RenderPreviewIcons(box, icons, isBuff, cfg, fontPath, pool)
                 btn.duration:SetFont(fontPath, style.durationFontSize or 11, "OUTLINE")
                 btn.duration:SetPoint(style.durationPoint or "CENTER", btn, style.durationRelPoint or "CENTER",
                     style.durationX or 0, style.durationY or 0)
+                local pv = slot.pv or i
+                local pvDur = PREVIEW_DURATIONS[((pv - 1) % #PREVIEW_DURATIONS) + 1]
                 local dc = style.durationColor
+                if style.durationColorBelowThreshold and pvDur < style.durationColorBelowThreshold then
+                    dc = style.durationColorBelow
+                end
                 btn.duration:SetTextColor(dc and dc.r or 1, dc and dc.g or 1, dc and dc.b or 1)
                 btn.duration:SetShown(not style.hideDurationText)
-                local pv = slot.pv or i
-                btn.duration:SetText(PREVIEW_DURATIONS[((pv - 1) % #PREVIEW_DURATIONS) + 1])
+                local decAt = style.durationDecimalThreshold
+                if decAt and pvDur < decAt then
+                    btn.duration:SetText(string.format("%.1f", pvDur))
+                else
+                    btn.duration:SetText(pvDur)
+                end
 
                 btn.stack:ClearAllPoints()
                 btn.stack:SetFont(fontPath, style.stackFontSize or 11, "OUTLINE")

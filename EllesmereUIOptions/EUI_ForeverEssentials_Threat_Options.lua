@@ -11,6 +11,62 @@ local module = EllesmereUI._ModuleNS["EllesmereUIForeverEssentials"]
 local ns = module and module.ThreatMeter
 if not ns then return end  -- module disabled: no options page
 
+-- The bar and window look picks (the BARS and WINDOW & BORDERS rows and the
+-- Appearance look controls call these, EUI_Appearance_Adapters_Skins.lua), all
+-- through the meter's own writes. window: true for the window border, false
+-- for the bars'.
+local Look = {}
+ns.TM_Look = Look
+function Look.Texture(v) ns.SetStyleValue("bars", "barTexture", v) end
+-- A style pick takes the style's color and default size and clears an exact
+-- size; the bars' also reset their offsets and shifts.
+function Look.BorderStyle(window, v)
+    local key = window and "windowBorderTexture" or "borderTexture"
+    local color = EllesmereUI.GetBorderStyleSelectDefaults(v)
+    local size = EllesmereUI.GetBorderDefaultSize(ns.BORDER_KEY, v) or 1
+    local patch = { [key] = v }
+    if window then
+        patch.windowBorderSize, patch.windowBorderSizePx = size, false
+        patch.windowBorderColor = { r = color.r, g = color.g, b = color.b, a = 1 }
+    else
+        patch.borderSize, patch.borderSizePx = size, false
+        patch.borderR, patch.borderG, patch.borderB = color.r, color.g, color.b
+        patch.borderTextureOffset, patch.borderTextureOffsetY = false, false
+        patch.borderTextureShiftX, patch.borderTextureShiftY = 0, 0
+    end
+    ns.SetStyleValues("borders", patch)
+end
+-- Border Size in exact pixels (EllesmereUI.BorderPxSliderCfg). One slider
+-- write can change both the size step and its exact pixels; they land
+-- together in one restyle. extra: the row's own fields; after(wasZero): the
+-- row's own follow-up once they landed.
+function Look.BorderSizeSpec(window, extra, after)
+    local stepKey = window and "windowBorderSize" or "borderSize"
+    local pxKey = window and "windowBorderSizePx" or "borderSizePx"
+    local texKey = window and "windowBorderTexture" or "borderTexture"
+    local pending = {}
+    local spec = extra or {}
+    spec.getStep = function() return ns.GetStyleValue("borders", stepKey) end
+    spec.setStep = function(v) pending[stepKey] = v end
+    spec.getTex = function() return ns.GetStyleValue("borders", texKey) end
+    spec.getPx = function() return ns.GetStyleValue("borders", pxKey) end
+    spec.setPx = function(v) pending[pxKey] = v end
+    spec.apply = function()
+        local was = (ns.GetStyleValue("borders", stepKey) or 0) == 0
+        ns.SetStyleValues("borders", pending)
+        wipe(pending)
+        if after then after(was) end
+    end
+    return spec
+end
+-- The border colors: the window's one table, the bars' three keys.
+function Look.WindowBorderColor(r, g, b)
+    ns.SetStyleValue("borders", "windowBorderColor", { r = r, g = g, b = b, a = 1 })
+end
+function Look.BarBorderColor(r, g, b)
+    ns.SetStyleValues("borders", { borderR = r, borderG = g, borderB = b })
+end
+
 -- The preview surface in the content header. Exported so the module's
 -- getHeaderBuilder can hand it back when the page cache outlives its header.
 local function HeaderBuilder(header, width)
@@ -25,9 +81,9 @@ local function HeaderBuilder(header, width)
 end
 _G._EUI_ThreatHeaderBuilder = HeaderBuilder
 
-local ICON_STYLES = { none = "None", blizzard = "Blizzard", modern = "Modern", pixel = "Pixel", glyph = "Glyph",
+local ICON_STYLES = { none = "None", blizzard = "Blizzard", modern = "Modern", pixel = "Pixel", pixelsComic = "Comic", glyph = "Glyph",
     arcade = "Arcade", legend = "Legend", midnight = "Midnight", runic = "Runic" }
-local ICON_STYLE_ORDER = { "none", "---", "blizzard", "modern", "pixel", "glyph", "arcade", "legend", "midnight", "runic" }
+local ICON_STYLE_ORDER = { "none", "---", "blizzard", "modern", "pixel", "pixelsComic", "glyph", "arcade", "legend", "midnight", "runic" }
 local BAR_COLORS = { class = "Class Color", accent = "Accent Color", custom = "Custom Color" }
 local BAR_COLOR_ORDER = { "class", "accent", "custom" }
 local OUTLINES = { __global = "EUI Global Default", none = "Drop Shadow", outline = "Outline", thick = "Thick Outline" }
@@ -43,7 +99,7 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
     local BS = EllesmereUI.BlizzStyle
     local Get, GetStyle = ns.Get, ns.GetStyleValue
     local y = yOffset
-    local _, h
+    local _, h, hdr
     parent._showRowDivider = true
 
     -- Style page gates: Gate() for settings neither stock look uses,
@@ -93,6 +149,13 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
         ns.SetStyleValue(group, key, v)
         if IsZero(group, key) ~= was then EllesmereUI:RefreshPage() end
     end
+    -- The separator options exist only for border styles with divider art (the
+    -- Pixels styles): role "sepH" (under a bar or the header) or "sepV" (beside
+    -- an icon), key the window or bar border's style. Read live, so a style pick
+    -- shows or hides them with the page's refresh.
+    local function DividerArt(key, role)
+        return EllesmereUI.GetBorderCompanion(GetStyle("borders", key), role) ~= nil
+    end
 
     local function Toggle(key, text, tooltip, setValue)
         return { type = "toggle", text = text, tooltip = tooltip,
@@ -129,7 +192,7 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
             setValue = function(v) ns.SetStyleValue(group, key, v) end }
     end
 
-    -- Inline swatches. A saved colour table is shared or converted, so every
+    -- Inline swatches. A saved color table is shared or converted, so every
     -- write stores a new one.
     local function ColorSwatch(key, tooltip, disabled, disabledTooltip)
         return { tooltip = tooltip, disabled = disabled, disabledTooltip = disabledTooltip,
@@ -147,8 +210,8 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
         end
         return sc
     end
-    -- The custom alternative to a class or accent colour: dimmed while that one
-    -- is in use, and its first click switches to the custom colour.
+    -- The custom alternative to a class or accent color: dimmed while that one
+    -- is in use, and its first click switches to the custom color.
     local function Alternative(sc, isActive, activate)
         sc.refreshAlpha = function() return isActive() and 1 or 0.3 end
         sc.onClick = function(self)
@@ -181,7 +244,7 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
         }
         if head then table.insert(rows, 1, head) end
         EllesmereUI.BuildInlineCog(region, {
-            title = title, icon = not head and EllesmereUI.DIRECTIONS_ICON or nil,
+            title = title,
             disabled = disabled, disabledTooltip = disabledTooltip, rawTooltip = rawTooltip,
             rows = rows,
         })
@@ -190,13 +253,14 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
     ---------------------------------------------------------------------------
     --  THREAT METER
     ---------------------------------------------------------------------------
-    _, h = W:SectionHeader(parent, "THREAT METER", y);  y = y - h
+    hdr, h = W:SectionHeader(parent, "THREAT METER", y);  y = y - h
+    EllesmereUI.BuildSectionUnlockJump(hdr, { key = "EUI_ThreatMeter", disabled = off, disabledTooltip = "Threat Meter" })
     y = BS.Note(parent, y, "threatmeter")
 
     -- Lock state belongs to the lock icon on the meter itself.
     _, h = EllesmereUI.BuildVisibilityRow(W, parent, y,
         { leftCfg = { type = "toggle", text = "Enable Threat Meter",
-              tooltip = "Shows everyone's threat on your target, highest first. With a friendly target, it shows the threat on what they are fighting.",
+              tooltip = "Shows threat on your target; a friendly target shows what they fight.",
               getValue = function() return not off() end,
               setValue = function(v)
                   ns.Cfg().enabled = v
@@ -210,7 +274,7 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
           -- has no threat to list, false keeps it on screen.
           extraItems = {
               { key = "onlyWithThreat", label = "Only With Threat", default = true,
-                tooltip = "Only show the meter while there is threat to list. Unchecked keeps the header and its buttons on screen." },
+                tooltip = "Unchecked keeps the header on screen with no threat." },
           },
           disabledFn = off, disabledTooltip = "Threat Meter",
           onChanged = EllesmereUI.RequestVisibilityUpdate,
@@ -223,7 +287,6 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
                 ns.ApplyStyle()
             end),
         { type = "toggle", text = "Ignore Pets",
-          tooltip = "Leaves pets out of the list.",
           getValue = function() return not Get("pets") end,
           setValue = function(v) Set("pets", not v) end }
     );  y = y - h
@@ -236,8 +299,7 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
     _, h = W:SectionHeader(parent, "WARNING", y);  y = y - h
 
     local warnOn = Get("warnSound")
-    local warnToggle = Toggle("warnSound", "Warning Sound",
-        "Plays once when your threat climbs past the threshold, and again only after it has dropped back below.",
+    local warnToggle = Toggle("warnSound", "Warning Sound", nil,
         EllesmereUI.SectionToggleSetValue(function(v) Store("warnSound", v) end))
     if warnOn then
         local sndValues, sndOrder = EllesmereUI.BuildSoundDropdownValues(ns.Sounds())
@@ -254,8 +316,7 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
               disabled = off, disabledTooltip = "Threat Meter",
               getValue = function() return Get("warnAt") end,
               setValue = function(v) Store("warnAt", v) end },
-            Toggle("warnSkipTank", "Not While Tanking",
-                "No warning while you are the tank.",
+            Toggle("warnSkipTank", "Not While Tanking", nil,
                 function(v) Store("warnSkipTank", v) end)
         );  y = y - h
     else
@@ -313,7 +374,7 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
                   getValue = function() return PGet("threatPctPosition") end,
                   setValue = function(v) PSet("threatPctPosition", v) end }
             );  y = y - h
-            if not EllesmereUI._prebuilding then
+            do
                 local rows = {
                     Offset("threatPctSize", "Size", 6, 20),
                     Offset("threatPctXOffset", "X Offset", -300, 300),
@@ -321,7 +382,6 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
                 }
                 if not withGap then
                     table.insert(rows, 1, { type = "toggle", label = "Color by Threat",
-                        tooltip = "Colors the number by threat status. Off shows it in white.",
                         get = function() return PGet("threatPctColorByThreat") end,
                         set = function(v) PSet("threatPctColorByThreat", v) end })
                 end
@@ -330,7 +390,7 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
                     rows = rows,
                 })
             end
-            -- What the text shows and how it is coloured. The Threat Gap colours
+            -- What the text shows and how it is colored. The Threat Gap colors
             -- sit on Color by Threat while the gap is picked.
             if withGap and PGet("threatPctEnabled") then
                 local function Gap() return PGet("threatPctMode") == "gap" end
@@ -342,7 +402,6 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
                       getValue = function() return PGet("threatPctMode") or "percent" end,
                       setValue = EllesmereUI.DependentSetValue(Gap, function(v) PSet("threatPctMode", v) end) },
                     { type = "toggle", text = "Color by Threat",
-                      tooltip = "Colors the number. Off shows it in white.",
                       getValue = function() return PGet("threatPctColorByThreat") end,
                       setValue = function(v)
                           PSet("threatPctColorByThreat", v)
@@ -369,8 +428,7 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
         end
 
         if hasNP then
-            PctRow("Show on Nameplates",
-                "Shows your threat percentage on each enemy nameplate while you are in combat with it.",
+            PctRow("Show on Nameplates", nil,
                 function() return np.db.profile end,
                 function() np.RefreshThreatPct() end,
                 nil, nil, nil, nil, true)
@@ -378,7 +436,7 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
         if hasUF then
             -- The unit frames add the outside spots (the Unit Frames page's list).
             local row, pctOff, pctOffTip = PctRow("Show on Target Frame",
-                "Shows your threat percentage on the target frame while you are in combat with it. The cog adds the focus frame.",
+                "The cog adds the focus frame.",
                 function() return uf.db.profile end,
                 function(key, v)
                     if key == "threatPctEnabled" then uf.SetThreatPctEnabled(v) else uf.RefreshThreatPct() end
@@ -386,7 +444,7 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
                 function() return not (uf.frames.target or uf.frames.focus) end,
                 "This option requires an EllesmereUI Target or Focus frame.",
                 uf._threatPctPositions, uf._threatPctPositionOrder)
-            if not EllesmereUI._prebuilding then
+            do
                 EllesmereUI.BuildInlineCog(row._leftRegion, {
                     title = "Threat % Units", disabled = pctOff, disabledTooltip = pctOffTip,
                     rows = {
@@ -423,22 +481,40 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
         end
         texValues._menuOpts = { itemHeight = 28, background = function(key) return lookup[key] end }
     end
-    _, h = W:DualRow(parent, y,
+    local iconRow
+    iconRow, h = W:DualRow(parent, y,
         { type = "dropdown", text = "Bar Texture", values = texValues, order = texOrder,
           disabled = off, disabledTooltip = "Threat Meter",
           getValue = function() return GetStyle("bars", "barTexture") end,
-          setValue = function(v) ns.SetStyleValue("bars", "barTexture", v) end },
+          setValue = function(v) Look.Texture(v) end },
         { type = "dropdown", text = "Icon Style", values = ICON_STYLES, order = ICON_STYLE_ORDER,
           disabled = off, disabledTooltip = "Threat Meter",
           getValue = function() return GetStyle("bars", "iconStyle") end,
           setValue = function(v) ns.SetStyleValue("bars", "iconStyle", v) end }
     );  y = y - h
+    do
+        local zoomOff, zoomTip = Needs(function() return GetStyle("bars", "iconStyle") == "none" end, "Icon Style")
+        EllesmereUI.BuildInlineCog(iconRow._rightRegion, {
+            title = "Icon Settings", disabled = zoomOff, disabledTooltip = zoomTip,
+            rows = {
+                { type = "slider", label = "Zoom", min = 0, max = 0.20, step = 0.01,
+                  get = function() return GetStyle("bars", "iconZoom") end,
+                  set = function(v) ns.SetStyleValue("bars", "iconZoom", v) end },
+                Gate({ type = "toggle", label = "Separator",
+                  hidden = function() return not DividerArt("borderTexture", "sepV") end,
+                  disabled = function() return IsZero("borders", "borderSize") end,
+                  disabledTooltip = "Bar Border Size",
+                  get = function() return GetStyle("bars", "iconSeparator") end,
+                  set = function(v) ns.SetStyleValue("bars", "iconSeparator", v) end }),
+            },
+        })
+    end
 
     local pullRow
     pullRow, h = W:DualRow(parent, y,
-        ListToggle("pullBar", "Pull Aggro Bar", "An extra bar showing how much threat takes aggro from the tank.",
+        ListToggle("pullBar", "Pull Aggro Bar", "Extra bar showing the threat needed to pull aggro.",
             function(v) SetAndRefresh("pullBar", v) end),
-        Toggle("growUp", "Grow Upward", "Lists the highest threat at the bottom instead of the top.")
+        Toggle("growUp", "Grow Upward")
     );  y = y - h
     if not EllesmereUI._prebuilding then
         Swatch(pullRow._leftRegion, ColorSwatch("pullColor", "Pull Aggro Bar Color",
@@ -453,7 +529,7 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
     _, h = W:SectionHeader(parent, "HEADER", y);  y = y - h
 
     local headerToggle = Toggle("showHeader", "Show Header",
-        "A title row with the name of the mob whose threat is shown.",
+        "Title row naming the mob being tracked.",
         EllesmereUI.SectionToggleSetValue(function(v) Set("showHeader", v) end))
     if Get("showHeader") then
         _, h = W:DualRow(parent, y, headerToggle, StyleSlider("header", "hdrHeight", "Header Height", 14, 40));  y = y - h
@@ -463,27 +539,80 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
             StyleSlider("header", "hdrFontSize", "Header Text Size", 8, 20),
             StyleToggle("header", "hdrTextUseAccent", "Accent Header Text", true)
         );  y = y - h
-        if not EllesmereUI._prebuilding then
+        do
             OffsetCog(textRow._leftRegion, "Title Position", { "header", "hdrTextOffX" }, { "header", "hdrTextOffY" },
                 off, "Threat Meter")
-            Swatch(textRow._rightRegion, AlternativeTo(StyleSwatch("header", "hdrTextColor", "Header Text Color"),
-                "header", "hdrTextUseAccent"))
+            if not EllesmereUI._prebuilding then
+                Swatch(textRow._rightRegion, AlternativeTo(StyleSwatch("header", "hdrTextColor", "Header Text Color"),
+                    "header", "hdrTextUseAccent"))
+            end
         end
 
+        -- While the Bottom Separator shows, it stands in for the plain line.
+        local function SeparatorShown()
+            return GetStyle("header", "hdrBottomSeparator") and GetStyle("borders", "windowBorderIncludeHeader") ~= false
+                and not IsZero("borders", "windowBorderSize") and DividerArt("windowBorderTexture", "sepH")
+        end
+        local function LineState() return not off() and SeparatorShown() and "disabled" or nil end
         local bgRow
         bgRow, h = W:DualRow(parent, y,
             StyleSlider("header", "hdrBgAlpha", "Header Opacity", 0, 1, 0.01),
             Gate({ type = "slider", text = "Header Bottom Border", min = 0, max = 4, step = 1,
-              disabled = off, disabledTooltip = "Threat Meter",
+              disabled = function() return off() or SeparatorShown() end,
+              disabledTooltip = function() return off() and "Threat Meter" or "Bottom Separator" end,
+              requireState = LineState,
               getValue = function() return GetStyle("header", "hdrBottomBorderSize") end,
               setValue = function(v) SetStyleSize("header", "hdrBottomBorderSize", v) end })
         );  y = y - h
-        if not EllesmereUI._prebuilding then
-            Swatch(bgRow._leftRegion, Gate(StyleSwatch("header", "hdrBgColor", "Header Background")))
-            local lineSwatch = StyleSwatch("header", "hdrBottomBorderColor", "Header Border Color")
-            lineSwatch.disabled, lineSwatch.disabledTooltip =
-                Needs(function() return IsZero("header", "hdrBottomBorderSize") end, "Header Bottom Border")
-            Swatch(bgRow._rightRegion, Gate(lineSwatch))
+        do
+            if not EllesmereUI._prebuilding then
+                Swatch(bgRow._leftRegion, Gate(StyleSwatch("header", "hdrBgColor", "Header Background")))
+            end
+            local sepRgn = bgRow._rightRegion
+            local sepCog = EllesmereUI.BuildInlineCog(sepRgn, Gate({
+                title = "Header Settings", disabled = off, disabledTooltip = "Threat Meter",
+                rows = {
+                    { type = "toggle", label = "Bottom Separator",
+                      disabled = function()
+                          return GetStyle("borders", "windowBorderIncludeHeader") == false or IsZero("borders", "windowBorderSize")
+                      end,
+                      disabledTooltip = function()
+                          if GetStyle("borders", "windowBorderIncludeHeader") == false then return "Include Header in Border" end
+                          return "Window Border Size"
+                      end,
+                      get = function() return GetStyle("header", "hdrBottomSeparator") end,
+                      set = function(v)
+                          ns.SetStyleValue("header", "hdrBottomSeparator", v)
+                          EllesmereUI:RefreshPage()
+                      end },
+                },
+            }))
+            if not EllesmereUI._prebuilding then
+                local lineSwatch = StyleSwatch("header", "hdrBottomBorderColor", "Header Border Color")
+                lineSwatch.disabled = function()
+                    return off() or SeparatorShown() or IsZero("header", "hdrBottomBorderSize")
+                end
+                lineSwatch.disabledTooltip = function()
+                    if off() then return "Threat Meter" end
+                    return SeparatorShown() and "Bottom Separator" or "Header Bottom Border"
+                end
+                lineSwatch.requireState = LineState
+                Swatch(sepRgn, Gate(lineSwatch))
+                -- The swatch sits left of the cog while the cog shows, else beside
+                -- the slider; re-anchored only when the cog's shown state flips.
+                local lineSw, sepShown = sepRgn._lastInline, nil
+                local function SyncSepCog()
+                    local shown = DividerArt("windowBorderTexture", "sepH")
+                    sepCog:SetShown(shown)
+                    if shown ~= sepShown then
+                        sepShown = shown
+                        lineSw:ClearAllPoints()
+                        EllesmereUI.PanelPP.Point(lineSw, "RIGHT", shown and sepCog or sepRgn._control, "LEFT", -8, 0)
+                    end
+                end
+                SyncSepCog()
+                EllesmereUI.RegisterWidgetRefresh(SyncSepCog)
+            end
         end
     else
         _, h = W:DualRow(parent, y, headerToggle, BLANK());  y = y - h
@@ -527,16 +656,27 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
 
     local customRow
     customRow, h = W:DualRow(parent, y,
-        ListToggle("playerColorOn", "Custom Player Color", "Your own bar in a fixed color instead of your class color.",
+        ListToggle("playerColorOn", "Custom Player Color", nil,
             function(v) SetAndRefresh("playerColorOn", v) end),
-        ListToggle("tankColorOn", "Custom Tank Color", "The bar of whoever holds aggro in a fixed color instead of their class color.",
+        ListToggle("tankColorOn", "Custom Tank Color", "Applies to whoever holds aggro.",
             function(v) SetAndRefresh("tankColorOn", v) end)
     );  y = y - h
-    if not EllesmereUI._prebuilding then
-        Swatch(customRow._leftRegion, ColorSwatch("playerColor", "Player Color",
-            function() return not Get("playerColorOn") end, "Custom Player Color"))
-        Swatch(customRow._rightRegion, ColorSwatch("tankColor", "Tank Color",
-            function() return not Get("tankColorOn") end, "Custom Tank Color"))
+    do
+        EllesmereUI.BuildInlineCog(customRow._leftRegion, {
+            title = "Player Bar Settings", disabled = off, disabledTooltip = "Threat Meter",
+            rows = {
+                { type = "toggle", label = "Show Player Marker",
+                  tooltip = "A white stripe on your own bar.",
+                  get = function() return Get("showPlayerMarker") end,
+                  set = function(v) Set("showPlayerMarker", v) end },
+            },
+        })
+        if not EllesmereUI._prebuilding then
+            Swatch(customRow._leftRegion, ColorSwatch("playerColor", "Player Color",
+                function() return not Get("playerColorOn") end, "Custom Player Color"))
+            Swatch(customRow._rightRegion, ColorSwatch("tankColor", "Tank Color",
+                function() return not Get("tankColorOn") end, "Custom Tank Color"))
+        end
     end
 
     local barBgRow
@@ -559,7 +699,7 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
     _, h = W:DualRow(parent, y,
         Slider("fontSize", "Text Size", 8, 24),
         { type = "dropdown", text = "Displayed Value",
-          tooltip = "Pull % reaches 100 where a player would take aggro, Tank % where they match the tank's threat.",
+          tooltip = "Pull % hits 100 at aggro; Tank % at the tank's threat.",
           values = ns.DisplayValues, order = ns.DisplayOrder,
           getValue = ns.GetDisplayedValue,
           setValue = function(v)
@@ -588,26 +728,49 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
         "This option requires a Displayed Value other than None.", true)
     local valuesToggle = StyleToggle("colors", "rightTextUseClassColor", "Class-Colored Values", true)
     valuesToggle.disabled, valuesToggle.disabledTooltip, valuesToggle.rawTooltip = valueOff, valueTip, valueRaw
+    valuesToggle.setValue = function(v)
+        ns.SetStyleValues("colors", { rightTextUseClassColor = v, rightTextUseThreatGradient = false })
+        EllesmereUI:RefreshPage()
+    end
     local nameRow
     nameRow, h = W:DualRow(parent, y,
         StyleToggle("colors", "leftTextUseClassColor", "Class-Colored Names", true),
         valuesToggle
     );  y = y - h
-    if not EllesmereUI._prebuilding then
-        Swatch(nameRow._leftRegion, AlternativeTo(StyleSwatch("colors", "leftTextColor", "Name Color"),
-            "colors", "leftTextUseClassColor"))
+    do
         -- Name Text: the Name Format (a player's first or last name; First and
         -- Last is the unset default) above the name's offsets.
         OffsetCog(nameRow._leftRegion, "Name Text", { "bars", "leftTextOffsetX" }, { "bars", "leftTextOffsetY" },
             off, "Threat Meter", nil,
             EllesmereUI.NameFormatCogRow(function() return Get("nameFormat") end,
                 function(v) Set("nameFormat", v) end))
-        local valueSwatch = AlternativeTo(StyleSwatch("colors", "rightTextColor", "Value Color"),
-            "colors", "rightTextUseClassColor")
-        valueSwatch.disabled, valueSwatch.disabledTooltip, valueSwatch.rawTooltip = valueOff, valueTip, valueRaw
-        Swatch(nameRow._rightRegion, valueSwatch)
+        if not EllesmereUI._prebuilding then
+            Swatch(nameRow._leftRegion, AlternativeTo(StyleSwatch("colors", "leftTextColor", "Name Color"),
+                "colors", "leftTextUseClassColor"))
+        end
         OffsetCog(nameRow._rightRegion, "Value Position", { "bars", "rightTextOffsetX" }, { "bars", "rightTextOffsetY" },
             valueOff, valueTip, valueRaw)
+        if not EllesmereUI._prebuilding then
+            local valueSwatch = Alternative(StyleSwatch("colors", "rightTextColor", "Value Color"),
+                function() return not GetStyle("colors", "rightTextUseClassColor") and not GetStyle("colors", "rightTextUseThreatGradient") end,
+                function() ns.SetStyleValues("colors", { rightTextUseClassColor = false, rightTextUseThreatGradient = false }) end)
+            valueSwatch.disabled, valueSwatch.disabledTooltip, valueSwatch.rawTooltip = valueOff, valueTip, valueRaw
+            Swatch(nameRow._rightRegion, valueSwatch)
+            -- Threat gradient: a swatch showing its color scale, toggled by a click.
+            Swatch(nameRow._rightRegion, {
+                tooltip = "Green to red as a player nears pulling aggro.",
+                gradient = { { 0, 1, 0 }, { 1, 1, 0 }, { 1, 0, 0 } },
+                disabled = valueOff, disabledTooltip = valueTip, rawTooltip = valueRaw,
+                getValue = function() return 1, 1, 1 end,
+                setValue = function() end,
+                refreshAlpha = function() return GetStyle("colors", "rightTextUseThreatGradient") and 1 or 0.3 end,
+                onClick = function()
+                    ns.SetStyleValues("colors", { rightTextUseClassColor = false,
+                        rightTextUseThreatGradient = not GetStyle("colors", "rightTextUseThreatGradient") })
+                    EllesmereUI:RefreshPage()
+                end,
+            })
+        end
     end
 
     _, h = W:Spacer(parent, y, 20);  y = y - h
@@ -619,15 +782,18 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
 
     local windowBorderOff, windowBorderTip = Needs(function() return IsZero("borders", "windowBorderSize") end,
         "Window Border Size")
-    local includeHeader = StyleToggle("borders", "windowBorderIncludeHeader", "Include Header in Border")
+    local includeHeader = StyleToggle("borders", "windowBorderIncludeHeader", "Include Header in Border", true)
     includeHeader.disabled, includeHeader.disabledTooltip = windowBorderOff, windowBorderTip
     local bgRow
     bgRow, h = W:DualRow(parent, y,
-        StyleSlider("colors", "bgAlpha", "Background", 0, 1, 0.01),
-        Gate(includeHeader)
+        Gate({ type = "dropdown", text = "Background Texture", values = texValues, order = texOrder,
+          disabled = off, disabledTooltip = "Threat Meter",
+          getValue = function() return GetStyle("colors", "bgTexture") end,
+          setValue = function(v) ns.SetStyleValue("colors", "bgTexture", v) end }),
+        StyleSlider("colors", "bgAlpha", "Background", 0, 1, 0.01)
     );  y = y - h
     if not EllesmereUI._prebuilding then
-        Swatch(bgRow._leftRegion, BlizzOnly(StyleSwatch("colors", { "bgR", "bgG", "bgB" }, "Background Color")))
+        Swatch(bgRow._rightRegion, BlizzOnly(StyleSwatch("colors", { "bgR", "bgG", "bgB" }, "Background Color")))
     end
 
     local borderValues, borderOrder = EllesmereUI.GetBorderTextureDropdown()
@@ -645,42 +811,18 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
             disabled = off, disabledTooltip = "Threat Meter",
             getValue = function() return GetStyle("borders", key) end,
             setValue = function(v)
-                local color = EllesmereUI.GetBorderStyleSelectDefaults(v)
-                local size = EllesmereUI.GetBorderDefaultSize(ns.BORDER_KEY, v) or 1
-                local patch = { [key] = v }
-                if window then
-                    patch.windowBorderSize, patch.windowBorderSizePx = size, false
-                    patch.windowBorderColor = { r = color.r, g = color.g, b = color.b, a = 1 }
-                else
-                    patch.borderSize, patch.borderSizePx = size, false
-                    patch.borderR, patch.borderG, patch.borderB = color.r, color.g, color.b
-                    patch.borderTextureOffset, patch.borderTextureOffsetY = false, false
-                    patch.borderTextureShiftX, patch.borderTextureShiftY = 0, 0
-                end
-                ns.SetStyleValues("borders", patch)
+                Look.BorderStyle(window, v)
                 EllesmereUI:RefreshPage()
             end }
     end
-    -- One slider write can change both the size step and its exact pixels; they
-    -- land together in one restyle.
-    local pending = {}
+    -- The page refreshes when a size crosses zero (its swatch greys there).
     local function BorderSize(window, text)
         local stepKey = window and "windowBorderSize" or "borderSize"
-        local pxKey = window and "windowBorderSizePx" or "borderSizePx"
-        local texKey = window and "windowBorderTexture" or "borderTexture"
-        return EllesmereUI.BorderPxSliderCfg({ text = text,
-            disabled = off, disabledTooltip = "Threat Meter",
-            getStep = function() return GetStyle("borders", stepKey) end,
-            setStep = function(v) pending[stepKey] = v end,
-            getTex = function() return GetStyle("borders", texKey) end,
-            getPx = function() return GetStyle("borders", pxKey) end,
-            setPx = function(v) pending[pxKey] = v end,
-            apply = function()
-                local was = IsZero("borders", stepKey)
-                ns.SetStyleValues("borders", pending)
-                wipe(pending)
+        return EllesmereUI.BorderPxSliderCfg(Look.BorderSizeSpec(window,
+            { text = text, disabled = off, disabledTooltip = "Threat Meter" },
+            function(was)
                 if IsZero("borders", stepKey) ~= was then EllesmereUI:RefreshPage() end
-            end })
+            end))
     end
 
     local windowRow
@@ -690,6 +832,7 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
     );  y = y - h
     if not EllesmereUI._prebuilding then
         local sc = StyleSwatch("borders", "windowBorderColor", "Window Border Color")
+        sc.setValue = Look.WindowBorderColor
         sc.disabled, sc.disabledTooltip = windowBorderOff, windowBorderTip
         Swatch(windowRow._rightRegion, Gate(sc))
     end
@@ -699,11 +842,30 @@ _G._EUI_BuildThreatMeterPage = function(pageName, parent, yOffset)
         Gate(BorderStyle(false, "Bar Border Style")),
         Gate(BorderSize(false, "Bar Border Size"))
     );  y = y - h
-    if not EllesmereUI._prebuilding then
-        local sc = StyleSwatch("borders", { "borderR", "borderG", "borderB" }, "Bar Border Color")
-        sc.disabled, sc.disabledTooltip = Needs(function() return IsZero("borders", "borderSize") end, "Bar Border Size")
-        Swatch(barBorderRow._rightRegion, Gate(sc))
+    do
+        local sepCog = EllesmereUI.BuildInlineCog(barBorderRow._leftRegion, Gate({
+            title = "Bar Border Settings", disabled = off, disabledTooltip = "Threat Meter",
+            rows = {
+                { type = "toggle", label = "Separators",
+                  tooltip = "Replaces each bar's border with a divider.",
+                  disabled = function() return IsZero("borders", "borderSize") end,
+                  disabledTooltip = "Bar Border Size",
+                  get = function() return GetStyle("borders", "barSeparators") end,
+                  set = function(v) ns.SetStyleValue("borders", "barSeparators", v) end },
+            },
+        }))
+        if not EllesmereUI._prebuilding then
+            local function SyncSepCog() sepCog:SetShown(DividerArt("borderTexture", "sepH")) end
+            SyncSepCog()
+            EllesmereUI.RegisterWidgetRefresh(SyncSepCog)
+            local sc = StyleSwatch("borders", { "borderR", "borderG", "borderB" }, "Bar Border Color")
+            sc.setValue = Look.BarBorderColor
+            sc.disabled, sc.disabledTooltip = Needs(function() return IsZero("borders", "borderSize") end, "Bar Border Size")
+            Swatch(barBorderRow._rightRegion, Gate(sc))
+        end
     end
+
+    _, h = W:DualRow(parent, y, Gate(includeHeader), BLANK());  y = y - h
 
     return math.abs(y)
 end

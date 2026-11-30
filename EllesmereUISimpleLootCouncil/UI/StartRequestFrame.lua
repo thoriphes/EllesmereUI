@@ -1,9 +1,11 @@
-if EUI_CLIENT_BLOCKED then return end if select(2, ...).slcInert then return end 
+if EUI_CLIENT_BLOCKED then return end if ... == "SimpleLootCouncil" and SimpleLootCouncil and SimpleLootCouncil.EDITION == "eui" then return end if (select(2, ...)).slcInert then return end
+
 
 
 SimpleLootCouncil = SimpleLootCouncil or {}
 local addon = SimpleLootCouncil
 local T = addon.Locale.Text
+local Ambiguate = addon.Ambiguate
 addon.UI = addon.UI or {}
 local Panel = {}
 addon.UI.StartRequestFrame = Panel
@@ -48,11 +50,11 @@ local function Build()
     list.onLeave = function() GameTooltip:Hide() end
     list.onClick = function(_, item) S.ItemModifiedClick(item.link) end
     y = y + list.headerHeight + VISIBLE_ROWS * ROW_HEIGHT + S.size.GAP
-    local hint = S.Label(content, S.fontSmall, "LEFT")
+    local hint = S.Label(content, S.fontHint, "LEFT", 2)
     P.Point(hint, "TOPLEFT", 0, -y)
     P.Point(hint, "TOPRIGHT", 0, -y)
     P.Size(hint, nil, ROW_HEIGHT)
-    hint:SetText(T["Yes adds these to your queue and starts the run. No leaves your queue as it is."])
+    hint:SetText(T["Yes adds these to your queue and starts the session. No leaves your queue as it is."])
     y = y + ROW_HEIGHT + S.size.SECTION
     local no = S.Button(content, T["No"])
     P.Point(no, "TOPRIGHT", 0, -y)
@@ -61,7 +63,7 @@ local function Build()
     P.Point(yes, "RIGHT", no, "LEFT", -S.size.GAP, 0)
     yes:SetScript("OnClick", function() addon.StartRequest:Resolve(shownRequest, true) end)
     y = y + S.size.BTN_H
-    P.Size(frame, WIDTH, frame.HeaderHeight + S.size.PAD * 2 + y)
+    frame:SetHeightFromTop(frame.HeaderHeight + S.size.PAD * 2 + y)
     frame:HookScript("OnHide", function()
         GameTooltip:Hide()
         local request = shownRequest
@@ -98,7 +100,8 @@ function Panel:Refresh()
         or addon.Locale.Format(T["%s requests a loot session on your queued items."],
             who))
     addon.UI.Table.SetData(list, request.items, not newRequest)
-    if newRequest then frame:RestorePosition() end
+
+    if newRequest and not frame:IsShown() then frame:RestorePosition() end
     frame:Show()
 end
 

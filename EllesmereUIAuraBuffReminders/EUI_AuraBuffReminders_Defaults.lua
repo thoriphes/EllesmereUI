@@ -74,6 +74,7 @@ end
 local defaults = {
     profile = {
         display = {
+            iconShape = "none",
             remindersEnabled = true,
             glowType = 0,
             scale = 1.0,
@@ -95,6 +96,8 @@ local defaults = {
             opacity = 1.0,
             frameStrata = "MEDIUM",
             cursorAttach = false,
+            -- Attach Important Buffs to Cursor's cog: on the cursor only in combat.
+            cursorAttachCombatOnly = false,
             -- Preserve the historical reminder look exactly: black, solid,
             -- pixel-perfect 1 px. Extra texture controls remain nil until the
             -- user customizes them.
@@ -114,6 +117,9 @@ local defaults = {
         raidBuffs = {
             enabled = {
                 motw=true, bshout=true, fort=true, ai=true, bronze=true, sky=true, hmark=true,
+                -- WoW Forever's Divine Spirit (no key on retail).
+                spirit = EABR.FOREVER or nil,
+                -- Forever's Shadow Protection (shadowprot) is opt-in: absent = off.
             },
             -- Per-section "Where to Show". Stores only unchecked buckets
             -- (value false); an absent bucket = shown. Open world defaults
@@ -125,6 +131,11 @@ local defaults = {
             -- buff I provide; iAmMissing = remind when I lack a buff a
             -- groupmate could give me (receiver view, off by default).
             showWhen = { othersMissing = true, iAmMissing = false },
+            -- Left-click a receiver reminder (or Healthstone) to ask the
+            -- group for it; requestCustom sends requestText (it holds the
+            -- "[spell]" token) instead of the default line.
+            requestOnClick = true,
+            requestCustom = false,
             -- One reminder sound for the whole section (nil = silent),
             -- played once when a reminder newly appears.
         },
@@ -160,8 +171,9 @@ local defaults = {
                 flask=true,
                 food=true,
             },
-            -- Bag/equip consumables (open world off) and a separate shared
-            -- set for the class specials (open world on).
+            -- Bag/equip consumables (open world off) and the old shared
+            -- class-specials set (open world on). The per-section copies have
+            -- no default on purpose, see EABR.SPECIALS.
             whereToShow = { open_world = false },
             specialsWhereToShow = {},
             -- Warlock-section reminders (Soulstone and Wrong Demon) have
@@ -175,7 +187,7 @@ local defaults = {
             inkyBlackZones = "",
         },
         unlockPos = nil,
-        talentReminders = {},  -- array of {zoneIDs={}, zoneNames={}, spellID=number, spellName=string, showNotNeeded=bool}
+        talentReminders = {},  -- array of {acts={[activity]=true}, notNeededActs={[activity]=true}, spellID=number, spellName=string, class, specID}; one saved before activities holds zoneNames={} (zoneName = an older version's single zone) and notNeededMode="never"|"season"|"all" (showNotNeeded = the older checkbox), read through ns.TRActs until edited
         talentReminderYOffset = -50,
     },
 }
@@ -184,9 +196,60 @@ local defaults = {
 if EABR.FOREVER then
     defaults.profile.forever = {
         camp = false,       -- Camp Benefits reminder; opt-in, it shows whenever the buff is missing
+        sleepingBag = false, -- Sleeping Bag reminder; opt-in, below max level with a Cozy Sleeping Bag in the bags
+        sleepingBagShowBelow = 0, -- minutes before Well-Rested runs out at which it also shows; 0 = off
+        sleepingBagShowProgress = true, -- Show Sleep Timer: the countdown to three stacks while asleep in the bag; read ~= false
+        arcaneCenser = false, -- Arcane Censer reminder; opt-in, in dungeons while a censer is in the bags
+        intellectConsumableByClass = {},
+        strengthConsumableByClass = {},
+        agilityConsumableByClass = {},
+        staminaConsumableByClass = {},
+        spiritConsumableByClass = {},
+        protectionConsumableByClass = {},
+        spellPowerConsumableByClass = {},
+        manaRegenConsumableByClass = {},
+        healthRegenConsumableByClass = {},
+        healingDoneConsumableByClass = {},
+        attackPowerConsumableByClass = {},
+        shadowPowerConsumableByClass = {},
+        firePowerConsumableByClass = {},
+        frostPowerConsumableByClass = {},
+        naturePowerConsumableByClass = {},
+        holyPowerConsumableByClass = {},
+        statConsumableLowRank = false,
+        statConsumableShowBelow = 0,
+        statConsumableSeparateReminders = false,
+        statConsumableShowUpgrades = false,
+        elixirConsumableLowRank = false,
+        elixirConsumableShowBelow = 0,
+        elixirConsumableSeparateReminders = false,
+        elixirConsumableShowUpgrades = false,
+        gather = false,     -- gathering tracking reminder; opt-in, it shows while no tracker is up
+        gatherClassTrack = true,  -- an active class tracking also hides it
+        hunterTracking = false, -- Hunter: match creature tracking to the current hostile target in combat
+        huntersMark = false, -- Hunter: mark the current hostile target before combat
+        treasure = false,   -- Find Treasure reminder (Dwarf); opt-in, it shows while it is off
         wellFed = false,    -- Well Fed reminder; opt-in, matched by aura name (every food has its own spell ID)
-        whereToShow = {},   -- section "Where to Show" (an absent bucket = shown)
+        wellFedShowBelow = 0, -- minutes before the food buff runs out at which it also shows; 0 = off
+        mageArmor = false,  -- Mage armor reminder (Mage); opt-in, it shows while no Frost/Ice/Mage Armor rank is up
+        demonicSacrifice = false,  -- Demonic Sacrifice reminder (Warlock talent); opt-in, demon in sacrificeDemon (nil = Auto)
+        weapon = false,
+        weaponLowRank = false,
+        weaponHideNoItem = true,
+        weaponShowBelow = 1,
+        weaponHands = {},
+        -- Action Picker: right-clicking a spell group or class buff reminder
+        -- with more than one spell picks the spell its click casts, and the
+        -- wheel over a spell picks its rank; opt-in.
+        pickerEnabled = false,
+        classBuffActions = {},  -- class buff key -> { castSpellID, castRanks = { spell ID -> pinned rank } }
+        classBuffPicks = {},  -- class buff key -> ticked (unset: the buff's own default)
+        whereToShow = {},   -- Consumables' "Where to Show" (an absent bucket = shown)
+        -- Self Buffs keep selfWhereToShow, selfSound and weaponImbue unset here (everywhere / no sound /
+        -- off); abr_forever_self_buffs_split_v1 seeded them once from the shared values.
         customIDs = {},     -- spell IDs the user tracks, in the order added
+        customClasses = {}, -- spell ID -> { CLASS = false }: the classes a custom ID does not remind (unset: every class)
+        customGroups = {},  -- { name = string, ids = { spell IDs } }: one reminder while none of ids is active
     }
 end
 
@@ -201,15 +264,20 @@ local _dismissedUntilLoad = {}  -- [dismissKey] = true
 --  Two swapped sets avoid per-refresh allocation; the first primed pass is
 --  skipped so login never replays a burst. Hung on EABR.
 -------------------------------------------------------------------------------
--- Class-special keys (poisons/rites/imbues/shields) share one sound; built once.
-function EABR.IsSpecialKey(key)
+-- Class-special keys (poisons/rites/imbues/shields) -> their section's sound
+-- field, or nil; built once. Rogue reminders carry per-category keys.
+function EABR.SpecialSoundField(key)
     local set = EABR._specialKeySet
     if not set then
-        set = {}
-        for _, tbl in ipairs({ _G._EABR_ROGUE_POISONS, _G._EABR_PALADIN_RITES,
-                               _G._EABR_SHAMAN_IMBUES, _G._EABR_SHAMAN_SHIELDS }) do
-            if type(tbl) == "table" then
-                for _, it in ipairs(tbl) do if it.key then set[it.key] = true end end
+        local S = EABR.SPECIALS
+        set = { rogue_lethal = S.ROGUE.sound, rogue_nonlethal = S.ROGUE.sound }
+        local groups = {
+            { I.ROGUE_POISONS, S.ROGUE.sound }, { I.PALADIN_RITES, S.PALADIN.sound },
+            { I.SHAMAN_IMBUES, S.SHAMAN.sound }, { I.SHAMAN_SHIELDS, S.SHAMAN.sound },
+        }
+        for _, g in ipairs(groups) do
+            if type(g[1]) == "table" then
+                for _, it in ipairs(g[1]) do if it.key then set[it.key] = g[2] end end
             end
         end
         EABR._specialKeySet = set
@@ -218,7 +286,7 @@ function EABR.IsSpecialKey(key)
 end
 
 -- Resolves the configured sound key for a reminder from its dismissKey.
-function EABR.ResolveReminderSound(dk)
+function EABR.ResolveReminderSound(dk, fvSelf)
     local prefix, key = dk:match("^(%a+):(.+)$")
     if not prefix then return nil end
     local p = db.profile
@@ -228,11 +296,14 @@ function EABR.ResolveReminderSound(dk)
         return p.auras.sectionSound
     elseif prefix == "consumable" then
         local co = p.consumables
-        if EABR.IsSpecialKey(key) then return co.specialsSound end
+        local field = EABR.SpecialSoundField(key)
+        if field then return EABR.SpecialsSound(co, field) end
         return co.sectionSound
     elseif prefix == "forever" then
         local fo = p.forever
-        return fo and fo.sectionSound
+        if not fo then return nil end
+        if fvSelf then return fo.selfSound end
+        return fo.sectionSound
     end
     return nil
 end
@@ -244,10 +315,11 @@ function EABR.HandleAppearSounds(missing)
     local primed = EABR._soundPrimed
     for i = 1, #missing do
         local dk = missing[i].dismissKey
-        if dk and not _dismissedUntilLoad[dk] then
+        if dk and not missing[i].hunterTrackingStatus and not _dismissedUntilLoad[dk] then
             cur[dk] = true
-            if primed and not prev[dk] then
-                local skey = EABR.ResolveReminderSound(dk)
+            -- The Hunter's Mark reminder comes with every unmarked target: silent.
+            if primed and not prev[dk] and dk ~= "forever:huntersmark" then
+                local skey = EABR.ResolveReminderSound(dk, missing[i].fvSelf)
                 if skey and skey ~= "none" then
                     local paths = EllesmereUI._groupDeathSoundPaths
                     local path = paths and paths[skey]

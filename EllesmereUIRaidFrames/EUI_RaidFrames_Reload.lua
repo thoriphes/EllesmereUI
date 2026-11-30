@@ -136,6 +136,9 @@ local function ReloadFrames(skipButtons)
                 d.power:SetHeight(powerH)
                 d.power:SetStatusBarTexture(texPath)
                 d.power:GetStatusBarTexture():SetHorizTile(false)
+                -- The fill texture was set again: the next power paint paints its
+                -- Gradient in full (ns.RF_PaintPowerFill).
+                d._pwGrad = nil
             end
         end
         if d.powerBg then
@@ -144,37 +147,12 @@ local function ReloadFrames(skipButtons)
         end
         if d.UpdatePowerBorder then d.UpdatePowerBorder(true) end
 
-        -- Name text
-        if d.nameText then
-            ApplyFont(d.nameText, s.nameSize or 10)
-            if d.AnchorNameText then d.AnchorNameText() end
-        end
-
-        -- Health text
-        if d.healthText then
-            ApplyFont(d.healthText, s.healthTextSize or 9)
-            if d.AnchorHealthText then d.AnchorHealthText() end
-        end
-
-        -- Power text (exists once a mode has needed it): hidden with the bar above until
-        -- UpdateAllButtons below shows it again, and restyled.
-        if d.powerText then
-            d.powerText:Hide(); d._pwtMode = nil
-            ApplyFont(d.powerText, s.powerTextSize or 8)
-            ns._RFAnchorPowerText(d)
-        end
-
-        -- Level text (exists once a position has needed it): restyled; the full paint
-        -- that follows shows or hides it by position.
-        if d.levelText then
-            ApplyFont(d.levelText, s.levelTextSize or 10)
-            ns._RFAnchorLevelText(d)
-        end
-
-        -- Heal absorb text
-        if d.healAbsorbText then
-            ApplyFont(d.healAbsorbText, s.healAbsorbTextSize or 9)
-            if d.AnchorHealAbsorbText then d.AnchorHealAbsorbText() end
+        -- The texts: Power Text hidden with the bar above until UpdateAllButtons
+        -- below shows it again; every text restyled and re-anchored (the full paint that
+        -- follows fills them).
+        if d.AnchorTexts then
+            ns.RF_TextPowerHide(d)
+            d.AnchorTexts()
         end
 
         -- Status text (DEAD/OFFLINE/AFK)
@@ -246,6 +224,8 @@ local function ReloadFrames(skipButtons)
     -- (growth changes move the anchor points, not just the anchored-to header).
     if ns.FB_Apply then ns.FB_Apply() end
     if ns.XF_Apply then ns.XF_Apply() end
+    -- Player Group Label follows the raid frame style.
+    if ns.PG_Apply then ns.PG_Apply() end
     -- Pet frames (the ones styled from the raid settings restyle here, the rest in the party
     -- reload): the login window's pass skips them (OnEnable builds them once the party frames
     -- exist, which the Beside Owner pets need).
@@ -290,6 +270,13 @@ EllesmereUI.RegisterDarkModeToggle({
                 p._darkPrevPartyTargetHealthColorMode = p.partyTargetHealthColorMode or "class"
                 p.partyTargetHealthColorMode = "dark"
             end
+            -- The pet frames' own Fill Color, where one is picked (with none picked the pets
+            -- follow the frames above by themselves, and nothing is saved for them).
+            local pf = p.petFrames
+            if pf and pf.healthColorMode ~= nil and pf.healthColorMode ~= "dark" then
+                pf._darkPrevHealthColorMode = pf.healthColorMode
+                pf.healthColorMode = "dark"
+            end
         else
             if p.healthColorMode == "dark" then
                 p.healthColorMode = p._darkPrevHealthColorMode or "class"
@@ -303,6 +290,14 @@ EllesmereUI.RegisterDarkModeToggle({
                 p.partyTargetHealthColorMode = p._darkPrevPartyTargetHealthColorMode or "class"
             end
             p._darkPrevPartyTargetHealthColorMode = nil
+            -- The pets go back to the Fill Color they had, or to following the frames.
+            local pf = p.petFrames
+            if pf then
+                if pf.healthColorMode == "dark" then
+                    pf.healthColorMode = pf._darkPrevHealthColorMode
+                end
+                pf._darkPrevHealthColorMode = nil
+            end
         end
         if ns.ReloadFrames then ns.ReloadFrames() end
         if ns.ReloadPartyFrames then ns.ReloadPartyFrames() end
@@ -339,7 +334,7 @@ ns._ResizeButtons = function(w, h)
             if d.health then
                 d.health:SetHeight(((d.power and d.power:IsShown()) and xhealthH or xbh) - topBarH)
             end
-            if d.nameText then d.nameText:SetWidth(xbw * ns.RF_NAME_WIDTH_FRACTION) end
+            ns.RF_TextNameWidth(d, xbw)
         end
     end
     ns._activeSizeW = w
@@ -385,7 +380,7 @@ ns._ResizePartyButtons = function(w, h)
                     local hh = ((d.power and d.power:IsShown()) and healthH or bh) - topBarH
                     d.health:SetHeight(hh)
                 end
-                if d.nameText then d.nameText:SetWidth(barW * ns.RF_NAME_WIDTH_FRACTION) end
+                ns.RF_TextNameWidth(d, barW)
                 -- Party portrait: the attached square follows the height.
                 if d.pt then ns.RF_PtApply(btn, d, ns._scaledPartyProxy, bw, bh, nil) end
             end
@@ -413,11 +408,7 @@ ns._ResizePartyButtons = function(w, h)
                     d.combatIcon:SetSize(cciSz, cciSz)
                     if d.AnchorCombatIcon then d.AnchorCombatIcon() end
                 end
-                if d.nameText then ApplyFont(d.nameText, pp.nameSize or 10) end
-                if d.healthText then ApplyFont(d.healthText, pp.healthTextSize or 9) end
-                if d.powerText then ApplyFont(d.powerText, pp.powerTextSize or 8) end
-                if d.levelText then ApplyFont(d.levelText, pp.levelTextSize or 10) end
-                if d.healAbsorbText then ApplyFont(d.healAbsorbText, pp.healAbsorbTextSize or 9) end
+                ns.RF_TextFonts(d, pp)
                 if d.statusText then ApplyFont(d.statusText, pp.statusTextSize or 14) end
             end
         end
@@ -451,12 +442,30 @@ ns._RFPosTopLeft = function(pos, w, h)
     return ax - pfx * w, ay + (1 - pfy) * h
 end
 
--- Groups stacked in one column before the flow steps to the next column, for
--- the grid group growth ("Down and then Right"): G1/G2 fill the first column
--- top to bottom, G3/G4 the column to its right. Fixed at 2 so a 20-man raid
--- lands on the classic 2x2 block; a plain direction is the same flow with one
--- group per column (every other value below).
-ns._RF_GRID_ROWS = 2
+-- The two grid group growths: "DOWNRIGHT" ("Down and then Right") stacks groups
+-- down one column before the next column starts to its right; "RIGHTDOWN"
+-- ("Right and then Down") fills one row left to right before the next row
+-- starts below it. Every other value is a plain one-axis run.
+ns._RFIsGridFlow = function(g)
+    return g == "DOWNRIGHT" or g == "RIGHTDOWN"
+end
+
+-- Groups per column (DOWNRIGHT) or per row (RIGHTDOWN) before the grid wraps.
+-- Defaults to 2, so a 20-man raid lands on the classic 2x2 block.
+ns._RF_GRID_DEFAULT = 2
+
+-- Effective grid line length: the size tier override's own groupGridSize when it
+-- has one, else the base key of `s` (default db.profile), clamped to the sliders' 1-7.
+ns._RFGridSize = function(ov, s)
+    local n = ov and ov.groupGridSize
+    if n == nil then
+        s = s or db.profile
+        n = s and s.groupGridSize
+    end
+    n = floor(tonumber(n) or ns._RF_GRID_DEFAULT)
+    if n < 1 then n = 1 elseif n > 7 then n = 7 end
+    return n
+end
 
 -- Group slot origins (relative to the growth corner, before normalization) for a
 -- group growth direction, plus the origin those slots normalize against (min x,
@@ -468,12 +477,15 @@ ns._RF_GRID_ROWS = 2
 -- is actually sized for -- set the origin, so a group past the box keeps the
 -- same per-slot step instead of rescaling the box in front of it. `out`, when
 -- given, is refilled in place (its slot pairs reused) and returned instead of a
--- new table.
-ns._RFGroupFlow = function(groupGrowth, groupW, groupH, gs, count, out)
+-- new table. `gridN` (ns._RFGridSize) is the grid flows' line length; ignored
+-- by a plain direction.
+ns._RFGroupFlow = function(groupGrowth, groupW, groupH, gs, count, out, gridN)
     local n = count or MOVER_GROUPS
+    local per = gridN or ns._RF_GRID_DEFAULT
+    local grid = ns._RFIsGridFlow(groupGrowth)
     local stepX, stepY = 0, 0
-    if groupGrowth == "DOWNRIGHT" then
-        -- Column advance is horizontal; the rows inside a column run down.
+    if grid then
+        -- Both grids step right and down; they differ in which axis wraps.
         stepX, stepY = (groupW + gs), -(groupH + gs)
     elseif groupGrowth == "DOWN" then   stepY = -(groupH + gs)
     elseif groupGrowth == "UP" then     stepY =  (groupH + gs)
@@ -484,8 +496,11 @@ ns._RFGroupFlow = function(groupGrowth, groupW, groupH, gs, count, out)
     for i = 0, n - 1 do
         local px, py
         if groupGrowth == "DOWNRIGHT" then
-            px = floor(i / ns._RF_GRID_ROWS) * stepX
-            py = (i % ns._RF_GRID_ROWS) * stepY
+            px = floor(i / per) * stepX
+            py = (i % per) * stepY
+        elseif grid then -- RIGHTDOWN
+            px = (i % per) * stepX
+            py = floor(i / per) * stepY
         else
             px, py = i * stepX, i * stepY
         end
@@ -509,8 +524,8 @@ end
 -- that also derive a corner from the same pair (ns._RFCornerTerms/_RFGrowthCorner)
 -- must self-heal (ns._RFEffectiveGrowth) BEFORE calling either, so the size and
 -- the corner agree -- this function does not self-heal internally to avoid a
--- caller healing one but not the other.
-ns._RFFootprint = function(bw, bh, unitGrowth, groupGrowth, cs, gs)
+-- caller healing one but not the other. `gridN` as in ns._RFGroupFlow.
+ns._RFFootprint = function(bw, bh, unitGrowth, groupGrowth, cs, gs, gridN)
     bw, bh = PixelSnap(bw), PixelSnap(bh)
     local groupW, groupH
     if unitGrowth == "RIGHT" or unitGrowth == "LEFT" then
@@ -520,12 +535,15 @@ ns._RFFootprint = function(bw, bh, unitGrowth, groupGrowth, cs, gs)
         groupW = bw
         groupH = 5 * bh + 4 * cs
     end
-    if groupGrowth == "DOWNRIGHT" then
-        -- Grid flow: one column of ns._RF_GRID_ROWS groups, then the next
-        -- column to its right (see ns._RFGroupFlow). MOVER_GROUPS (4) fills
-        -- two columns at any row count that divides it.
-        local rows = ns._RF_GRID_ROWS
-        local cols = floor((MOVER_GROUPS + rows - 1) / rows)
+    if ns._RFIsGridFlow(groupGrowth) then
+        -- Grid flow (see ns._RFGroupFlow): MOVER_GROUPS (4) groups laid in
+        -- lines of gridN, so the box is gridN along the line (at most 4) by
+        -- however many lines the 4 groups need.
+        local per = min(gridN or ns._RF_GRID_DEFAULT, MOVER_GROUPS)
+        local lines = floor((MOVER_GROUPS + per - 1) / per)
+        local cols, rows
+        if groupGrowth == "DOWNRIGHT" then rows, cols = per, lines
+        else                               cols, rows = per, lines end
         return PixelSnap(cols * groupW + (cols - 1) * gs),
                PixelSnap(rows * groupH + (rows - 1) * gs)
     end
@@ -546,7 +564,7 @@ ns._RFBaseTopLeft = function()
     local cs = ns.RF_CellSpacing(s)
     local gs = ns.RF_GroupSpacing(s)
     local ug, gg = ns._RFEffectiveGrowth(s.unitGrowth or "DOWN", s.groupGrowth or "RIGHT", s.mergeGroups)
-    local w, h = ns._RFFootprint(s.frameWidth or 72, s.frameHeight or 46, ug, gg, cs, gs)
+    local w, h = ns._RFFootprint(s.frameWidth or 72, s.frameHeight or 46, ug, gg, cs, gs, ns._RFGridSize(nil, s))
     local l, t = ns._RFPosTopLeft(pos, w, h)
     return l, t, w, h
 end
@@ -592,14 +610,14 @@ end
 -- hand-edited SavedVariables). Group Growth wins here; the options UI's
 -- write-time KeepGrowthPerpendicular uses the same resolution EXCEPT its Unit
 -- Growth dropdown, which deliberately lets Unit Growth win instead. Also maps the
--- grid flow ("Down and then Right") onto the single column axis the flat header
--- can render; no-op if not merged.
+-- grid flows ("Down and then Right", "Right and then Down") onto the single column
+-- axis the flat header can render; no-op if not merged.
 ns._RFEffectiveGrowth = function(unitGrowth, groupGrowth, merged)
     if not merged then return unitGrowth, groupGrowth end
     -- The grid flow needs two axes; Blizzard's flat header only has one column
     -- axis, so merged mode degrades it to the plain RIGHT run it CAN render --
     -- same shape as the same-axis fallback below.
-    if groupGrowth == "DOWNRIGHT" then groupGrowth = "RIGHT" end
+    if ns._RFIsGridFlow(groupGrowth) then groupGrowth = "RIGHT" end
     if ns._RFGrowthIsVertical(unitGrowth) == ns._RFGrowthIsVertical(groupGrowth) then
         unitGrowth = ns._RFGrowthIsVertical(unitGrowth) and "RIGHT" or "DOWN"
     end
@@ -612,15 +630,39 @@ end
 -- (DOWN pins TOP, UP pins BOTTOM). Every ns._RFEffectiveGrowth caller heals a same-axis pair
 -- before reaching here whenever merged is true, so this only ever sees one for separated mode
 -- (merged=false is a no-op for _RFEffectiveGrowth), where every combination of the two
--- axes is legitimate -- including the grid flow, whose column advance is horizontal (so
--- it pins LEFT like RIGHT) and whose rows run down (so it pins TOP like DOWN). This
+-- axes is legitimate -- including the grid flows, which step right and down (so they
+-- pin LEFT like RIGHT and TOP like DOWN, whichever axis wraps). This
 -- tie-break (UP beats BOTTOM, LEFT beats RIGHT, default TOP+LEFT) is what existing
 -- per-tier offsets are calibrated against -- matching Blizzard's own same-axis corner instead
 -- would be dead code here for merged and a silent position-shift regression for separated.
-ns._RFGrowthCorner = function(unitGrowth, groupGrowth)
+-- With centered (Center Groups), the group axis pins its MIDPOINT instead: the
+-- result is the edge midpoint on the other axis (TOP/BOTTOM for a horizontal
+-- group run, LEFT/RIGHT for a vertical one).
+ns._RFGrowthCorner = function(unitGrowth, groupGrowth, centered)
     local h = (unitGrowth == "LEFT" or groupGrowth == "LEFT") and "RIGHT" or "LEFT"
     local v = (unitGrowth == "UP" or groupGrowth == "UP") and "BOTTOM" or "TOP"
+    if centered then
+        return ns._RFGrowthIsVertical(groupGrowth) and h or v
+    end
     return v .. h
+end
+
+-- Whether Center Groups applies for an effective (self-healed) group growth: the
+-- tier override's own value when it has one, else the base key. The grid flow has
+-- two group axes and never centers.
+ns._RFGroupCentered = function(ov, groupGrowth)
+    if ns._RFIsGridFlow(groupGrowth) then return false end
+    local c = db.profile.groupGrowthCentered
+    if ov and ov.groupGrowthCentered ~= nil then c = ov.groupGrowthCentered end
+    return c == true
+end
+
+-- Pixel-snapped shift that centers a run of n groups inside the MOVER_GROUPS box,
+-- along the per-slot step of a _RFGroupFlow slot list (needs slots 0 and 1). More
+-- than MOVER_GROUPS groups give a negative shift: the run overflows both sides.
+ns._RFCenterShift = function(slots, n)
+    local f = (MOVER_GROUPS - n) / 2
+    return PixelSnap(f * (slots[1][1] - slots[0][1])), PixelSnap(f * (slots[1][2] - slots[0][2]))
 end
 
 -- Signed corner terms: how far a tier footprint's TOPLEFT shifts from the base
@@ -628,12 +670,13 @@ end
 -- corner arithmetic -- the forward origin (_RFTierTopLeft), the one-time offset rebase
 -- (conversion #2 in _NormalizeTierOffsetAnchors) and the mover save-path inverse
 -- (_RFRebaseSavedCenter) all read these two values. Both terms are zero when the
--- footprints match, so the base tier is exact by arithmetic.
-ns._RFCornerTerms = function(tw, th, bw, bh, unitGrowth, groupGrowth)
-    local corner = ns._RFGrowthCorner(unitGrowth, groupGrowth)
-    local kx = (corner:find("RIGHT") and (bw - tw)) or 0
-    local ky = (corner:find("BOTTOM") and -(bh - th)) or 0
-    return kx, ky
+-- footprints match, so the base tier is exact by arithmetic. A centered axis pins the
+-- midpoint, so it moves by half the size difference.
+ns._RFCornerTerms = function(tw, th, bw, bh, unitGrowth, groupGrowth, centered)
+    local corner = ns._RFGrowthCorner(unitGrowth, groupGrowth, centered)
+    local fx = (corner:find("RIGHT") and 1) or (corner:find("LEFT") and 0) or 0.5
+    local fy = (corner:find("BOTTOM") and 1) or (corner:find("TOP") and 0) or 0.5
+    return fx * (bw - tw), -fy * (bh - th)
 end
 
 -- THE centralized growth-corner origin: returns the TOPLEFT (UIParent bottom-left space)
@@ -643,10 +686,10 @@ end
 -- exactly where live frames land. Base footprint / zero offsets: every corner term
 -- cancels, plain base top-left -- profiles without raidSizeOverrides unaffected. Returns
 -- nil with no saved unlock position.
-ns._RFTierTopLeft = function(tw, th, unitGrowth, groupGrowth, ox, oy)
+ns._RFTierTopLeft = function(tw, th, unitGrowth, groupGrowth, ox, oy, centered)
     local bl, bt, bw, bh = ns._RFBaseTopLeft()
     if not bl then return nil end
-    local kx, ky = ns._RFCornerTerms(tw, th, bw, bh, unitGrowth, groupGrowth)
+    local kx, ky = ns._RFCornerTerms(tw, th, bw, bh, unitGrowth, groupGrowth, centered)
     return bl + (ox or 0) + kx, bt + (oy or 0) + ky
 end
 
@@ -703,12 +746,12 @@ ns._RFRebaseSavedCenter = function(cx, cy)
     local cs = ns.RF_CellSpacing(s)
     local gs = ns.RF_GroupSpacing(s)
     local bug, bgg = ns._RFEffectiveGrowth(s.unitGrowth or "DOWN", s.groupGrowth or "RIGHT", s.mergeGroups)
-    local bw, bh = ns._RFFootprint(s.frameWidth or 72, s.frameHeight or 46, bug, bgg, cs, gs)
+    local bw, bh = ns._RFFootprint(s.frameWidth or 72, s.frameHeight or 46, bug, bgg, cs, gs, ns._RFGridSize(nil, s))
     local ug, gg = ns._RFEffectiveGrowth(
         ov.unitGrowth or s.unitGrowth or "DOWN", ov.groupGrowth or s.groupGrowth or "RIGHT", s.mergeGroups)
     local tw, th = ns._RFFootprint(ov.width or s.frameWidth or 72,
-        ov.height or s.frameHeight or 46, ug, gg, cs, gs)
-    local kx, ky = ns._RFCornerTerms(tw, th, bw, bh, ug, gg)
+        ov.height or s.frameHeight or 46, ug, gg, cs, gs, ns._RFGridSize(ov, s))
+    local kx, ky = ns._RFCornerTerms(tw, th, bw, bh, ug, gg, ns._RFGroupCentered(ov, gg))
     return cx - (ov.offsetX or 0) - kx - (tw - bw) / 2,
         cy - (ov.offsetY or 0) - ky - (bh - th) / 2
 end
@@ -780,7 +823,8 @@ ns._NormalizeTierOffsetAnchors = function()
                         o.unitGrowth or s.unitGrowth or "DOWN",
                         o.groupGrowth or s.groupGrowth or "RIGHT", s.mergeGroups)
                     local tw, th = ns._RFFootprint(
-                        o.width or s.frameWidth or 72, o.height or s.frameHeight or 46, ug, gg, cs, gs)
+                        o.width or s.frameWidth or 72, o.height or s.frameHeight or 46, ug, gg, cs, gs,
+                        ns._RFGridSize(o, s))
                     local tl, tt = ns._RFPosTopLeft(pos, tw, th)
                     o.offsetX = math.floor((o.offsetX or 0) + (tl - bl) + 0.5)
                     o.offsetY = math.floor((o.offsetY or 0) + (tt - bt) + 0.5)
@@ -797,7 +841,8 @@ ns._NormalizeTierOffsetAnchors = function()
                         o.unitGrowth or s.unitGrowth or "DOWN",
                         o.groupGrowth or s.groupGrowth or "RIGHT", s.mergeGroups)
                     local tw, th = ns._RFFootprint(
-                        o.width or s.frameWidth or 72, o.height or s.frameHeight or 46, ug, gg, cs, gs)
+                        o.width or s.frameWidth or 72, o.height or s.frameHeight or 46, ug, gg, cs, gs,
+                        ns._RFGridSize(o, s))
                     local kx, ky = ns._RFCornerTerms(tw, th, bw, bh, ug, gg)
                     if kx ~= 0 then
                         o.offsetX = math.floor((o.offsetX or 0) - kx + 0.5)
@@ -858,9 +903,9 @@ ns._ApplyTierOffset = function()
     local ug, gg = ns._RFEffectiveGrowth(
         (ov and ov.unitGrowth) or s.unitGrowth or "DOWN",
         (ov and ov.groupGrowth) or s.groupGrowth or "RIGHT", s.mergeGroups)
-    local tw, th = ns._RFFootprint(fw, fh, ug, gg, cs, gs)
+    local tw, th = ns._RFFootprint(fw, fh, ug, gg, cs, gs, ns._RFGridSize(ov, s))
     local x, y = ns._RFTierTopLeft(tw, th, ug, gg,
-        (ov and ov.offsetX) or 0, (ov and ov.offsetY) or 0)
+        (ov and ov.offsetX) or 0, (ov and ov.offsetY) or 0, ns._RFGroupCentered(ov, gg))
     if not x then return end
     containerFrame:ClearAllPoints()
     containerFrame:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", PixelSnap(x), PixelSnap(y))

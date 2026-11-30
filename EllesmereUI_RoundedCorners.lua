@@ -13,7 +13,9 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 --                  (EllesmereUI.RoundedStyleOK), any other style removes it
 --    opts.roots    up to 6 frames whose Texture regions (recursively) form
 --                  the body; nil slots are fine
---    opts.textures up to 8 single textures of the body; nil slots are fine
+--    opts.keep     a frame under a root whose subtree is not body (an overlay
+--                  such as a text host with its backgrounds); never masked
+--    opts.textures up to 9 single textures of the body; nil slots are fine
 --    opts.border   the frame EllesmereUI.ApplyBorderStyle draws on (optional)
 --    opts.clip     a SetClipsChildren frame to switch off while rounded
 --    opts.rect     the region whose rect is the rounded shape (default owner)
@@ -23,9 +25,11 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 --                  bars that join one above the other)
 --  The opts tables are only read during the call, so callers may reuse them;
 --  at radius 0 no opts are needed.
---  EllesmereUI.RoundedBorderColor(border, r, g, b, a) recolours the ring of a
---  border painted without EllesmereUI.SetBorderStyleColor (which recolours it
+--  EllesmereUI.RoundedBorderColor(border, r, g, b, a) recolors the ring of a
+--  border painted without EllesmereUI.SetBorderStyleColor (which recolors it
 --  on its own).
+--  EllesmereUI.RoundedAttach(owner, tex) joins a texture built later, or out
+--  of the roots' reach, to the owner's body for good.
 --  EllesmereUI.RoundedSetCorners(owner, corners) moves only the round corners
 --  of an owner whose other inputs (radius, style, rect, border, clip, roots,
 --  textures) are those of its last RoundCorners pass, the caller's to check:
@@ -57,12 +61,24 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 --  band and the sides start past it, so they never overlap.
 --  Pieces drawn outside the body stay square: the Raid Frames aggro and
 --  dispel borders and party portrait, the Unit Frames threat border.
+--  Aura and cooldown icons (EllesmereUI.RoundAuraCorners, given the border
+--  style the caller drew) round on the same three styles: Solid as above,
+--  Glow / Shadow with the icon masked round over the border's whole rect and
+--  the glow redrawn round over the art the border drew, its backdrop or the
+--  secret-safe eight-slice set (GlowOnSlices: the slices under a hide mask,
+--  the numbers from what drew them, no size read).
 --
 --  Cost: nothing until a radius above 0 is set (no masks, no hook). On: a
 --  settings pass seats the body's new textures and redraws the border only
 --  when one of its inputs moved; the recolor hook is a lookup. The pixel grid
 --  watcher (EllesmereUI.RegisterPxReapply) re-fits the strip width and glow
 --  edge of every rounded owner after a UI scale change.
+--
+--  The settings controls' rounded shapes, drawn texel to pixel (see
+--  "Settings controls" at the end of this file): EllesmereUI.MakePixelLayer,
+--  EllesmereUI.SetPillArt / SetCircleArt (the toggle's track and knob, the
+--  slider's track, fill and thumb) and EllesmereUI.MakeRoundedBorder
+--  (MakeBorder's API: dropdowns and their lists, value boxes, cog boxes).
 -------------------------------------------------------------------------------
 if not EllesmereUI then return end
 
@@ -119,14 +135,29 @@ local EMPTY = {}
 -- public slot.
 local POOL = EllesmereUI._Pool
 
+-- Border frame -> the state of its secret-safe eight-slice set
+-- (EllesmereUI_PixelPerfect.lua makes it; read-only here).
+local SECRET_STATE = EllesmereUI._secretBorderState
+-- The Glow / Shadow passes, defined with the glow parts below; the aura icons
+-- above them call them too.
+local GlowOn, GlowOff, GlowOnSlices
+
 local state = setmetatable({}, { __mode = "k" })       -- owner -> rounding state
 -- border container -> its Solid parts: a container outlives an owner's state
 -- (an options page pool owner dressed again starts a new state, while its PP
 -- border container stays on the same frame), so its parts are found again,
 -- never made twice.
 local solidsByCont = setmetatable({}, { __mode = "k" })
+-- aura border frame -> its round glow parts, found again by a new state on the
+-- same border (an options preview cell dressed again drops its state), never
+-- made twice.
+local glowsByBorder = setmetatable({}, { __mode = "k" })
 local byBorder = setmetatable({}, { __mode = "k" })    -- border frame -> state
 local ownTex = setmetatable({}, { __mode = "k" })      -- our pieces, never masked
+-- owner -> weak set of textures joined to its body by EllesmereUI.RoundedAttach
+-- (built after the owner's last pass, outside its roots' reach): seated by every
+-- walk, before or after the owner first rounds.
+local attached = setmetatable({}, { __mode = "k" })
 local hooked = false
 
 EllesmereUI.ROUNDED_MAX_RADIUS = MAX_RADIUS
@@ -134,19 +165,94 @@ function EllesmereUI.RoundedStyleOK(style)
     return STYLE_OK[style or "solid"] == true
 end
 
--- Options: appends the four corner toggles of a Corner Radius cog to rows.
--- get / set read and write the round corners bits (nil reads as all).
+function EllesmereUI.AuraRadiusRow(get, set, disabled)
+    return { type = "slider", label = "Corner Radius", min = 0, max = MAX_RADIUS, step = 1,
+        get = get, set = set, disabled = disabled }
+end
+
+-- A Corner Radius cog (EllesmereUI.BuildInlineCog). texture: the border style
+-- the element draws with (nil or "" = Solid), or a function returning it,
+-- read at every check (a cog whose style changes on the page, so a Border
+-- Style pick needs no page rebuild). Icons round on the styles bars round on
+-- (EllesmereUI.RoundedStyleOK); any other style greys it with the sentence
+-- below, after the caller's own disabled. disabledTooltip: a whole "This
+-- option ..." sentence or the name of a requirement, worded by requireState
+-- ("disabled", the default: what must be turned off, such as "Hide Icons" or
+-- a stock style's label; "enabled": what must be on; or a function).
+local STYLE_REQ = "This option requires the Solid, Glow or Shadow border style."
+function EllesmereUI.AuraRadiusCogCfg(texture, get, set, disabled, disabledTooltip, requireState)
+    if type(texture) == "function" then
+        local own, ownTip = disabled, disabledTooltip
+        local function StyleOff()
+            local t = texture()
+            return t ~= nil and t ~= "" and not STYLE_OK[t]
+        end
+        disabled = function() return (own ~= nil and own()) or StyleOff() end
+        disabledTooltip = function()
+            if own ~= nil and own() then
+                if type(ownTip) == "function" then return ownTip() end
+                return ownTip
+            end
+            return STYLE_REQ
+        end
+    elseif texture and texture ~= "" and not STYLE_OK[texture] then
+        disabled = function() return true end
+        disabledTooltip = STYLE_REQ
+    end
+    return { title = "Corner Radius", tip = "Corner Radius", disabled = disabled,
+        disabledTooltip = disabledTooltip, requireState = requireState or "disabled",
+        rows = { EllesmereUI.AuraRadiusRow(get, set) } }
+end
+
+-- Options: appends a Corner Radius cog's Corner Radius Sides row to rows: one
+-- checkbox dropdown of the four corners, a view over the round corners bits
+-- (get / set read and write them; nil reads as all), so nothing saved
+-- changes. Spec Overrides keeps capturing the four corner toggles it always
+-- captured (captureRows: the cog registers those instead of the row), so an
+-- override captured before keeps applying.
 local CORNER_LABELS = { "Top Left", "Top Right", "Bottom Left", "Bottom Right" }
+local CORNER_KEYS = { "tl", "tr", "bl", "br" }
+local CORNER_BIT = {}
+local CORNER_ITEMS = {}
+for i = 1, 4 do
+    CORNER_BIT[CORNER_KEYS[i]] = CORNERS[i].bit
+    CORNER_ITEMS[i] = { key = CORNER_KEYS[i], label = CORNER_LABELS[i], fixed = true }
+end
+-- The closed dropdown's text: All, None, one side (Top, Bottom, Left,
+-- Right), else the corners' names.
+local SIDE_NAMES = { [3] = "Top", [12] = "Bottom", [5] = "Left", [10] = "Right" }
+local function CornerSummary(m)
+    if m == ALL_CORNERS then return EllesmereUI.L("All") end
+    if m == 0 then return EllesmereUI.L("None") end
+    if SIDE_NAMES[m] then return EllesmereUI.L(SIDE_NAMES[m]) end
+    local names = {}
+    for i = 1, 4 do
+        if bit.band(m, CORNERS[i].bit) ~= 0 then names[#names + 1] = EllesmereUI.L(CORNER_LABELS[i]) end
+    end
+    return table.concat(names, ", ")
+end
+-- The same text for a corners bits value (nil reads as all): the Appearance
+-- Bars tab's note names a Corner Radius Sides pick with it.
+function EllesmereUI.RoundedCornerSummary(m)
+    return CornerSummary(m or ALL_CORNERS)
+end
 function EllesmereUI.RoundedCornerRows(rows, get, set)
+    local function On(b) return bit.band(get() or ALL_CORNERS, b) ~= 0 end
+    local function Set(b, v)
+        local m = get() or ALL_CORNERS
+        set(v and bit.bor(m, b) or bit.band(m, ALL_CORNERS - b))
+    end
+    local capture = {}
     for i = 1, 4 do
         local b = CORNERS[i].bit
-        rows[#rows + 1] = { type = "toggle", label = CORNER_LABELS[i],
-            get = function() return bit.band(get() or ALL_CORNERS, b) ~= 0 end,
-            set = function(v)
-                local m = get() or ALL_CORNERS
-                set(v and bit.bor(m, b) or bit.band(m, ALL_CORNERS - b))
-            end }
+        capture[i] = { type = "toggle", label = CORNER_LABELS[i],
+            get = function() return On(b) end, set = function(v) Set(b, v) end }
     end
+    rows[#rows + 1] = { type = "reordercheck", label = "Corner Radius Sides",
+        items = CORNER_ITEMS, captureRows = capture,
+        summaryLabel = function() return CornerSummary(get() or ALL_CORNERS) end,
+        get = function(k) return On(CORNER_BIT[k]) end,
+        set = function(k, v) Set(CORNER_BIT[k], v) end }
     return rows
 end
 
@@ -183,6 +289,12 @@ local function SetRounded(obj, radius, corners, wrap)
     obj:SetTextureSliceMode(STRETCHED)
 end
 
+local function SetHole(mask, radius, corners)
+    mask:SetTexture(ROUNDED_INV[radius * 16 + corners], "CLAMPTOWHITE", "CLAMPTOWHITE")
+    mask:SetTextureSliceMargins(radius, radius, radius, radius)
+    mask:SetTextureSliceMode(STRETCHED)
+end
+
 -- Half a region's short side, or nil while it is unsized or secret.
 local function HalfSide(region)
     local w, h = region:GetSize()
@@ -198,11 +310,19 @@ end
 -- texture carries the number of the last pass that found it, so the ones
 -- left with an older number have left the body. wMissed: a body texture took
 -- no mask (it holds three already); every walk tries it again.
-local wMasked, wMask, wGen, wSkip, wMissed
+local wMasked, wMask, wGen, wSkip, wKeep, wMissed
 
 local function Seat(tex)
-    if wMasked[tex] or AddMask(tex, wMask) then
+    if wMasked[tex] then
         wMasked[tex] = wGen
+    elseif AddMask(tex, wMask) then
+        wMasked[tex] = wGen
+        -- A masked texture loads its own file before it draws too: a spell or
+        -- spec icon set while its file was still loading drew blank under the
+        -- mask (tester reports 2026-11-29: cast bar spell icons gone under a
+        -- Corner Radius, as the Damage Meters spec icons were). Once, as the
+        -- texture joins a body; a texture that leaves keeps it.
+        tex:SetBlockingLoadsRequested(true)
     else
         wMissed = true
     end
@@ -219,9 +339,9 @@ local Walk
 local function WalkChildren(...)
     for i = 1, select("#", ...) do Walk((select(i, ...))) end
 end
--- wSkip: the border frame (handled apart).
+-- wSkip: the border frame (handled apart); wKeep: opts.keep.
 Walk = function(root)
-    if root == wSkip then return end
+    if root == wSkip or root == wKeep then return end
     SeatRegions(root:GetRegions())
     WalkChildren(root:GetChildren())
 end
@@ -258,10 +378,17 @@ local function ReseatMask(st, radius, cont)
     end
 end
 
-local function MaskBody(st, roots, singles, radius, cont, skip)
+local function MaskBody(st, roots, singles, radius, cont, skip, keep)
     local m = st.mask
     if not m then
         m = st.owner:CreateMaskTexture()
+        -- Loaded before the next draw, as the aura icon masks are: a texture
+        -- drawn once while the mask art was still loading (a static row icon,
+        -- a window background) stayed blank or square until something redrew
+        -- it, while the fills, redrawn on every update, came out right
+        -- (tester report 2026-11-29: Damage Meters spec icons gone under a
+        -- Corner Radius).
+        m:SetBlockingLoadsRequested(true)
         st.mask = m
         st.kRadius = nil
     end
@@ -269,17 +396,21 @@ local function MaskBody(st, roots, singles, radius, cont, skip)
     local gen = st.gen + 1
     st.gen = gen
     local masked = st.masked
-    wMasked, wMask, wGen, wSkip, wMissed = masked, m, gen, skip, false
+    wMasked, wMask, wGen, wSkip, wKeep, wMissed = masked, m, gen, skip, keep, false
     for i = 1, 6 do -- fixed slots: roots may hold nils
         local root = roots[i]
         if root then Walk(root) end
     end
-    for i = 1, 8 do
+    for i = 1, 9 do
         local tex = singles[i]
         if tex then Seat(tex) end
     end
+    local joined = attached[st.owner]
+    if joined then
+        for tex in pairs(joined) do Seat(tex) end
+    end
     st.missed = wMissed
-    wMasked, wMask, wSkip = nil, nil, nil
+    wMasked, wMask, wSkip, wKeep = nil, nil, nil, nil
     -- Release textures that left the body (a bar moved out, e.g. detached).
     for tex, g in pairs(masked) do
         if g ~= gen then
@@ -292,11 +423,27 @@ end
 -------------------------------------------------------------------------------
 --  Solid: a rounded fill with the body's exact inverse cut out of it
 -------------------------------------------------------------------------------
+local function StripInterior(mask, cont)
+    mask:ClearAllPoints()
+    mask:SetPoint("TOPLEFT", cont._left, "TOPRIGHT", 0, 0)
+    mask:SetPoint("BOTTOMRIGHT", cont._right, "BOTTOMLEFT", 0, 0)
+end
+
+local function Inset(mask, rect, edge)
+    mask:ClearAllPoints()
+    mask:SetPoint("TOPLEFT", rect, "TOPLEFT", edge, -edge)
+    mask:SetPoint("BOTTOMRIGHT", rect, "BOTTOMRIGHT", -edge, edge)
+end
+
 local function SolidOff(st)
     local sd = st.solid
     if not sd or not sd.on then return end
     for i = 1, 4 do RemoveMask(sd.cont[STRIPS[i]], sd.hide) end
     sd.fill:Hide()
+    if sd.auraInset then
+        StripInterior(sd.hole, sd.cont)
+        sd.auraInset = nil
+    end
     sd.on = nil
 end
 
@@ -310,7 +457,7 @@ local function SolidParts(st, cont)
     -- runs other units, so there they take a layer of their own on the border
     -- frame, at the body's scale.
     local host = cont
-    if cont.IsIgnoringParentScale and cont:IsIgnoringParentScale() then
+    if cont._scaleDecoupled then
         local parent = cont:GetParent()
         host = CreateFrame("Frame", nil, parent)
         host:SetAllPoints(cont)
@@ -326,14 +473,37 @@ local function SolidParts(st, cont)
     ownTex[fill] = true
     sd.fill = fill
     local hole = host:CreateMaskTexture()
-    hole:SetPoint("TOPLEFT", cont._left, "TOPRIGHT", 0, 0)
-    hole:SetPoint("BOTTOMRIGHT", cont._right, "BOTTOMLEFT", 0, 0)
+    if st.aura then
+        fill:SetBlockingLoadsRequested(true)
+        hole:SetBlockingLoadsRequested(true)
+    end
+    StripInterior(hole, cont)
     sd.hole = hole
     local hide = cont:CreateMaskTexture()
+    if st.aura then hide:SetBlockingLoadsRequested(true) end
     hide:SetTexture(MEDIA .. "hide.tga", "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
     sd.hide = hide
     solidsByCont[cont] = sd
     return sd
+end
+
+local function PaintSolidTint(sd, cont)
+    local gradient = cont._borderGradient
+    if gradient then
+        if sd.gradientRevision == gradient.revision then return end
+        sd.fill:SetVertexColor(1, 1, 1, 1)
+        sd.fill:SetGradient(gradient.direction, gradient.start, gradient.finish)
+        sd.gradientRevision = gradient.revision
+    else
+        sd.gradientRevision = nil
+        sd.fill:SetVertexColor(cont._top:GetVertexColor())
+    end
+end
+
+function EllesmereUI.SyncRoundedSolidTint(border, cont)
+    local st = byBorder[border]
+    local sd = st and st.solid
+    if sd and sd.on and sd.cont == cont then PaintSolidTint(sd, cont) end
 end
 
 -- radius: outer radius; inner: the body mask's radius (the hole is the same
@@ -357,13 +527,15 @@ local function SolidOn(st, cont, radius, inner)
     end
     -- The hole is reshaped only while detached (it must carry its texture
     -- before it is added).
+    if st.auraInset and sd.auraInset ~= st.auraInset then
+        Inset(sd.hole, rect, st.auraInset)
+        sd.auraInset = st.auraInset
+    end
     local corners = st.corners
     local innerKey = inner * 16 + corners
     if sd.inner ~= innerKey then
         if sd.inner then RemoveMask(sd.fill, sd.hole) end
-        sd.hole:SetTexture(ROUNDED_INV[innerKey], "CLAMPTOWHITE", "CLAMPTOWHITE")
-        sd.hole:SetTextureSliceMargins(inner, inner, inner, inner)
-        sd.hole:SetTextureSliceMode(STRETCHED)
+        SetHole(sd.hole, inner, corners)
         AddMask(sd.fill, sd.hole)
         sd.inner = innerKey
     end
@@ -374,35 +546,301 @@ local function SolidOn(st, cont, radius, inner)
     if sd.radius ~= radius or sd.corners ~= corners then
         SetRounded(sd.fill, radius, corners)
         sd.radius, sd.corners = radius, corners
+        sd.gradientRevision = nil
     end
     -- The layer draws where the container does.
     local layer = sd.layer
     if layer then
-        if not layer:IsShown() then layer:Show() end
+        layer:Show()
         local lvl = cont:GetFrameLevel()
         if layer:GetFrameLevel() ~= lvl then layer:SetFrameLevel(lvl) end
     end
-    sd.fill:SetVertexColor(cont._top:GetVertexColor())
+    PaintSolidTint(sd, cont)
     sd.fill:Show()
+end
+
+-- The icon uses a whole 64x64 mask. An atlas subrectangle on a live aura
+-- mask displaces the visible artwork as the selected cell changes.
+local AURA_MASKS = Paths("aura-masks\\round-%d.tga")
+function EllesmereUI.SetAuraIconMask(mask, shape)
+    mask:SetTexture(AURA_MASKS[shape], "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+end
+local AURA_SWIPE = MEDIA .. "aura-masks\\aura-swipe.tga"
+local UV_ZERO, UV_ONE = { x = 0, y = 0 }, { x = 1, y = 1 }
+local function AuraSwipeUV(inner, w, h)
+    local x = min(16, max(1, math.ceil(32 * inner / max(1, w)))) - 1
+    local y = min(16, max(1, math.ceil(32 * inner / max(1, h)))) - 1
+    return x / 16, (x + 1) / 16, y / 16, (y + 1) / 16
+end
+
+function EllesmereUI.ApplyRoundedIconSwipe(cd, st)
+    cd:ClearAllPoints()
+    cd:SetAllPoints(st.mask)
+    cd:SetSwipeTexture(AURA_SWIPE)
+    cd:SetTexCoordRange(st.swipeStart, st.swipeEnd)
+end
+
+-- Alternate artwork and backgrounds share the icon's screen-space mask.
+function EllesmereUI.MaskRoundedIconLayer(st, tex)
+    if not tex or (st.layers and st.layers[tex]) then return end
+    if AddMask(tex, st.mask) then
+        st.layers = st.layers or setmetatable({}, { __mode = "k" })
+        st.layers[tex] = true
+    end
+end
+
+local function ClearAuraCorners(st, owner, icon, cd)
+    if byBorder[st.rect] == st then byBorder[st.rect] = nil end
+    if icon then RemoveMask(icon, st.mask) end
+    if st.layers then
+        for tex in pairs(st.layers) do RemoveMask(tex, st.mask) end
+        wipe(st.layers)
+    end
+    if st.cover then RemoveMask(st.cover, st.mask); st.cover = nil end
+    SolidOff(st)
+    GlowOff(st)
+    if cd then
+        cd:ClearAllPoints()
+        if st.swipeInset then Inset(cd, owner, st.swipeInset) else cd:SetAllPoints(owner) end
+        cd:SetSwipeTexture("")
+        cd:SetTexCoordRange(UV_ZERO, UV_ONE)
+    end
+    st.on = nil
+end
+
+-- The art a textured aura border draws with: the secret-safe eight-slice set
+-- (the state that holds it, while it draws) or else the border's backdrop
+-- (EllesmereUI.ApplyBorderStyle). Told apart by what the caller drew, never
+-- by shown flags: an aura button's own children can answer secret.
+local function AuraGlowArt(border)
+    local sb = SECRET_STATE[border]
+    if sb and sb._sbEdge then return sb end
+    return nil, EllesmereUI._bdBorderData[border]
+end
+
+-- AuraKit calls this on a style pass, with public layout dimensions. Touch
+-- only the icon, swipe and the border's own art. The button can own other
+-- engine regions. texture: the border style the caller drew (nil = Solid).
+-- Solid rounds the PP ring with the body inside it; Glow and Shadow round the
+-- body over the border's whole rect and redraw the glow round on it (the
+-- glow passes below); any other style stays square.
+function EllesmereUI.RoundAuraCorners(owner, d, icon, cd, border, radius, w, h, texture)
+    local st = d.auraRound
+    local cont, edge, sb, bd
+    if radius and radius > 0 and texture and texture ~= "" and texture ~= "solid" then
+        if STYLE_OK[texture] then sb, bd = AuraGlowArt(border) end
+        if sb or (bd and bd.backdropInfo) then edge = 0 end
+    else
+        cont = radius and radius > 0 and EllesmereUI.PP.GetBorders(border)
+        -- The caller selects an active solid border from public style settings.
+        -- Even its owned child frames can return secret visibility on a pooled aura.
+        edge = cont and cont._snapEdge
+        if edge and edge <= 0 then edge = nil end
+    end
+    if not edge then
+        if st and st.on then ClearAuraCorners(st, owner, icon, cd) end
+        return
+    end
+    local cap = max(0, (min(w, h) - 1) / 2)
+    if cont and cont._scaleDecoupled then
+        local scale = border:GetEffectiveScale()
+        if scale > 0 then edge = edge * cont:GetEffectiveScale() / scale end
+    end
+    edge = min(edge, cap)
+    radius = min(MAX_RADIUS, max(1, floor(radius + 0.5)), max(1, floor(cap)))
+    if not st then
+        st = { rect = border, corners = ALL_CORNERS, aura = true }
+        if icon then
+            st.mask = owner:CreateMaskTexture()
+            st.mask:SetBlockingLoadsRequested(true)
+        end
+        d.auraRound = st
+    end
+    local color = cont and cont._bdColor
+    if st.on and st.radius == radius and st.edge == edge and st.w == w and st.h == h and st.cont == cont then
+        if color and (st.r ~= color[1] or st.g ~= color[2] or st.b ~= color[3] or st.a ~= color[4]) then
+            st.solid.fill:SetVertexColor(unpack(color))
+        end
+    else
+        local inner = max(1, floor(radius - edge + 0.5))
+        st.rect, st.auraInset = border, edge
+        if icon then
+            if st.on then icon:RemoveMaskTexture(st.mask) end
+            if st.cover then st.cover:RemoveMaskTexture(st.mask) end
+            if st.layers then
+                for tex in pairs(st.layers) do RemoveMask(tex, st.mask) end
+            end
+            local bodyW, bodyH = w - 2 * edge, h - 2 * edge
+            local shape = min(16, max(1, math.ceil(64 * inner / max(2, bodyW + bodyH))))
+            -- Let the next fuller mask overlap the ring's antialiased inner edge.
+            -- On the diagonal, each unit of inset allows 2 + sqrt(2) units less
+            -- radius before the outer arc is crossed. Use 3 on the shorter axis.
+            if shape > 1 and (shape - 1) * min(bodyW, bodyH) / 32 >= radius - 3 * edge then
+                shape = shape - 1
+            end
+            EllesmereUI.SetAuraIconMask(st.mask, shape)
+            Inset(st.mask, border, edge)
+            if not AddMask(icon, st.mask) then
+                if st.on then ClearAuraCorners(st, owner, icon, cd) end
+                return
+            end
+            if st.cover then st.cover:AddMaskTexture(st.mask) end
+            if st.layers then
+                for tex in pairs(st.layers) do AddMask(tex, st.mask) end
+            end
+            local left, right, top, bottom = AuraSwipeUV(inner, bodyW, bodyH)
+            st.swipeStart = { x = left, y = top }
+            st.swipeEnd = { x = right, y = bottom }
+            if cd then EllesmereUI.ApplyRoundedIconSwipe(cd, st) end
+        end
+        st.on = true
+        if cont then
+            GlowOff(st)
+            SolidOn(st, cont, radius, inner)
+            if not st.poolCleanup and POOL.Gen and POOL.Gen(owner) then
+                st.poolCleanup = POOL.Attach(owner, st.solid.fill, nil, function()
+                    if st.on then ClearAuraCorners(st, owner, icon, cd) end
+                end)
+            end
+        else
+            SolidOff(st)
+        end
+        st.radius, st.edge, st.w, st.h, st.cont = radius, edge, w, h, cont
+        st.dispelKey = nil
+    end
+    if not cont then
+        -- The glow keeps its own memo (an unchanged pass lays nothing out) and
+        -- takes the art's color on every pass.
+        if sb then GlowOnSlices(st, border, sb, radius, w, h) else GlowOn(st, border, bd, radius) end
+        local gl = st.glow
+        if not (gl and gl.on) then
+            ClearAuraCorners(st, owner, icon, cd)
+            return
+        end
+        if not st.glowCleanup and POOL.Gen and POOL.Gen(owner) then
+            st.glowCleanup = POOL.Attach(owner, gl.frame, nil, function()
+                if st.on then ClearAuraCorners(st, owner, icon, cd) end
+            end)
+        end
+    end
+    if color then st.r, st.g, st.b, st.a = unpack(color) end
+    return st
+end
+
+-- A filter's extra border shares the body's radius, with its own width and
+-- tint: a PP border, or (texture) the body's own textured style.
+function EllesmereUI.RoundAuraOverlay(host, body, texture)
+    if body and body.on then
+        EllesmereUI.RoundAuraCorners(host, host, nil, nil, host, body.radius, body.w, body.h, texture)
+    elseif host.auraRound and host.auraRound.on then
+        EllesmereUI.RoundAuraCorners(host, host, nil, nil, host, 0)
+    end
+end
+
+-- Plain preview cells have readable layout and keep their own dressing state.
+function EllesmereUI.PreviewAuraCorners(owner, icon, cd, border, radius, texture, size, swipeInset)
+    local active = radius and radius > 0 and (size or 1) > 0
+        and (not texture or texture == "" or STYLE_OK[texture])
+    if active or (owner.auraRound and owner.auraRound.on) then
+        local w, h = owner:GetSize()
+        local st = EllesmereUI.RoundAuraCorners(owner, owner, icon, cd, border, active and radius or 0, w, h, texture)
+        if st then st.swipeInset = swipeInset end
+    end
+end
+
+-- The engine owns this ring's tint and visibility after registration.
+function EllesmereUI.RoundAuraDispel(st, host, px)
+    local scale = host:GetEffectiveScale()
+    local edge = scale > 0 and px * EllesmereUI.PP.perfect / scale or px
+    edge = min(edge, max(0, (min(st.w, st.h) - 1) / 2))
+    if st.dispelKey and st.dispelEdge == edge then return end
+    if not st.dispel then
+        local tex = host:CreateTexture(nil, "OVERLAY")
+        tex:SetAllPoints(host)
+        tex:Hide()
+        st.dispel = { tex }
+        tex:SetBlockingLoadsRequested(true)
+        st.hole = host:CreateMaskTexture()
+        st.hole:SetBlockingLoadsRequested(true)
+    end
+    local tex, hole = st.dispel[1], st.hole
+    if st.dispelEdge then tex:RemoveMaskTexture(hole) end
+    SetRounded(tex, st.radius, ALL_CORNERS)
+    SetHole(hole, max(1, floor(st.radius - edge + 0.5)), ALL_CORNERS)
+    Inset(hole, host, edge)
+    tex:AddMaskTexture(hole)
+    st.dispelEdge = edge
+    st.dispelKey = ("rounded:%s|%s|%s|%s"):format(st.radius, edge, st.w, st.h)
 end
 
 -------------------------------------------------------------------------------
 --  Glow / Shadow: the stock glow redrawn round
 -------------------------------------------------------------------------------
-local function GlowOff(st)
+local GLOW_BACKDROP_PARTS = {
+    "TopLeftCorner", "TopRightCorner", "BottomLeftCorner", "BottomRightCorner",
+    "TopEdge", "BottomEdge", "LeftEdge", "RightEdge",
+}
+
+local function HideSquareGlow(gl)
+    local bd = gl.bd
+    local hidden = gl.hiddenBackdropParts
+    if not hidden then hidden = {}; gl.hiddenBackdropParts = hidden end
+    -- Recoloring a backdrop touches its individual slices. Keep the square
+    -- art hidden while the rounded copy owns the visible border.
+    for _, key in ipairs(GLOW_BACKDROP_PARTS) do
+        local part = bd[key]
+        if part and part:IsShown() then
+            hidden[part] = true
+            part:Hide()
+        end
+    end
+end
+
+local function RestoreSquareGlow(gl)
+    local hidden = gl.hiddenBackdropParts
+    if hidden then
+        for part in pairs(hidden) do part:Show() end
+        gl.hiddenBackdropParts = nil
+    end
+    if gl.bd then gl.bd:SetAlpha(1) end
+end
+
+-- An aura icon's secret-safe eight-slice set comes out from under the glow's
+-- hide mask (GlowOnSlices).
+local function GlowSlicesOff(gl)
+    local set = gl.slices
+    if not set then return end
+    for _, tex in pairs(set) do RemoveMask(tex, gl.hide) end
+    gl.slices = nil
+end
+
+GlowOff = function(st)
     local gl = st.glow
     if not gl or not gl.on then return end
-    gl.bd:SetAlpha(1)
+    RestoreSquareGlow(gl)
+    GlowSlicesOff(gl)
     gl.frame:Hide()
     gl.on = nil
+    gl.gradientPainted = nil
+    gl.cr = nil
 end
 
 local function GlowParts(st, border)
     local gl = st.glow
     if gl then return gl end
+    -- An aura border's parts are kept by the border: a state made again on it
+    -- (an options preview cell dressed again) takes them back.
+    gl = st.aura and glowsByBorder[border]
+    if gl then
+        st.glow = gl
+        return gl
+    end
     -- On a frame of the options page pool the glow frame is pooled with it:
     -- the state that holds it is dropped once that frame is dressed again.
-    local f = POOL.CreateFrame("Frame", nil, border)
+    -- An aura icon's glow frame is a plain one of ours, kept by its border
+    -- (its owner's pool reset takes the rounding off: RoundAuraCorners
+    -- attaches the frame).
+    local f = st.aura and CreateFrame("Frame", nil, border) or POOL.CreateFrame("Frame", nil, border)
     f:EnableMouse(false)
     gl = { frame = f, corner = {}, edge = {} }
     -- Corner pieces: art, size, place and crop are set per shape by GlowOn.
@@ -426,6 +864,7 @@ local function GlowParts(st, border)
     e[3]:SetTexCoord(0, 0.125, 0, 1)                     -- left
     e[4]:SetTexCoord(0.125, 0, 0, 1)                     -- right
     st.glow = gl
+    if st.aura then glowsByBorder[border] = gl end
     return gl
 end
 
@@ -453,15 +892,67 @@ local function GlowPiece(S, E, half)
         size, 0, size / E, size, E
 end
 
-local function GlowOn(st, border, bd, radius)
+-- Sizes and places the corner and side pieces on f (the glow's outer rect)
+-- for S, the edge size E, half the glow's short side (nil = unknown) and the
+-- round corners.
+local function GlowPieces(gl, f, S, E, half, corners)
+    local path, size, inset, crop, run, band = GlowPiece(S, E, half)
+    local sPath, sSize, sInset, sCrop, sRun
+    if corners ~= ALL_CORNERS then
+        local sS = E / 2
+        if half and sS > half then sS = half end
+        sPath, sSize, sInset, sCrop, sRun = GlowPiece(sS, E, half)
+    end
+    local runs = gl.runs
+    if not runs then runs = {}; gl.runs = runs end
+    for i = 1, 4 do
+        local c, t = CORNERS[i], gl.corner[i]
+        local p, sz, ins, cr = path, size, inset, crop
+        runs[i] = run
+        if bit.band(corners, c.bit) == 0 then
+            p, sz, ins, cr = sPath, sSize, sInset, sCrop
+            runs[i] = sRun
+        end
+        local tc = c.tc
+        t:SetTexture(p)
+        t:SetTexCoord(tc[1] * cr, tc[2] * cr, tc[3] * cr, tc[4] * cr)
+        t:SetSize(sz, sz)
+        t:ClearAllPoints()
+        t:SetPoint(c.p, f, c.p, c.dx * ins, c.dy * ins)
+    end
+    -- The sides: band wide, centered on the outline (E / 2 in from the
+    -- glow's edge), from one corner's run to the other's.
+    local e, o = gl.edge, (E - band) / 2
+    local top, bottom, left, right = e[1], e[2], e[3], e[4]
+    top:ClearAllPoints()
+    top:SetPoint("TOPLEFT", f, "TOPLEFT", runs[1], -o)
+    top:SetPoint("TOPRIGHT", f, "TOPRIGHT", -runs[2], -o)
+    top:SetHeight(band)
+    bottom:ClearAllPoints()
+    bottom:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", runs[3], o)
+    bottom:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -runs[4], o)
+    bottom:SetHeight(band)
+    left:ClearAllPoints()
+    left:SetPoint("TOPLEFT", f, "TOPLEFT", o, -runs[1])
+    left:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", o, runs[3])
+    left:SetWidth(band)
+    right:ClearAllPoints()
+    right:SetPoint("TOPRIGHT", f, "TOPRIGHT", -o, -runs[2])
+    right:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -o, runs[4])
+    right:SetWidth(band)
+end
+
+GlowOn = function(st, border, bd, radius)
     -- The edge size from the backdrop's own info (GetBackdrop copies it).
     local E = bd.backdropInfo and bd:GetEdgeSize()
     if not E or E <= 0 then GlowOff(st); return end
     local gl = GlowParts(st, border)
     local f = gl.frame
+    -- An aura icon whose border moved from the eight-slice set to a backdrop.
+    GlowSlicesOff(gl)
     -- A new border or backdrop: the old one gets its alpha back.
     if gl.bd ~= bd then
-        if gl.bd then gl.bd:SetAlpha(1) end
+        if gl.bd then RestoreSquareGlow(gl) end
         gl.bd = bd
         gl.S = nil
     end
@@ -478,62 +969,115 @@ local function GlowOn(st, border, bd, radius)
     local lvl = bd:GetFrameLevel()
     if gl.S ~= S or gl.E ~= E or gl.half ~= half or gl.lvl ~= lvl or gl.corners ~= corners then
         gl.S, gl.E, gl.half, gl.lvl, gl.corners = S, E, half, lvl, corners
+        gl.gradientPainted = nil
         f:ClearAllPoints()
         f:SetAllPoints(bd)
         f:SetFrameLevel(lvl)
-        local path, size, inset, crop, run, band = GlowPiece(S, E, half)
-        local sPath, sSize, sInset, sCrop, sRun
-        if corners ~= ALL_CORNERS then
-            local sS = E / 2
-            if half and sS > half then sS = half end
-            sPath, sSize, sInset, sCrop, sRun = GlowPiece(sS, E, half)
-        end
-        local runs = gl.runs
-        if not runs then runs = {}; gl.runs = runs end
-        for i = 1, 4 do
-            local c, t = CORNERS[i], gl.corner[i]
-            local p, sz, ins, cr = path, size, inset, crop
-            runs[i] = run
-            if bit.band(corners, c.bit) == 0 then
-                p, sz, ins, cr = sPath, sSize, sInset, sCrop
-                runs[i] = sRun
-            end
-            local tc = c.tc
-            t:SetTexture(p)
-            t:SetTexCoord(tc[1] * cr, tc[2] * cr, tc[3] * cr, tc[4] * cr)
-            t:SetSize(sz, sz)
-            t:ClearAllPoints()
-            t:SetPoint(c.p, f, c.p, c.dx * ins, c.dy * ins)
-        end
-        -- The sides: band wide, centered on the outline (E / 2 in from the
-        -- glow's edge), from one corner's run to the other's.
-        local e, o = gl.edge, (E - band) / 2
-        local top, bottom, left, right = e[1], e[2], e[3], e[4]
-        top:ClearAllPoints()
-        top:SetPoint("TOPLEFT", f, "TOPLEFT", runs[1], -o)
-        top:SetPoint("TOPRIGHT", f, "TOPRIGHT", -runs[2], -o)
-        top:SetHeight(band)
-        bottom:ClearAllPoints()
-        bottom:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", runs[3], o)
-        bottom:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -runs[4], o)
-        bottom:SetHeight(band)
-        left:ClearAllPoints()
-        left:SetPoint("TOPLEFT", f, "TOPLEFT", o, -runs[1])
-        left:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", o, runs[3])
-        left:SetWidth(band)
-        right:ClearAllPoints()
-        right:SetPoint("TOPRIGHT", f, "TOPRIGHT", -o, -runs[2])
-        right:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -o, runs[4])
-        right:SetWidth(band)
+        GlowPieces(gl, f, S, E, half, corners)
     end
-    local r, g, b, a = bd:GetBackdropBorderColor()
-    for i = 1, 4 do
-        gl.corner[i]:SetVertexColor(r, g, b, a)
-        gl.edge[i]:SetVertexColor(r, g, b, a)
+    local paintGradient = bd._euiBackdropGradient and EllesmereUI.PaintBackdropBorderGradient
+    if paintGradient then
+        gl.cr = nil
+        if not gl.gradientPainted then
+            gl.gradientPainted = paintGradient(bd, gl.corner, gl.edge)
+            HideSquareGlow(gl)
+            if not gl.gradientPainted then bd._euiBackdropGradient.painted = false end
+        end
+    else
+        gl.gradientPainted = nil
+        -- The pieces take the backdrop's color, written only when it moved
+        -- (gl.cr..ca: the color last written by this branch; every other
+        -- writer of the pieces drops it). A secret color is written, never
+        -- compared or kept.
+        local r, g, b, a = bd:GetBackdropBorderColor()
+        local secret = issecretvalue(r) or issecretvalue(g) or issecretvalue(b) or issecretvalue(a)
+        if secret or gl.cr ~= r or gl.cg ~= g or gl.cb ~= b or gl.ca ~= a then
+            for i = 1, 4 do
+                gl.corner[i]:SetVertexColor(r, g, b, a)
+                gl.edge[i]:SetVertexColor(r, g, b, a)
+            end
+            if secret then gl.cr = nil else gl.cr, gl.cg, gl.cb, gl.ca = r, g, b, a end
+        end
     end
     bd:SetAlpha(0)
     f:Show()
     gl.on = true
+end
+
+-- Glow / Shadow on an aura icon whose border is the secret-safe eight-slice
+-- set (EllesmereUI.ApplySecretSafeBorderStyle; sb: the state that holds it):
+-- the slices go under one hide mask of ours, which every later re-apply of
+-- the set leaves in place, and the glow is drawn round over their outer rect
+-- (anchored to the corner slices, so it follows them), as GlowOn does over a
+-- backdrop. Its numbers are the ones the set was drawn with (sb._sbEdge and
+-- its anchor offsets) and the border's public size w, h, never a size read:
+-- an aura button's rect can be secret. The set's color is read back from a
+-- slice and handed on unchecked (no compare, so a secret tint passes as is).
+GlowOnSlices = function(st, border, sb, radius, w, h)
+    local E = sb._sbEdge
+    local set = sb._secretBorderEdges
+    local gl = GlowParts(st, border)
+    local f = gl.frame
+    -- An icon whose border moved from a backdrop to the eight-slice set.
+    if gl.bd then
+        RestoreSquareGlow(gl)
+        gl.bd = nil
+        gl.S = nil
+    end
+    if f:GetParent() ~= border then
+        f:SetParent(border)
+        gl.S = nil
+    end
+    if gl.slices ~= set then
+        GlowSlicesOff(gl)
+        local hide = gl.hide
+        if not hide then
+            hide = f:CreateMaskTexture()
+            hide:SetBlockingLoadsRequested(true)
+            hide:SetTexture(MEDIA .. "hide.tga", "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+            hide:SetAllPoints(f)
+            gl.hide = hide
+        end
+        for _, tex in pairs(set) do AddMask(tex, hide) end
+        gl.slices = set
+        gl.S = nil
+    end
+    -- S as GlowOn's, at most half the set's outer short side.
+    local half = min(w - sb._sbL + sb._sbR, h + sb._sbT - sb._sbB) / 2
+    if half <= 0 then half = nil end
+    local S = E / 2 + radius
+    if half and S > half then S = half end
+    local corners = st.corners
+    local lvl = border:GetFrameLevel()
+    if gl.S ~= S or gl.E ~= E or gl.half ~= half or gl.lvl ~= lvl or gl.corners ~= corners then
+        gl.S, gl.E, gl.half, gl.lvl, gl.corners = S, E, half, lvl, corners
+        gl.gradientPainted = nil
+        f:ClearAllPoints()
+        f:SetPoint("TOPLEFT", set.topLeft, "TOPLEFT", 0, 0)
+        f:SetPoint("BOTTOMRIGHT", set.bottomRight, "BOTTOMRIGHT", 0, 0)
+        f:SetFrameLevel(lvl)
+        GlowPieces(gl, f, S, E, half, corners)
+    end
+    local r, g, b, a = set.top:GetVertexColor()
+    for i = 1, 4 do
+        gl.corner[i]:SetVertexColor(r, g, b, a)
+        gl.edge[i]:SetVertexColor(r, g, b, a)
+    end
+    gl.cr = nil
+    f:Show()
+    gl.on = true
+end
+
+function EllesmereUI.SyncRoundedGlowGradient(border, bd)
+    local st = byBorder[border]
+    local gl = st and st.glow
+    if gl and gl.on and gl.bd == bd then
+        gl.cr = nil
+        gl.gradientPainted = EllesmereUI.PaintBackdropBorderGradient(bd, gl.corner, gl.edge)
+        HideSquareGlow(gl)
+        return gl.gradientPainted
+    end
+    return true
 end
 
 -------------------------------------------------------------------------------
@@ -560,9 +1104,18 @@ local function OnBorderColor(borderFrame, r, g, b, a)
     if not st then return end
     a = a or 1
     local sd = st.solid
-    if sd and sd.on then sd.fill:SetVertexColor(r, g, b, a) end
+    if sd and sd.on then
+        sd.gradientRevision = nil
+        sd.fill:SetVertexColor(r, g, b, a)
+    end
     local gl = st.glow
     if gl and gl.on then
+        if gl.gradientPainted then
+            HideSquareGlow(gl)
+            gl.bd:SetAlpha(0)
+        end
+        gl.gradientPainted = nil
+        gl.cr = nil
         for i = 1, 4 do
             gl.corner[i]:SetVertexColor(r, g, b, a)
             gl.edge[i]:SetVertexColor(r, g, b, a)
@@ -571,20 +1124,39 @@ local function OnBorderColor(borderFrame, r, g, b, a)
 end
 EllesmereUI.RoundedBorderColor = OnBorderColor
 
+function EllesmereUI.TrackRoundedBorderColor(st, border)
+    if not hooked then
+        hooked = true
+        hooksecurefunc(EllesmereUI, "SetBorderStyleColor", OnBorderColor)
+    end
+    byBorder[border] = st
+end
+
 -- The scale-dependent half of a pass: the radius the shape allows, what the
 -- border draws now (Solid strips, a glow backdrop, or nothing) and the body
 -- mask's radius inside the strips.
-local function Fit(st)
-    local border, rect = st.border, st.rect
-    local radius = st.radius
-    -- A radius-r mask is 2r + 1 texels square, and the client shrinks a sliced
-    -- texture's corners on a region smaller than the texture: the radius stays
-    -- at most (short side - 1) / 2, so the region always holds its mask.
-    local half = HalfSide(rect)
+-- A radius-r mask is 2r + 1 texels square, and the client shrinks a sliced
+-- texture's corners on a region smaller than the texture: the radius stays
+-- at most (short side - 1) / 2, so the region always holds its mask.
+-- half: half the shape's short side (nil = unknown, no cap).
+local function CapRadius(radius, half)
     if half and half >= 1 then
         local cap = max(1, floor(half - 0.5))
         if radius > cap then radius = cap end
     end
+    return radius
+end
+
+-- The radius a RoundCorners pass draws for radius on a w x h shape (callers
+-- that fit again on a resize compare it with the one they drew).
+function EllesmereUI.RoundedRadiusCap(radius, w, h)
+    return CapRadius(radius, min(w, h) / 2)
+end
+
+local function Fit(st)
+    local border, rect = st.border, st.rect
+    local half = HalfSide(rect)
+    local radius = CapRadius(st.radius, half)
     -- A border frame that is the owner itself hides along with the body, so
     -- its own shown flag says nothing (a nameplate cast bar between casts).
     local cont = border and (border == st.owner or border:IsShown())
@@ -634,7 +1206,7 @@ local function DropStale(owner, st)
         SolidOff(st)
         local managed = POOL.Managed
         local gl = st.glow
-        if gl and gl.on and gl.bd and not (managed and managed(gl.bd)) then gl.bd:SetAlpha(1) end
+        if gl and gl.on and gl.bd and not (managed and managed(gl.bd)) then RestoreSquareGlow(gl) end
         local clip = st.clip
         if clip and not (managed and managed(clip)) then clip:SetClipsChildren(true) end
         EllesmereUI.RegisterPxReapply(owner, nil)
@@ -671,10 +1243,6 @@ function EllesmereUI.RoundCorners(owner, radius, opts)
         st = { owner = owner, masked = {}, gen = 0, poolGen = PoolDress(owner) }
         state[owner] = st
     end
-    if not hooked then
-        hooked = true
-        hooksecurefunc(EllesmereUI, "SetBorderStyleColor", OnBorderColor)
-    end
     st.radius, st.corners = radius, corners
     st.glowStyle = style == "glow" or style == "shadow"
     local rect = opts.rect or owner
@@ -688,7 +1256,7 @@ function EllesmereUI.RoundCorners(owner, radius, opts)
         st.border = border
         st.kRadius = nil
     end
-    if border then byBorder[border] = st end
+    if border then EllesmereUI.TrackRoundedBorderColor(st, border) end
     local clip = opts.clip
     if st.clip ~= clip then
         if st.clip then st.clip:SetClipsChildren(true) end
@@ -704,11 +1272,35 @@ function EllesmereUI.RoundCorners(owner, radius, opts)
         end
     end
     local r, inner, cont, glow = Fit(st)
-    MaskBody(st, roots, opts.textures or EMPTY, inner, cont, border)
+    MaskBody(st, roots, opts.textures or EMPTY, inner, cont, border, opts.keep)
     Paint(st, r, inner, cont, glow)
     if not st.on then
         st.on = true
         EllesmereUI.RegisterPxReapply(owner, Refit)
+    end
+end
+
+-- EllesmereUI.RoundedAttach(owner, tex): tex, a texture under owner built
+-- after the owner's pass or out of its roots' reach (the Unit Frames dispel
+-- overlay on its aura slots), joins owner's body for good: seated now while
+-- owner is rounded, and by every later pass. Call it once, at the texture's
+-- creation; a texture that leaves the body is never attached.
+function EllesmereUI.RoundedAttach(owner, tex)
+    if not (owner and tex) then return end
+    local set = attached[owner]
+    if not set then
+        set = setmetatable({}, { __mode = "k" })
+        attached[owner] = set
+    end
+    if set[tex] then return end
+    set[tex] = true
+    local st = state[owner]
+    if st and st.on and st.mask and not st.masked[tex] then
+        if AddMask(tex, st.mask) then
+            st.masked[tex] = st.gen
+        else
+            st.missed = true
+        end
     end
 end
 
@@ -724,4 +1316,528 @@ function EllesmereUI.RoundedSetCorners(owner, corners)
     if st.border then byBorder[st.border] = st end
     Refit(owner)
     return true
+end
+
+-------------------------------------------------------------------------------
+--  Settings controls: art drawn in physical pixels
+-------------------------------------------------------------------------------
+-- EllesmereUI.MakePixelLayer(parent, fit) returns a layer object L whose
+-- _frame is a frame over the parent (its level + 1, no mouse) that ignores
+-- the parent's scale and runs at one unit per physical pixel, so art on it
+-- lands texel to pixel at every Window Scale. fit(L, k), k = physical pixels
+-- per parent unit, sizes that art: at L:Fit() (the caller's, once its art
+-- exists), as the layer is shown, and after a Window Scale change while it
+-- shows; it sets a piece again only when that piece moved. L.onShow(L), when
+-- set, runs after the fit on every show. Frames and regions come from the
+-- options page pool where the parent is pooled; a layer the pool dresses
+-- again for another use drops out.
+-- Art (media/rounded/pill-<h>.tga and circle-<d>.tga, 2..48 texels,
+-- .tools/rounded-glow/make_pill_art.py): EllesmereUI.SetPillArt(tex, h), a
+-- stadium h px tall with round ends of radius h / 2, sliced, so drawn on a
+-- pixel layer at any width; EllesmereUI.SetCircleArt(tex, d), a circle d px
+-- across, unsliced, so on any frame where the region is d px square. White:
+-- the color is the texture's vertex color.
+local WEAK_K = { __mode = "k" }
+local layers = setmetatable({}, WEAK_K)   -- layer frame -> layer object
+local PILL = Paths("pill-%d.tga")
+local CIRCLE = Paths("circle-%d.tga")
+local ART_MIN, ART_MAX = 2, 48
+
+function EllesmereUI.SetPillArt(tex, h)
+    if h < ART_MIN then h = ART_MIN elseif h > ART_MAX then h = ART_MAX end
+    local m = floor(h / 2)
+    tex:SetTexture(PILL[h])
+    tex:SetTextureSliceMargins(m, 0, m, 0)
+    tex:SetTextureSliceMode(STRETCHED)
+end
+
+function EllesmereUI.SetCircleArt(tex, d)
+    if d < ART_MIN then d = ART_MIN elseif d > ART_MAX then d = ART_MAX end
+    tex:SetTexture(CIRCLE[d])
+end
+
+-- The layer's edges on whole pixels: a parent centred on its row or header
+-- can sit half a pixel off the grid, which spread a 1 px outline over two.
+-- Each edge moves to its nearest pixel (offsets in layer units = pixels).
+local function SeatLayer(L, layer, k)
+    local p = L.parent
+    local l, t, r, b = p:GetLeft(), p:GetTop(), p:GetRight(), p:GetBottom()
+    if not (l and t and r and b) or issecretvalue(l) or issecretvalue(t)
+        or issecretvalue(r) or issecretvalue(b) then return end
+    l, t, r, b = l * k, t * k, r * k, b * k
+    l, t, r, b = floor(l + 0.5) - l, floor(t + 0.5) - t, floor(r + 0.5) - r, floor(b + 0.5) - b
+    if L.sl == l and L.st == t and L.sr == r and L.sb == b then return end
+    L.sl, L.st, L.sr, L.sb = l, t, r, b
+    layer:ClearAllPoints()
+    layer:SetPoint("TOPLEFT", p, "TOPLEFT", l, t)
+    layer:SetPoint("BOTTOMRIGHT", p, "BOTTOMRIGHT", r, b)
+end
+
+local function FitLayer(L)
+    local layer = L._frame
+    if L.gen ~= PoolDress(layer) then
+        layers[layer] = nil
+        return
+    end
+    -- A parent under a restricted anchor (a game tooltip on some owners)
+    -- raises on every layout read with no flag to ask first: skip the fit,
+    -- the next show tries again.
+    if not pcall(L.parent.GetLeft, L.parent) then return end
+    local px = EllesmereUI.PP.perfect
+    if L.px ~= px then
+        L.px = px
+        layer:SetScale(px)
+    end
+    local k = L.parent:GetEffectiveScale() / px
+    if k > 0 then
+        SeatLayer(L, layer, k)
+        L.fit(L, k)
+    end
+end
+
+local function LayerOnShow(self)
+    local L = layers[self]
+    if not L then return end
+    FitLayer(L)
+    if L.onShow and layers[self] then L.onShow(L) end
+end
+
+-- A layer made under a shown parent gets no OnShow, and its caller anchors
+-- the parent only after the first fit, so the seat was taken from the wrong
+-- spot until the next show. New layers re-fit once, together, a frame later.
+local newLayers, newQueued = {}, false
+local function FitNewLayers()
+    newQueued = false
+    for i = 1, #newLayers do
+        local L = newLayers[i]
+        newLayers[i] = nil
+        if layers[L._frame] == L and L._frame:IsVisible() then FitLayer(L) end
+    end
+end
+
+function EllesmereUI.MakePixelLayer(parent, fit)
+    local layer = POOL.CreateFrame("Frame", nil, parent)
+    layer:SetIgnoreParentScale(true)
+    layer:SetAllPoints(parent)
+    layer:SetFrameLevel(parent:GetFrameLevel() + 1)
+    layer:EnableMouse(false)
+    local L = { _frame = layer, parent = parent, fit = fit, gen = PoolDress(layer), Fit = FitLayer }
+    layers[layer] = L
+    layer:SetScript("OnShow", LayerOnShow)
+    newLayers[#newLayers + 1] = L
+    if not newQueued then
+        newQueued = true
+        C_Timer.After(0, FitNewLayers)
+    end
+    return L
+end
+
+-- A Window Scale change: the shown layers re-fit once the panel settles.
+local function RefitLayers()
+    for layer, L in pairs(layers) do
+        if layer:IsVisible() then FitLayer(L) end
+    end
+end
+if not EllesmereUI._onScaleChanged then EllesmereUI._onScaleChanged = {} end
+EllesmereUI._onScaleChanged[#EllesmereUI._onScaleChanged + 1] = RefitLayers
+
+-- EllesmereUI.MakeRoundedBorder(parent, r, g, b, a, body, radius, clip, width) is the
+-- rounded form of EllesmereUI.MakeBorder for the settings controls, with the
+-- same API (_frame, :SetColor). The outline is a rounded fill with its inverse
+-- cut out 1 px in, on a pixel layer, so its edge stays exactly 1 px and its
+-- corners stay crisp at every Window Scale. radius (default 4) is in the
+-- parent's units and is drawn in whole pixels. body (optional): the parent's
+-- background texture, masked to the same shape in the parent's units (it
+-- keeps the mask through SetColorTexture). clip (dropdown lists): on every
+-- show, the textures in the scroll content of the parent's scroll frames take
+-- a mask of the shape 1 unit in, so a row scrolled to an edge keeps the
+-- corners round (once the mask's art and the texture's own have loaded:
+-- ClipWhenLoaded). Only scroll content, which sits inside the list by
+-- construction: a list's other children may lie outside it (a side submenu),
+-- where the mask would hide them.
+-- width (default 1): the edge in whole pixels, for a heavier ring (a pulse);
+-- the radius keeps room for it; o:SetWidth(w) changes it later.
+local OUTLINE_RADIUS = 4
+
+-- Defined with the wait below: tex takes the hole m once m's art has loaded
+-- and stays hidden until then.
+local HoleWhenLoaded
+
+local function OutlineSetColor(self, r, g, b, a)
+    self._fill:SetVertexColor(r, g, b, a or 1)
+end
+
+-- o:SetCover(r, g, b): an opaque fill in the color the control sits on,
+-- under the outline, over its band and the corners outside it. A control of
+-- stacked layers drawn square below it then reads rounded with its edge
+-- blended once, where masks on each layer let the lower ones show through.
+local function OutlineSetCover(self, r, g, b)
+    local cover = self.cover
+    if not cover then
+        cover = self._frame:CreateTexture(nil, "BORDER", nil, 6)
+        cover:SetAllPoints(self._frame)
+        self.cover = cover
+        if self.r then HoleWhenLoaded(cover, self.hole) end
+    end
+    cover:SetColorTexture(r, g, b, 1)
+end
+
+-- The radius in whole pixels from the parent's scale (at most what the height
+-- holds) and the body's radius in the parent's units.
+local function FitOutline(o, k)
+    local parent = o.parent
+    local half = HalfSide(parent)
+    local r = floor(o.radius * k + 0.5)
+    if half then
+        local cap = floor(half * k - 0.5)
+        if r > cap then r = cap end
+    end
+    local w = o.width
+    if r > MAX_RADIUS then r = MAX_RADIUS elseif r < w + 1 then r = w + 1 end
+    if o.r ~= r then
+        -- The hole is reshaped detached (a mask carries its texture before
+        -- it is added).
+        local fill, hole, cover = o._fill, o.hole, o.cover
+        if o.r then
+            RemoveMask(fill, hole)
+            if cover then RemoveMask(cover, hole) end
+        end
+        o.r = r
+        SetRounded(fill, r, ALL_CORNERS)
+        local inner = r - w
+        hole:SetTexture(ROUNDED_INV[inner * 16 + ALL_CORNERS], "CLAMPTOWHITE", "CLAMPTOWHITE")
+        hole:SetTextureSliceMargins(inner, inner, inner, inner)
+        hole:SetTextureSliceMode(STRETCHED)
+        -- Hidden while the hole's art loads: uncut, they would draw a box.
+        HoleWhenLoaded(fill, hole)
+        if cover then HoleWhenLoaded(cover, hole) end
+    end
+    local bm = o.bodyMask
+    if bm then
+        local br = o.radius
+        -- A wide edge raised the outline's radius (w + 1): the body takes it
+        -- in the parent's units, so no body corner pokes past the ring.
+        if w > 1 and r > floor(o.radius * k + 0.5) then
+            local need = floor(r / k + 0.5)
+            if need > br then br = need end
+            if br > MAX_RADIUS then br = MAX_RADIUS end
+        end
+        if half then
+            local cap = floor(half - 0.5)
+            if br > cap then br = cap end
+        end
+        if br < 1 then br = 1 end
+        if o.br ~= br then
+            if o.br then RemoveMask(o.body, bm) end
+            o.br = br
+            SetRounded(bm, br, ALL_CORNERS, "CLAMPTOBLACKADDITIVE")
+            if not o.off then o:MaskBody() end
+        end
+    end
+end
+
+-- The clip walk (walks never nest): every texture in the scroll content of
+-- the parent's own scroll frames takes the inner mask once per pool dress
+-- (the pool's reset takes it off a texture it hands out again). Edit boxes
+-- are skipped (the engine makes some of their regions). A texture whose own
+-- art is still loading (a spell icon the session has not shown yet) goes
+-- without the mask, losing one an earlier show gave it, and waits in
+-- artWaiting (texture -> its list) for the art: see the wait below.
+local cMask, cSet, cOwner
+local artWaiting
+local ClipFrame
+-- A row texture of a clipped list that sits clear of the list's rounded
+-- corners (a spell, item or spec icon) never takes its clip mask: a masked icon
+-- whose art changes or loads late draws blank until something redraws it
+-- (website bug #514). The mark is a field on our own texture, cleared by the
+-- options pool's reset, so a row marks its icon at every dress. Returns tex.
+function EllesmereUI.SkipListClip(tex)
+    if tex then tex._noListClip = true end
+    return tex
+end
+local function ClipRegions(...)
+    for i = 1, select("#", ...) do
+        local reg = select(i, ...)
+        -- _noListClip: an inset texture the corners never reach (a row's spell icon).
+        if reg:GetObjectType() == "Texture" and not reg._noListClip then
+            local g = PoolDress(reg) or 0
+            if reg.IsObjectLoaded and not reg:IsObjectLoaded() then
+                if cSet[reg] == g then
+                    RemoveMask(reg, cMask)
+                    cSet[reg] = nil
+                end
+                if not artWaiting then artWaiting = setmetatable({}, WEAK_K) end
+                artWaiting[reg] = cOwner
+            elseif cSet[reg] ~= g and AddMask(reg, cMask) then
+                cSet[reg] = g
+            end
+        end
+    end
+end
+local function ClipChildren(...)
+    for i = 1, select("#", ...) do ClipFrame((select(i, ...))) end
+end
+ClipFrame = function(f)
+    if f:GetObjectType() == "EditBox" then return end
+    ClipRegions(f:GetRegions())
+    ClipChildren(f:GetChildren())
+end
+local function ClipScrolls(...)
+    for i = 1, select("#", ...) do
+        local f = select(i, ...)
+        if f:GetObjectType() == "ScrollFrame" then
+            local content = f:GetScrollChild()
+            if content then ClipFrame(content) end
+        end
+    end
+end
+local StartWait
+local function ClipContent(o)
+    cMask, cSet, cOwner = o.innerMask, o.clipped, o
+    ClipScrolls(o.parent:GetChildren())
+    cMask, cSet, cOwner = nil, nil, nil
+    if artWaiting and next(artWaiting) then StartWait() end
+end
+
+-- The client loads texture files in the background, and a rounded mask's art
+-- is first read when a session's first control of that shape shows. A texture
+-- that takes a mask before the mask's art has loaded draws nothing, and nothing
+-- redraws it when the art arrives: a list's checkboxes and icons stayed blank on
+-- that first open until the pointer crossed them. So a list's clip walk, and a
+-- card's clip and accent, wait for the art, as Blizzard's map waits for its
+-- tiles: a frame of ours, shown only while something waits, finishes each once
+-- its mask has loaded. Until then a texture draws unmasked (square corners).
+-- The same holds for a masked texture's OWN art: a list of spell icons the
+-- session had not shown yet drew most of them blank, or as a small stale
+-- image, until the pointer crossed their rows. So the walk leaves a texture
+-- whose art is still loading without the mask (it then draws as any texture
+-- does once its art arrives), and the same frame gives it the mask once the
+-- art is in, while its list is still open; a list closed meanwhile drops
+-- its waits, and its next show walks it again.
+local clipWait, clipWaiting, maskWaiting
+local function ClipWaitTick(self)
+    for o in pairs(clipWaiting) do
+        if o.innerMask:IsObjectLoaded() then
+            clipWaiting[o] = nil
+            -- Still this layer's outline and on screen: a list closed
+            -- meanwhile is walked by its next show.
+            local layer = o._frame
+            if layers[layer] == o and layer:IsVisible() then ClipContent(o) end
+        end
+    end
+    for tex, w in pairs(maskWaiting) do
+        if w.m:IsObjectLoaded() then
+            maskWaiting[tex] = nil
+            -- Not a texture the options page pool handed to another build since.
+            if PoolDress(tex) == w.gen then
+                AddMask(tex, w.m)
+                if w.hide then tex:Show() end
+            end
+        end
+    end
+    for tex, o in pairs(artWaiting) do
+        local layer = o._frame
+        if layers[layer] ~= o or not layer:IsVisible() then
+            artWaiting[tex] = nil
+        elseif tex:IsObjectLoaded() then
+            artWaiting[tex] = nil
+            local g = PoolDress(tex) or 0
+            if o.clipped[tex] ~= g and AddMask(tex, o.innerMask) then o.clipped[tex] = g end
+        end
+    end
+    if not next(clipWaiting) and not next(maskWaiting) and not next(artWaiting) then self:Hide() end
+end
+function StartWait()
+    if not clipWait then
+        clipWaiting, maskWaiting = setmetatable({}, WEAK_K), setmetatable({}, WEAK_K)
+        if not artWaiting then artWaiting = setmetatable({}, WEAK_K) end
+        clipWait = CreateFrame("Frame")
+        clipWait:Hide()
+        clipWait:SetScript("OnUpdate", ClipWaitTick)
+    end
+    clipWait:Show()
+end
+local function ClipWhenLoaded(o)
+    local m = o.innerMask
+    if not m.IsObjectLoaded or m:IsObjectLoaded() then return ClipContent(o) end
+    StartWait()
+    clipWaiting[o] = true
+end
+-- tex takes m now if its art has loaded, else once it has.
+local function MaskWhenLoaded(tex, m)
+    if not m.IsObjectLoaded or m:IsObjectLoaded() then return AddMask(tex, m) end
+    StartWait()
+    local w = maskWaiting[tex]
+    if w then w.m, w.gen = m, PoolDress(tex) else maskWaiting[tex] = { m = m, gen = PoolDress(tex) } end
+end
+
+-- An outline's fill or cover and its hole: uncut it would draw a whole box,
+-- so it hides while the hole's art loads (Hide, as a texture's SetAlpha
+-- writes its vertex color's alpha) and the wait shows it with the mask.
+function HoleWhenLoaded(tex, m)
+    if maskWaiting then maskWaiting[tex] = nil end
+    MaskWhenLoaded(tex, m)
+    local w = maskWaiting and maskWaiting[tex]
+    if w then w.hide = true end
+    tex:SetShown(not w)
+end
+
+-- The body takes its mask (a wait for an earlier shape is dropped).
+local function OutlineMaskBody(self)
+    local body = self.body
+    if maskWaiting then maskWaiting[body] = nil end
+    MaskWhenLoaded(body, self.bodyMask)
+end
+
+-- o:SetShown(on): off hides the outline and takes its mask off the body
+-- (square again, a setting turned off live); on brings both back.
+local function OutlineSetShown(self, on)
+    self._frame:SetShown(on)
+    local off = not on or nil
+    if self.off == off then return end
+    self.off = off
+    local bm, body = self.bodyMask, self.body
+    if not (bm and self.br) then return end
+    if on then
+        self:MaskBody()
+    else
+        if maskWaiting then maskWaiting[body] = nil end
+        RemoveMask(body, bm)
+    end
+end
+
+-- o:SetWidth(w): a new edge width in whole pixels on the same outline. The
+-- hole comes off, moves w px in and is reshaped by the next fit (radius at
+-- least w + 1, so w stays below EllesmereUI.ROUNDED_MAX_RADIUS).
+local function OutlineSetWidth(self, w)
+    if self.width == w then return end
+    self.width = w
+    local layer, hole = self._frame, self.hole
+    if self.r then
+        -- Uncut until the fit adds the hole back (HoleWhenLoaded shows them).
+        RemoveMask(self._fill, hole)
+        self._fill:Hide()
+        if self.cover then
+            RemoveMask(self.cover, hole)
+            self.cover:Hide()
+        end
+        self.r = nil
+    end
+    hole:ClearAllPoints()
+    hole:SetPoint("TOPLEFT", layer, "TOPLEFT", w, -w)
+    hole:SetPoint("BOTTOMRIGHT", layer, "BOTTOMRIGHT", -w, w)
+    self:Fit()
+end
+
+-- The outline's inner shape in the parent's units, made once: 1 unit in
+-- with a radius 1 unit smaller, the same arc centres, so what it masks
+-- follows the outline's corners as its sides do.
+local function InnerMask(o)
+    local im = o.innerMask
+    if not im then
+        local p = o.parent
+        im = p:CreateMaskTexture()
+        im:SetPoint("TOPLEFT", p, "TOPLEFT", 1, -1)
+        im:SetPoint("BOTTOMRIGHT", p, "BOTTOMRIGHT", -1, 1)
+        SetRounded(im, max(1, o.radius - 1), ALL_CORNERS, "CLAMPTOBLACKADDITIVE")
+        o.innerMask = im
+    end
+    return im
+end
+
+function EllesmereUI.MakeRoundedBorder(parent, r, g, b, a, body, radius, clip, width)
+    local o = EllesmereUI.MakePixelLayer(parent, FitOutline)
+    local layer = o._frame
+    local fill = layer:CreateTexture(nil, "BORDER", nil, 7)
+    fill:SetAllPoints(layer)
+    fill:SetVertexColor(r or 0, g or 0, b or 0, a or 1)
+    -- One unit is one pixel on the layer: width px in from every edge.
+    local w = width or 1
+    o.width = w
+    local hole = layer:CreateMaskTexture()
+    hole:SetPoint("TOPLEFT", layer, "TOPLEFT", w, -w)
+    hole:SetPoint("BOTTOMRIGHT", layer, "BOTTOMRIGHT", -w, w)
+    o._fill, o.hole, o.SetColor, o.SetCover = fill, hole, OutlineSetColor, OutlineSetCover
+    o.SetShown, o.MaskBody, o.SetWidth = OutlineSetShown, OutlineMaskBody, OutlineSetWidth
+    o.radius = radius or OUTLINE_RADIUS
+    if body then
+        local bm = parent:CreateMaskTexture()
+        bm:SetAllPoints(parent)
+        o.body, o.bodyMask = body, bm
+    end
+    if clip then
+        InnerMask(o)
+        o.clipped, o.onShow = setmetatable({}, WEAK_K), ClipWhenLoaded
+    end
+    o:Fit()
+    return o
+end
+
+-- EllesmereUI.RoundBody(parent, body, radius): a background with no outline
+-- (a search field, an input with no border) rounded: body takes a mask of a
+-- rounded rect over its own rect, radius (default 4) in the parent's units,
+-- at most what the body's short side holds (a body not laid out yet reads
+-- 1 x 1 and takes the radius as given). The mask is the parent's, so body
+-- is the parent's texture or a descendant's; it keeps the mask through
+-- SetColorTexture. Returns the mask.
+function EllesmereUI.RoundBody(parent, body, radius)
+    radius = radius or OUTLINE_RADIUS
+    local half = HalfSide(body)
+    if half and half > 1 then
+        local cap = floor(half - 0.5)
+        if radius > cap then radius = cap end
+    end
+    if radius < 1 then return end
+    local m = parent:CreateMaskTexture()
+    m:SetAllPoints(body)
+    SetRounded(m, radius, ALL_CORNERS, "CLAMPTOBLACKADDITIVE")
+    AddMask(body, m)
+    return m
+end
+
+-- EllesmereUI.MakeRoundedCard(parent, brdA, bgA, accentH, r, g, b): the
+-- settings card. A fill (default 0.077, 0.068, 0.058 at bgA 0.5) under a
+-- rounded 1 px white outline at brdA (0.12). accentH: a top accent edge on
+-- the outline's pixel layer under its inner shape (sharp, ends follow the
+-- corners); the caller colors it. Returns the outline with o.bg, o.accent
+-- and o:Clip(tex), masking a texture of parent or a descendant to the
+-- inside of the outline (a side strip, a hover fill).
+local CARD_R, CARD_G, CARD_B = 0.077, 0.068, 0.058
+
+local function FitCard(o, k)
+    FitOutline(o, k)
+    local accent, am = o.accent, o.accentMask
+    if o.r and o.ar ~= o.r then
+        if o.ar then RemoveMask(accent, am) end
+        o.ar = o.r
+        SetRounded(am, o.r - 1, ALL_CORNERS, "CLAMPTOBLACKADDITIVE")
+        MaskWhenLoaded(accent, am)
+    end
+    local h = floor(o.accentH * k + 0.5)
+    accent:SetHeight(h < 1 and 1 or h)
+end
+
+local function CardClip(o, tex)
+    MaskWhenLoaded(tex, InnerMask(o))
+end
+
+function EllesmereUI.MakeRoundedCard(parent, brdA, bgA, accentH, r, g, b)
+    local bg = parent:CreateTexture(nil, "BACKGROUND")
+    bg:SetAllPoints()
+    bg:SetColorTexture(r or CARD_R, g or CARD_G, b or CARD_B, bgA or 0.5)
+    local o = EllesmereUI.MakeRoundedBorder(parent, 1, 1, 1, brdA or 0.12, bg)
+    o.bg, o.Clip = bg, CardClip
+    if accentH then
+        -- One unit is one pixel on the layer, as the outline's hole.
+        local layer = o._frame
+        local accent = layer:CreateTexture(nil, "BORDER", nil, 6)
+        accent:SetPoint("TOPLEFT", layer, "TOPLEFT", 1, -1)
+        accent:SetPoint("TOPRIGHT", layer, "TOPRIGHT", -1, -1)
+        local am = layer:CreateMaskTexture()
+        am:SetPoint("TOPLEFT", layer, "TOPLEFT", 1, -1)
+        am:SetPoint("BOTTOMRIGHT", layer, "BOTTOMRIGHT", -1, 1)
+        o.accent, o.accentMask, o.accentH, o.fit = accent, am, accentH, FitCard
+        o:Fit()
+    end
+    return o
 end

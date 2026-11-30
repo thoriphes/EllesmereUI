@@ -51,7 +51,7 @@ function EllesmereUI.BuildUnlockPlaceholder(opts)
 
     -- White centered label matching unlock mode mover style
     local fontPath = (EllesmereUI.GetFontPath("extras"))
-        or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\Expressway.TTF"
+        or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\EUI Highway.ttf"
     local label = f:CreateFontString(nil, "OVERLAY")
     label:SetFont(fontPath, 10, "OUTLINE, SLUG")
     label:SetText(EllesmereUI.L(opts.text or "Move in Unlock Mode"))
@@ -95,7 +95,7 @@ function EllesmereUI.MaxDurationDropdown(get, set, apply)
     }
     return {
         type = "dropdown", text = "Max Duration",
-        tooltip = "Only show debuffs whose full duration is at most this many seconds. Combines with the filters; Unlimited applies no cap.",
+        tooltip = "Hides debuffs whose full duration is longer.",
         values = values, order = { "unlimited", "custom" },
         getValue = function() return get() and "custom" or "unlimited" end,
         setValue = function(v)
@@ -168,7 +168,7 @@ function EllesmereUI.BuildSoundDropdownValues(paths, names, order)
 end
 
 -------------------------------------------------------------------------------
---  Global Settings > Fonts / Textures: shared row helpers and module card
+--  Appearance > Text, Bars and Windows: shared row helpers and module card
 -------------------------------------------------------------------------------
 
 -- Fresh table per call: DualRow configs must never be shared across rows.
@@ -178,7 +178,13 @@ function EllesmereUI.ModuleNS(folder) return EllesmereUI._ModuleNS and Ellesmere
 
 -- Custom link row: label on the left, an Open Settings button on the right,
 -- jumping to the module page that owns a selection-bound settings family.
-function EllesmereUI.BuildLinkRow(parent, y, label, module, page, section, highlight)
+-- opts.warn: the label in the warning red, for a setting there that overrides
+-- this page. opts.status: a dim line left of the button (row:SetStatus(text)
+-- writes it again; the Appearance Per module rows). opts.onClick: the
+-- button's click in place of the jump (a target read at the click). Returns
+-- the next y and the row; row:Relink(label, module, page, section,
+-- highlight) aims the same row at another setting.
+function EllesmereUI.BuildLinkRow(parent, y, label, module, page, section, highlight, opts)
     local PP = EllesmereUI.PanelPP
     local ROW_H = 40
     local row = CreateFrame("Frame", nil, parent)
@@ -191,21 +197,38 @@ function EllesmereUI.BuildLinkRow(parent, y, label, module, page, section, highl
     lbl:SetAlpha(0.9)
     lbl:SetPoint("LEFT", row, "LEFT", 20, 0)
     lbl:SetText(EllesmereUI.L(label))
+    if opts and opts.warn then lbl:SetTextColor(0.9, 0.3, 0.3) end
 
     local btn = CreateFrame("Button", nil, row)
     PP.Size(btn, 122, 26)
     btn:SetPoint("RIGHT", row, "RIGHT", -20, 0)
     btn:SetFrameLevel(row:GetFrameLevel() + 2)
+    local onClick = opts and opts.onClick
     EllesmereUI.MakeStyledButton(btn, "Open Settings", 11, EllesmereUI.WB_COLOURS, function()
+        if onClick then onClick() return end
         EllesmereUI:NavigateToElementSettings(module, page, section, nil, highlight)
     end)
+    function row:Relink(l, m, p, s, h)
+        lbl:SetText(EllesmereUI.L(l))
+        module, page, section, highlight = m, p, s, h
+    end
 
-    return y - ROW_H
+    if opts and opts.status ~= nil then
+        local st = EllesmereUI.MakeFont(row, 12, nil, 1, 1, 1, 0.45)
+        st:SetPoint("RIGHT", btn, "LEFT", -16, 0)
+        st:SetPoint("LEFT", lbl, "RIGHT", 16, 0)
+        st:SetJustifyH("RIGHT")
+        st:SetWordWrap(false)
+        st:SetText(opts.status)
+        function row:SetStatus(text) st:SetText(text or "") end
+    end
+
+    return y - ROW_H, row
 end
 
 -- A row of action cards across the page (icon, title, a short description;
 -- the whole card is the click). cards[i] = { icon, title, desc, onClick,
--- accent, hero, iconSize, sizeAlso } -- accent { r, g, b } tints the icon
+-- accent, hero, iconSize, sizeAlso, pulse } -- accent { r, g, b } tints the icon
 -- (and a box's top edge), the theme accent when nil; iconSize (px) draws art
 -- that fills more of its canvas smaller, centred in the same slot (the text
 -- never moves). By default the cards are equal boxes side by side across
@@ -214,11 +237,17 @@ end
 -- between items, each as wide as its text (sizeAlso { title, desc } also fits
 -- the other text a card can switch to), the texts shrinking together when the
 -- line would not fit opts.width, centred; a hero card there is a button in
--- the equal cards' boxed look. opts.footer (px, inline) leaves that much free
--- under the line for the caller (a link). Returns the new y and the card
+-- the equal cards' boxed look. opts.slots (equal cards): the row is that many
+-- columns, the cards filling the first ones, so a grid's last row keeps its
+-- card width and lines up on the left. opts.footer (px, inline) leaves that much free
+-- under the line for the caller (a link). opts.columns (inline) wraps the
+-- items into lines of that many, each column as wide as its widest item (the
+-- others centred in it), so the dividers line up; the footer sits under the first line. Returns the new y and the card
 -- buttons (in cards order); card:SetCardContent(icon, title, desc) swaps all
--- three in place.
-local function BuildInlineRow(parent, y, cards, availW, fullW, footer)
+-- three in place. An equal card built with pulse = true also takes
+-- card:SetPulse(on): a breathing accent outline for an action that wants
+-- attention now, animated only while the card shows.
+local function BuildInlineRow(parent, y, cards, availW, fullW, footer, cols)
     local PP = EllesmereUI.PanelPP
     local L  = EllesmereUI.L
     local ROW_H, ICON, DIV_GAP, DIV_H = 60, 26, 24, 40
@@ -227,13 +256,16 @@ local function BuildInlineRow(parent, y, cards, availW, fullW, footer)
     -- icon-to-text gap, right pad, alphas, outline).
     local GAP, ICON_A, TITLE_A, DESC_A = 14, 0.75, 0.9, 0.45
     local BOX_L, BOX_GAP, BOX_R, BOX_ICON_A, BOX_DESC_A, BOX_BRD_A = 24, 20, 14, 0.6, 0.35, 0.12
+    local LINE_GAP = 6
     local n = #cards
-    local blockH = ROW_H + (footer or 0)
+    cols = math.min(cols or n, n)
+    local lines = math.ceil(n / cols)
+    local blockH = lines * ROW_H + (lines - 1) * LINE_GAP + (footer or 0)
     local rowFrame = CreateFrame("Frame", nil, parent)
 
     -- Build each item and measure its text: the wider of its two lines, over
     -- every text it can show.
-    local parts, built, sumText, fixed = {}, {}, 0, (n - 1) * (DIV_GAP * 2 + 1)
+    local parts, built = {}, {}
     for i = 1, n do
         local spec = cards[i]
         local boxed = spec.hero and true or false
@@ -267,41 +299,61 @@ local function BuildInlineRow(parent, y, cards, availW, fullW, footer)
         Measure(spec.title, spec.desc)
         card:SetCardContent(spec.icon, spec.title, spec.desc)
         p.card, p.icon, p.titleFs, p.descFs, p.textW = card, icon, titleFs, descFs, w
+        p.fixed = p.padL + ICON + p.gap + p.padR
         parts[i] = p
-        sumText = sumText + w
-        fixed = fixed + p.padL + ICON + p.gap + p.padR
         built[i] = card
     end
 
+    -- Each column: its widest item, and the most its items need beside text.
+    local colW, colFixed = {}, {}
+    for i = 1, n do
+        local c, p = (i - 1) % cols + 1, parts[i]
+        colW[c] = math.max(colW[c] or 0, p.fixed + p.textW)
+        colFixed[c] = math.max(colFixed[c] or 0, p.fixed)
+    end
+    local fixed, sumText = (cols - 1) * (DIV_GAP * 2 + 1), 0
+    for c = 1, cols do
+        fixed = fixed + colFixed[c]
+        sumText = sumText + colW[c] - colFixed[c]
+    end
     local scale = 1
     if sumText > 0 and fixed + sumText > availW then
         scale = math.max(0, availW - fixed) / sumText
     end
-    local totalW = fixed
+    local totalW = (cols - 1) * (DIV_GAP * 2 + 1)
+    for c = 1, cols do
+        colW[c] = colFixed[c] + math.floor((colW[c] - colFixed[c]) * scale)
+        totalW = totalW + colW[c]
+    end
     for i = 1, n do
-        parts[i].textW = math.floor(parts[i].textW * scale)
-        totalW = totalW + parts[i].textW
+        local p = parts[i]
+        p.textW = math.min(math.floor(p.textW * scale), colW[(i - 1) % cols + 1] - p.fixed)
     end
     PP.Size(rowFrame, totalW, blockH)
     PP.Point(rowFrame, "TOPLEFT", parent, "TOPLEFT",
         EllesmereUI.CONTENT_PAD + math.floor((fullW - totalW) / 2), y)
 
-    local x = 0
+    local x, lineY = 0, 0
     for i = 1, n do
         local spec, p = cards[i], parts[i]
         local card, icon, titleFs, descFs, boxed = p.card, p.icon, p.titleFs, p.descFs, p.boxed
-        if i > 1 then
+        local c = (i - 1) % cols + 1
+        if c == 1 and i > 1 then
+            x = 0
+            lineY = lineY - ROW_H - LINE_GAP - (i == cols + 1 and (footer or 0) or 0)
+        end
+        if c > 1 then
             local div = rowFrame:CreateTexture(nil, "ARTWORK")
             div:SetColorTexture(1, 1, 1, 0.10)
             div:SetWidth(1)
             div:SetHeight(DIV_H)
-            PP.Point(div, "TOPLEFT", rowFrame, "TOPLEFT", x + DIV_GAP, -math.floor((ROW_H - DIV_H) / 2))
+            PP.Point(div, "TOPLEFT", rowFrame, "TOPLEFT", x + DIV_GAP, lineY - math.floor((ROW_H - DIV_H) / 2))
             x = x + DIV_GAP * 2 + 1
         end
-        local w = p.padL + ICON + p.gap + p.textW + p.padR
+        local w = p.fixed + p.textW
         PP.Size(card, w, ROW_H)
-        PP.Point(card, "TOPLEFT", rowFrame, "TOPLEFT", x, 0)
-        x = x + w
+        PP.Point(card, "TOPLEFT", rowFrame, "TOPLEFT", x + math.floor((colW[c] - w) / 2), lineY)
+        x = x + colW[c]
 
         local iconSz = spec.iconSize or ICON
         icon:SetSize(iconSz, iconSz)
@@ -314,14 +366,8 @@ local function BuildInlineRow(parent, y, cards, availW, fullW, footer)
         -- The equal cards' box: dark fill, thin outline, an accent top edge.
         local bg, brd, accentLine
         if boxed then
-            bg = card:CreateTexture(nil, "BACKGROUND")
-            bg:SetAllPoints()
-            brd = EllesmereUI.MakeBorder(card, 1, 1, 1, BOX_BRD_A, PP)
-            accentLine = card:CreateTexture(nil, "ARTWORK", nil, 7)
-            PP.Point(accentLine, "TOPLEFT", card, "TOPLEFT", 1, -1)
-            PP.Point(accentLine, "TOPRIGHT", card, "TOPRIGHT", -1, -1)
-            accentLine:SetHeight(2)
-            if accentLine.SetSnapToPixelGrid then accentLine:SetSnapToPixelGrid(false); accentLine:SetTexelSnappingBias(0) end
+            brd = EllesmereUI.MakeRoundedCard(card, BOX_BRD_A, 0.50, 2)
+            bg, accentLine = brd.bg, brd.accent
         end
         -- The accent is read at paint time, so an accent change repaints it.
         local function Paint(hover)
@@ -338,7 +384,7 @@ local function BuildInlineRow(parent, y, cards, availW, fullW, footer)
         if not spec.accent then
             EllesmereUI.RegisterWidgetRefresh(function() Paint(card:IsMouseOver()) end)
         end
-        -- The labels' resting alpha is their text colour's (MakeFont), so the
+        -- The labels' resting alpha is their text color's (MakeFont), so the
         -- hover moves that alpha, never the region's: a leave puts back exactly
         -- the look a new card has.
         card:SetScript("OnEnter", function()
@@ -365,14 +411,17 @@ function EllesmereUI.BuildActionCardRow(parent, y, cards, opts)
     local fullW = parent:GetWidth() - EllesmereUI.CONTENT_PAD * 2
     local totalW = (opts and opts.width) and math.floor(fullW * opts.width) or fullW
     if opts and opts.inline then
-        return BuildInlineRow(parent, y, cards, totalW, fullW, opts.footer)
+        return BuildInlineRow(parent, y, cards, totalW, fullW, opts.footer, opts.columns)
     end
 
     local CARD_H, CARD_GAP = 66, 14
     local M = { icon = 26, iconX = 24, title = 13, titleGap = 20, titleY = 2,
                 desc = 11, descGap = 4, descA = 0.35, pad = 14 }
     local left = EllesmereUI.CONTENT_PAD + math.floor((fullW - totalW) / 2)
-    local cardW = math.floor((totalW - CARD_GAP * (n - 1)) / n)
+    -- opts.slots: the row is that many equal columns, the cards filling the
+    -- first ones from the left (a grid's short last row keeps its card width).
+    local slots = math.max(n, (opts and opts.slots) or n)
+    local cardW = math.floor((totalW - CARD_GAP * (slots - 1)) / slots)
 
     local rowFrame = CreateFrame("Frame", nil, parent)
     PP.Size(rowFrame, totalW, CARD_H)
@@ -387,19 +436,11 @@ function EllesmereUI.BuildActionCardRow(parent, y, cards, opts)
         PP.Point(card, "TOPLEFT", rowFrame, "TOPLEFT", (i - 1) * (cardW + CARD_GAP), 0)
         card:SetFrameLevel(rowFrame:GetFrameLevel() + 2)
 
-        local bg = card:CreateTexture(nil, "BACKGROUND")
-        bg:SetAllPoints()
-        bg:SetColorTexture(0.077, 0.068, 0.058, 0.50)
         local BRD_A = 0.12
-        local brd = EllesmereUI.MakeBorder(card, 1, 1, 1, BRD_A, PP)
-
-        -- Accent top edge
-        local accentLine = card:CreateTexture(nil, "ARTWORK", nil, 7)
-        accentLine:SetColorTexture(ac.r, ac.g, ac.b, 0.6)
-        PP.Point(accentLine, "TOPLEFT", card, "TOPLEFT", 1, -1)
-        PP.Point(accentLine, "TOPRIGHT", card, "TOPRIGHT", -1, -1)
-        accentLine:SetHeight(2)
-        if accentLine.SetSnapToPixelGrid then accentLine:SetSnapToPixelGrid(false); accentLine:SetTexelSnappingBias(0) end
+        -- Card look with the accent top edge (EllesmereUI_RoundedCorners.lua).
+        local brd = EllesmereUI.MakeRoundedCard(card, BRD_A, 0.50, 2)
+        local bg = brd.bg
+        brd.accent:SetColorTexture(ac.r, ac.g, ac.b, 0.6)
 
         local ICON_A, TITLE_A = 0.6, 0.9
         local icon = card:CreateTexture(nil, "ARTWORK")
@@ -432,7 +473,37 @@ function EllesmereUI.BuildActionCardRow(parent, y, cards, opts)
         end
         card:SetCardContent(spec.icon, spec.title, spec.desc)
 
-        -- The title's resting alpha is its text colour's (as BuildInlineRow's).
+        -- The pulse outline is built with the card whenever it is asked for,
+        -- so a kept page hands it back in order; it stays hidden until
+        -- SetPulse turns it on, and its fade plays only while it shows.
+        local pulse
+        if spec.pulse then
+            pulse = CreateFrame("Frame", nil, card)
+            pulse:SetAllPoints(card)
+            pulse:SetFrameLevel(card:GetFrameLevel() + 3)
+            pulse:EnableMouse(false)
+            pulse:Hide()
+            pulse._ring = EllesmereUI.MakeRoundedBorder(pulse, ac.r, ac.g, ac.b, 1, nil, nil, nil, 2)
+            local breathe = pulse:CreateAnimationGroup()
+            breathe:SetLooping("BOUNCE")
+            local fade = breathe:CreateAnimation("Alpha")
+            fade:SetFromAlpha(1)
+            fade:SetToAlpha(0.2)
+            fade:SetDuration(0.9)
+            fade:SetSmoothing("IN_OUT")
+            pulse:SetScript("OnShow", function() breathe:Play() end)
+            pulse:SetScript("OnHide", function() breathe:Stop() end)
+        end
+        function card:SetPulse(on)
+            if not pulse then return end
+            if on then
+                local live = spec.accent or EllesmereUI.ELLESMERE_GREEN
+                pulse._ring:SetColor(live.r, live.g, live.b, 1)
+            end
+            pulse:SetShown(on and true or false)
+        end
+
+        -- The title's resting alpha is its text color's (as BuildInlineRow's).
         card:SetScript("OnEnter", function()
             bg:SetColorTexture(0.119, 0.111, 0.104, 0.50)
             brd:SetColor(1, 1, 1, BRD_A + 0.10)
@@ -454,9 +525,26 @@ end
 -- Note row: a dim aside (inside a card when its module is disabled, under a
 -- row). opts.banner: the section banner look (row background, brighter text,
 -- up to two lines), for a note the player must read before the rows below.
+-- opts.warn: a warning, one centred line in the warning red (BuildLinkRow's),
+-- a size larger than the aside, for a note at the top of a page.
+-- opts.button: { text, onClick }, a styled button at the banner's right end
+-- (the label stops short of it): the Appearance look tabs' style banner and
+-- its Open Style. The button is as wide as its label needs, 122 at least.
+-- Banner only: opts.icon, a 16 px icon at the banner's left with the label
+-- after it (the info icon of a page's top notes); opts.color { r, g, b, a },
+-- the label's and the icon's color in place of white at 0.6 (the warning red
+-- for a banner that warns); opts.maxLines (2), the lines the label may wrap
+-- to, the banner 14 taller per line past two; opts.size, the label's font size
+-- in place of 12.
+-- text may be a function returning the (translated) line,
+-- read at build and again on every page refresh: a line that names live state
+-- (the Appearance look tabs' active theme). The search prebuild never calls it.
 function EllesmereUI.BuildNoteRow(parent, y, text, opts)
     local banner = opts and opts.banner
-    local ROW_H = banner and 40 or 34
+    local warn = opts and opts.warn
+    local button = banner and opts.button
+    local maxLines = banner and math.max(2, opts.maxLines or 2) or 1
+    local ROW_H = banner and (40 + (maxLines - 2) * 14) or 34
     -- The search prebuild only indexes rows: same y advance, no frames.
     if EllesmereUI._prebuilding then return y - ROW_H end
     local PP = EllesmereUI.PanelPP
@@ -465,17 +553,98 @@ function EllesmereUI.BuildNoteRow(parent, y, text, opts)
     PP.Point(row, "TOPLEFT", parent, "TOPLEFT", EllesmereUI.CONTENT_PAD, y)
     row._skipRowDivider = true
     if banner then EllesmereUI.RowBg(row, parent) end
-    local lbl = EllesmereUI.MakeFont(row, 12, nil, 1, 1, 1)
+    local lbl = EllesmereUI.MakeFont(row, (banner and opts.size) or (warn and 13 or 12), nil, 1, 1, 1)
+    local live = type(text) == "function"
+    local function Paint()
+        if live then lbl:SetText(text() or "") else lbl:SetText(EllesmereUI.L(text)) end
+    end
+    if live then EllesmereUI.RegisterWidgetRefresh(Paint) end
+    if warn then
+        lbl:SetTextColor(0.9, 0.3, 0.3)
+        lbl:SetPoint("CENTER", row, "CENTER", 0, 0)
+        Paint()
+        return y - ROW_H
+    end
     lbl:SetAlpha(banner and 0.6 or 0.45)
-    lbl:SetPoint("LEFT", row, "LEFT", 20, 0)
+    local textLeft = 20
     if banner then
-        lbl:SetPoint("RIGHT", row, "RIGHT", -20, 0)
+        local col = opts.color
+        if col then
+            lbl:SetTextColor(col.r, col.g, col.b)
+            lbl:SetAlpha(col.a or 0.6)
+        end
+        if opts.icon then
+            local ico = row:CreateTexture(nil, "ARTWORK")
+            PP.Size(ico, 16, 16)
+            PP.Point(ico, "LEFT", row, "LEFT", 20, 0)
+            PP.DisablePixelSnap(ico)
+            ico:SetTexture(opts.icon)
+            ico:SetVertexColor(col and col.r or 1, col and col.g or 1, col and col.b or 1, lbl:GetAlpha())
+            textLeft = 20 + 16 + 10
+        end
+    end
+    lbl:SetPoint("LEFT", row, "LEFT", textLeft, 0)
+    local rightPad = 20
+    if button then
+        local btn = CreateFrame("Button", nil, row)
+        PP.Size(btn, 122, 26)
+        btn:SetPoint("RIGHT", row, "RIGHT", -20, 0)
+        btn:SetFrameLevel(row:GetFrameLevel() + 2)
+        local _, _, btnLbl = EllesmereUI.MakeStyledButton(btn, button.text, 11, EllesmereUI.WB_COLOURS, button.onClick)
+        local bw = math.max(122, math.ceil(btnLbl:GetStringWidth() or 0) + 28)
+        if bw > 122 then PP.Size(btn, bw, 26) end
+        rightPad = 20 + bw + 18
+    end
+    if banner then
+        lbl:SetPoint("RIGHT", row, "RIGHT", -rightPad, 0)
         lbl:SetJustifyH("LEFT")
         lbl:SetWordWrap(true)
-        lbl:SetMaxLines(2)
+        lbl:SetMaxLines(maxLines)
     end
-    lbl:SetText(EllesmereUI.L(text))
+    Paint()
     return y - ROW_H
+end
+
+-- A text link in the accent: the text is the click (a hit rect a little past
+-- it), resting at 0.7 of the accent and full while hovered, and it follows a
+-- live accent change. opts: size (12), color ({ r, g, b } in place of the
+-- accent: the error red { 1, 0.3, 0.3 } for a delete), tip (a hover tooltip),
+-- onEnter / onLeave (run after its own). The caller places it; link.fs is its
+-- text. Returns nil during the search prebuild.
+function EllesmereUI.BuildAccentLink(parent, text, onClick, opts)
+    if EllesmereUI._prebuilding then return end
+    opts = opts or {}
+    local EG, col = EllesmereUI.ELLESMERE_GREEN, opts.color
+    local link = CreateFrame("Button", nil, parent)
+    link:SetFrameLevel(parent:GetFrameLevel() + 2)
+    local fs = EllesmereUI.MakeFont(link, opts.size or 12)
+    fs:SetText(EllesmereUI.L(text))
+    fs:SetPoint("CENTER")
+    link:SetSize(math.ceil(fs:GetStringWidth()) + 2, (opts.size or 12) + 4)
+    link:SetHitRectInsets(-3, -3, -4, -4)
+    link.fs = fs
+    local hot = false
+    local function Paint()
+        local a = hot and 1 or 0.7
+        if col then fs:SetTextColor(col[1], col[2], col[3], a) else fs:SetTextColor(EG.r, EG.g, EG.b, a) end
+    end
+    Paint()
+    link:SetScript("OnEnter", function(self)
+        hot = true; Paint()
+        if opts.tip then EllesmereUI.ShowWidgetTooltip(self, opts.tip) end
+        if opts.onEnter then opts.onEnter(self) end
+    end)
+    link:SetScript("OnLeave", function(self)
+        hot = false; Paint()
+        if opts.tip then EllesmereUI.HideWidgetTooltip() end
+        if opts.onLeave then opts.onLeave(self) end
+    end)
+    link:SetScript("OnClick", function(self)
+        if opts.tip then EllesmereUI.HideWidgetTooltip() end
+        onClick(self)
+    end)
+    EllesmereUI.RegisterWidgetRefresh(Paint)
+    return link
 end
 
 local MC_ARROW_DOWN = "Interface\\AddOns\\EllesmereUI\\media\\icons\\eui-arrow-down3.png"
@@ -488,7 +657,12 @@ local MC_CARD_GAP   = 14
 -- glyph(hdr, enabled) builds the left glyph, headerDD(hdr) -> dd or nil,
 -- searchDesc: what search indexes (and the header's section name carries) in
 -- place of tile.desc, for a card whose description is live (a count);
--- noSearch: the header is no search entry (a card that holds no settings).
+-- noSearch: the header is no search entry (a card that holds no settings);
+-- onDelete: a trash button left of the arrow that removes the whole card
+-- (the caller confirms), deleteTip its tooltip.
+-- links: in place of the trash, text links left of the arrow
+-- ({ text, onClick, tip, color } each, BuildAccentLink), the last nearest
+-- the arrow, with a divider between them.
 -- A disabled module's card is inert: dimmed header, tag and tooltip only.
 -- Sets tile._hdr and tile._descFS (the header and its description line)
 -- before tile.buildContent runs, for content that updates the header.
@@ -532,10 +706,10 @@ function EllesmereUI.BuildModuleCard(parent, y, W, tile, opts)
             searchName, nil, nil, true)
     end
 
-    local hbg = EllesmereUI.SolidTex(hdr, "BACKGROUND", 0, 0, 0, 0)
-    hbg:SetAllPoints()
+    -- The header hover fill sits on the card (built below), inside its corners.
+    local hbg
 
-    opts.glyph(hdr, enabled)
+    if not EllesmereUI._prebuilding then opts.glyph(hdr, enabled) end
 
     local title = EllesmereUI.MakeFont(hdr, 14, nil, 1, 1, 1, 0.9)
     PP.Point(title, "TOPLEFT", hdr, "TOPLEFT", 50, -12)
@@ -548,6 +722,13 @@ function EllesmereUI.BuildModuleCard(parent, y, W, tile, opts)
     desc:SetWordWrap(false)
     desc:SetText(L(tile.desc or ""))
     tile._hdr, tile._descFS = hdr, desc
+
+    -- The index pass reads the header entry and an open card's rows; the rest is chrome.
+    if EllesmereUI._prebuilding then
+        y = y - MC_HEADER_H
+        if expanded then y = tile.buildContent(parent, y - 8, W, tile) - 8 end
+        return y - MC_CARD_GAP
+    end
 
     if not enabled then
         title:SetAlpha(0.4)
@@ -567,7 +748,7 @@ function EllesmereUI.BuildModuleCard(parent, y, W, tile, opts)
     local dd = enabled and opts.headerDD and opts.headerDD(hdr)
 
     local strip
-    -- The title's resting alpha is its text colour's (MakeFont), so the hover
+    -- The title's resting alpha is its text color's (MakeFont), so the hover
     -- moves that alpha: a leave puts back exactly the look a new card has.
     local function ApplyHeaderHover()
         hbg:SetColorTexture(1, 1, 1, 0.05)
@@ -593,6 +774,50 @@ function EllesmereUI.BuildModuleCard(parent, y, W, tile, opts)
             opts.expanded[tile.key] = not opts.expanded[tile.key]
             EllesmereUI:RefreshPage(true)
         end)
+        -- The trash, in the manager tiles' look (Player Aura Bars' sidebar);
+        -- it keeps the header lit while the pointer is on it.
+        if opts.onDelete then
+            local del = CreateFrame("Button", nil, hdr)
+            PP.Size(del, 16, 16)
+            PP.Point(del, "RIGHT", chev, "LEFT", -10, 0)
+            del:SetFrameLevel(hdr:GetFrameLevel() + 2)
+            local delTex = del:CreateTexture(nil, "OVERLAY")
+            delTex:SetAllPoints()
+            EllesmereUI.SetDeleteIcon(delTex)
+            delTex:SetDesaturated(true)
+            delTex:SetVertexColor(0.75, 0.75, 0.75)
+            del:SetAlpha(0.5)
+            del:SetScript("OnEnter", function(self)
+                self:SetAlpha(0.9)
+                ApplyHeaderHover()
+                if opts.deleteTip then EllesmereUI.ShowWidgetTooltip(self, opts.deleteTip) end
+            end)
+            del:SetScript("OnLeave", function(self)
+                self:SetAlpha(0.5)
+                ClearHeaderHover()
+                EllesmereUI.HideWidgetTooltip()
+            end)
+            del:SetScript("OnClick", function()
+                EllesmereUI.HideWidgetTooltip()
+                opts.onDelete()
+            end)
+        elseif opts.links then
+            -- Right to left from the arrow; they keep the header lit too.
+            local prev, gap = chev, 12
+            for i = #opts.links, 1, -1 do
+                local spec = opts.links[i]
+                local link = EllesmereUI.BuildAccentLink(hdr, spec.text, spec.onClick,
+                    { tip = spec.tip, color = spec.color, onEnter = ApplyHeaderHover, onLeave = ClearHeaderHover })
+                PP.Point(link, "RIGHT", prev, "LEFT", -gap, 0)
+                prev, gap = link, 6
+                if i > 1 then
+                    local bar = EllesmereUI.MakeFont(hdr, 12, nil, 1, 1, 1, 0.25)
+                    bar:SetText("|")
+                    PP.Point(bar, "RIGHT", link, "LEFT", -6, 0)
+                    prev = bar
+                end
+            end
+        end
     else
         local tag = EllesmereUI.MakeFont(hdr, 11, nil, 1, 1, 1)
         tag:SetAlpha(0.3)
@@ -625,11 +850,14 @@ function EllesmereUI.BuildModuleCard(parent, y, W, tile, opts)
     bg:SetFrameLevel(parent:GetFrameLevel())
     PP.Size(bg, cardW, cardTop - y)
     PP.Point(bg, "TOPLEFT", hdr, "TOPLEFT", 0, 0)
-    local fill = EllesmereUI.SolidTex(bg, "BACKGROUND", 0.077, 0.068, 0.058, 0.5)
-    fill:SetAllPoints()
-    brd = EllesmereUI.MakeBorder(bg, 1, 1, 1, expanded and 0.16 or 0.12, PP)
+    brd = EllesmereUI.MakeRoundedCard(bg, expanded and 0.16 or 0.12)
+    hbg = bg:CreateTexture(nil, "BACKGROUND", nil, 1)
+    hbg:SetAllPoints(hdr)
+    hbg:SetColorTexture(0, 0, 0, 0)
+    brd:Clip(hbg)
 
     strip = bg:CreateTexture(nil, "ARTWORK")
+    brd:Clip(strip)
     strip:SetWidth(2)
     if enabled then
         strip:SetColorTexture(EG.r, EG.g, EG.b, 0.7)
@@ -654,7 +882,9 @@ end
 --  Manager-page parts (Buff Manager, Debuff Manager, Player Aura Bars)
 -------------------------------------------------------------------------------
 -- Sidebar tile. opts: width, fontPath, title, subtitle | subtitleFn, icon | iconFn
--- (the Fn forms re-read on every page widget refresh), posText, selected,
+-- (the Fn forms re-read on every page widget refresh) | iconApply(tex) (paints
+-- the icon itself, no crop), statusDot ({ r, g, b }: 8px dot, top right, left of
+-- the toggle pill when shown), posText, selected,
 -- enabled, showToggle, dimmed, inheritedTooltip,
 -- onSelect(), onToggle(newState), onDelete(), onEdit(), onContext(tile),
 -- height (66), textRight (-52), titleUnclamped, editSize (16), editTooltip,
@@ -692,9 +922,10 @@ function EllesmereUI.BuildManagerTile(parentFrame, y, opts)
 
     local textX = 12
     local titleY = -10
-    local textRight = opts.textRight or -52
+    -- A status dot beside the toggle pill pushes the text further in.
+    local textRight = opts.textRight or ((opts.showToggle and opts.statusDot) and -60 or -52)
 
-    if opts.icon or opts.iconFn then
+    if opts.icon or opts.iconFn or opts.iconApply then
         local ICON_SZ = 36
         local iconFrame = CreateFrame("Frame", nil, tile)
         iconFrame:SetSize(ICON_SZ, ICON_SZ)
@@ -702,8 +933,12 @@ function EllesmereUI.BuildManagerTile(parentFrame, y, opts)
         iconFrame:SetFrameLevel(tile:GetFrameLevel() + 1)
         local iconTex = iconFrame:CreateTexture(nil, "ARTWORK")
         iconTex:SetAllPoints()
-        iconTex:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-        iconTex:SetTexture(opts.iconFn and opts.iconFn() or opts.icon)
+        if opts.iconApply then
+            opts.iconApply(iconTex)
+        else
+            iconTex:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+            iconTex:SetTexture(opts.iconFn and opts.iconFn() or opts.icon)
+        end
         if opts.iconFn then
             EllesmereUI.RegisterWidgetRefresh(function() iconTex:SetTexture(opts.iconFn()) end)
         end
@@ -793,19 +1028,26 @@ function EllesmereUI.BuildManagerTile(parentFrame, y, opts)
         if opts.inheritedTooltip and toggleBtn.SetIgnoreParentAlpha then
             toggleBtn:SetIgnoreParentAlpha(true)
         end
-        local toggleBg = toggleBtn:CreateTexture(nil, "BACKGROUND")
-        toggleBg:SetAllPoints()
-        local toggleKnob = toggleBtn:CreateTexture(nil, "ARTWORK")
-        toggleKnob:SetSize(toggleH - 4, toggleH - 4)
-        if opts.enabled then
+        -- Pill and knob on a pixel layer, as the settings toggle draws them.
+        local on = opts.enabled and true or false
+        local L = EllesmereUI.MakePixelLayer(toggleBtn, EllesmereUI.TogglePillFit)
+        local toggleBg = L._frame:CreateTexture(nil, "BACKGROUND")
+        toggleBg:SetAllPoints(L._frame)
+        local toggleKnob = L._frame:CreateTexture(nil, "ARTWORK")
+        L.track, L.knob, L.pad = toggleBg, toggleKnob, 2
+        L.apply = function()
+            local pad = L.padPx
+            toggleKnob:ClearAllPoints()
+            toggleKnob:SetPoint("TOPLEFT", L._frame, "TOPLEFT", on and (L.wp - pad - L.d) or pad, -pad)
+        end
+        L:Fit()
+        if on then
             local acr, acg, acb = EllesmereUI.ResolveActiveAccent()
-            toggleBg:SetColorTexture(acr, acg, acb, 1)
-            toggleKnob:SetPoint("RIGHT", toggleBtn, "RIGHT", -2, 0)
-            toggleKnob:SetColorTexture(1, 1, 1, 1)
+            toggleBg:SetVertexColor(acr, acg, acb, 1)
+            toggleKnob:SetVertexColor(1, 1, 1, 1)
         else
-            toggleBg:SetColorTexture(0.25, 0.25, 0.25, 1)
-            toggleKnob:SetPoint("LEFT", toggleBtn, "LEFT", 2, 0)
-            toggleKnob:SetColorTexture(0.5, 0.5, 0.5, 1)
+            toggleBg:SetVertexColor(0.25, 0.25, 0.25, 1)
+            toggleKnob:SetVertexColor(0.5, 0.5, 0.5, 1)
         end
         toggleBtn:SetScript("OnClick", function()
             if opts.onToggle then opts.onToggle(not opts.enabled) end
@@ -865,6 +1107,15 @@ function EllesmereUI.BuildManagerTile(parentFrame, y, opts)
     sep:SetPoint("BOTTOMRIGHT", tile, "BOTTOMRIGHT", 0, 0)
     sep:SetColorTexture(1, 1, 1, 0.04)
 
+    if opts.statusDot then
+        local dot = tile:CreateTexture(nil, "ARTWORK")
+        PP.Size(dot, 8, 8)
+        -- Left of the toggle pill when the tile has one.
+        PP.Point(dot, "TOPRIGHT", tile, "TOPRIGHT", opts.showToggle and -46 or -12, -14)
+        dot:SetTexture("Interface\\Common\\CommonMaskCircle")
+        dot:SetVertexColor(opts.statusDot[1], opts.statusDot[2], opts.statusDot[3], 1)
+    end
+
     if opts.dimmed then tile:SetAlpha(0.55) end
 
     return TILE_H, tile
@@ -909,8 +1160,9 @@ function EllesmereUI.BuildActivationOverlay(outerRoot, opts)
     local btn = CreateFrame("Button", nil, ov)
     btn:SetSize(240, 28)
     btn:SetPoint("TOP", sub or body, "BOTTOM", 0, -22)
-    EllesmereUI.SolidTex(btn, "BACKGROUND", 0.10, 0.10, 0.11, 0.9):SetAllPoints(btn)
-    local brd = EllesmereUI.MakeBorder(btn, 1, 1, 1, 0.22)
+    local bg = EllesmereUI.SolidTex(btn, "BACKGROUND", 0.10, 0.10, 0.11, 0.9)
+    bg:SetAllPoints(btn)
+    local brd = EllesmereUI.MakeRoundedBorder(btn, 1, 1, 1, 0.22, bg)
     local lbl = EllesmereUI.MakeFont(btn, 12, nil, 1, 1, 1, 0.85)
     lbl:SetPoint("CENTER")
     lbl:SetText(opts.buttonLabel)
@@ -926,7 +1178,7 @@ function EllesmereUI.BuildPopupButton(parent, w, h, label, onClick)
     btn:SetSize(w, h)
     btn:SetFrameLevel(parent:GetFrameLevel() + 2)
     local bg = EllesmereUI.SolidTex(btn, "BACKGROUND", 0, 0, 0, 0.5); bg:SetAllPoints()
-    local brd = EllesmereUI.MakeBorder(btn, 1, 1, 1, 0.25)
+    local brd = EllesmereUI.MakeRoundedBorder(btn, 1, 1, 1, 0.25, bg)
     local lbl = EllesmereUI.MakeFont(btn, 12, nil, 1, 1, 1)
     lbl:SetAlpha(0.6)
     lbl:SetPoint("CENTER")
@@ -936,4 +1188,97 @@ function EllesmereUI.BuildPopupButton(parent, w, h, label, onClick)
     btn:SetScript("OnLeave", function() lbl:SetAlpha(0.6); brd:SetColor(1, 1, 1, 0.25) end)
     btn:SetScript("OnClick", onClick)
     return btn
+end
+
+-------------------------------------------------------------------------------
+--  Rested Indicator row
+--  The player frame's rest marker (ZZZ text, or Blizzard's animated rest
+--  icon), drawn by Unit Frames from settings that follow profiles
+--  (EllesmereUI.RestedGet / RestedSet, defined by Unit Frames; the
+--  account-wide keys while that module is off). Quality of Life's
+--  EXTRAS row and its mirror in the Unit Frames player EXTRAS are this one
+--  toggle and cog, so both pages show the same settings, whichever of the
+--  two modules is loaded.
+--  RestedIndicatorCfg()            -> a fresh toggle config for a DualRow slot
+--  BuildRestedIndicatorCog(region) -> its inline cog on that slot's region
+-------------------------------------------------------------------------------
+local function RestPlayerFrame() return _G["EllesmereUIUnitFrames_Player"] end
+local function RestUpdate()
+    local pf = RestPlayerFrame()
+    if pf and pf._restUpdate then pf._restUpdate() end
+end
+local function RestPlace()
+    local pf = RestPlayerFrame()
+    if pf and pf._restPlace then pf._restPlace() end
+end
+local function RestGet(key)
+    if EllesmereUI.RestedGet then return EllesmereUI.RestedGet(key) end
+    return EllesmereUIDB and EllesmereUIDB[key]
+end
+local function RestSet(key, v)
+    if EllesmereUI.RestedSet then
+        EllesmereUI.RestedSet(key, v)
+        return
+    end
+    if not EllesmereUIDB then EllesmereUIDB = {} end
+    EllesmereUIDB[key] = v
+end
+local function RestOff()
+    return RestGet("showRestedIndicator") ~= true
+end
+
+function EllesmereUI.RestedIndicatorCfg()
+    return { type="toggle", text="Rested Indicator",
+      getValue=function()
+        return RestGet("showRestedIndicator") == true
+      end,
+      setValue=function(v)
+        RestSet("showRestedIndicator", v)
+        RestUpdate()
+        EllesmereUI:RefreshPage()
+      end }
+end
+
+-- Anchor, Animated, Size, X / Y Offset; greyed while the indicator is off.
+function EllesmereUI.BuildRestedIndicatorCog(region)
+    return EllesmereUI.BuildInlineCog(region, {
+        title = "Rested Indicator",
+        rows = {
+            { type="dropdown", label="Anchor",
+              values={ health="Health Bar", portrait="Portrait" }, order={ "health", "portrait" },
+              tooltip="Falls back to the health bar without a portrait.",
+              get=function() return RestGet("restedIndicatorAnchor") or "health" end,
+              set=function(v)
+                  RestSet("restedIndicatorAnchor", v)
+                  RestPlace()
+              end },
+            { type="toggle", label="Animated",
+              get=function() return RestGet("restedIndicatorAnimated") == true end,
+              set=function(v)
+                  RestSet("restedIndicatorAnimated", v)
+                  RestUpdate()
+              end },
+            { type="slider", label="Size", min=12, max=64, step=1,
+              disabled=function() return RestGet("restedIndicatorAnimated") ~= true end,
+              disabledTooltip="Animated",
+              get=function() return RestGet("restedIndicatorAnimatedSize") or 24 end,
+              set=function(v)
+                  RestSet("restedIndicatorAnimatedSize", v)
+                  RestPlace()
+              end },
+            { type="slider", label="X Offset", min=-50, max=50, step=1,
+              get=function() return RestGet("restedIndicatorXOffset") or 0 end,
+              set=function(v)
+                  RestSet("restedIndicatorXOffset", v)
+                  RestPlace()
+              end },
+            { type="slider", label="Y Offset", min=-50, max=50, step=1,
+              get=function() return RestGet("restedIndicatorYOffset") or 0 end,
+              set=function(v)
+                  RestSet("restedIndicatorYOffset", v)
+                  RestPlace()
+              end },
+        },
+        gap = 9, disabled = RestOff, disabledTooltip = "Rested Indicator",
+    })
 end

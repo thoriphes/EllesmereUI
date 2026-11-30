@@ -7,12 +7,7 @@ local ADDON_NAME, ns = ...
 local LOCK_TEXTURE = "Interface\\LFGFrame\\UI-LFG-ICON-LOCK"
 
 -- External weak-keyed lookup table for frame state (prevents tainting Blizzard frames)
-local FFD = setmetatable({}, { __mode = "k" })
-local function GetFFD(frame)
-    local d = FFD[frame]
-    if not d then d = {}; FFD[frame] = d end
-    return d
-end
+local FFD, GetFFD = EllesmereUI.NewFrameData()
 
 -------------------------------------------------------------------------------
 --  Config / Theme Access
@@ -801,9 +796,10 @@ RefreshGreatVaultFrame = function(frame)
     -- bounds extend ~10px past its visible panel, so a border on the frame itself draws
     -- off the panel edge. At half opacity so it sits back against the vault scene.
     if ns.WSkin and ns.WSkin.AtlasBorder then
-        ns.WSkin.AtlasBorder(d.borderOverlay)
+        ns.WSkin.AtlasBorder(d.borderOverlay, frame)
         local ab = ns.WSkin.GetFFD and ns.WSkin.GetFFD(d.borderOverlay).atlasBorderFrame
-        if ab then ab:SetAlpha(0.65) end
+        local edge = ab and ns.WSkin.GetFFD(ab).windowDefaultEdge
+        if edge and edge:IsObjectType("Texture") then edge:SetAlpha(0.65) end
     end
 
     -- Hide Blizzard's border decorations

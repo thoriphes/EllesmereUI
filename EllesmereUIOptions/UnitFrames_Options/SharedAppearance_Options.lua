@@ -31,6 +31,13 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
     -------------------------------------------------------------------
     local sharedDisplayHeader
     sharedDisplayHeader, h = W:SectionHeader(parent, "DISPLAY", y); y = y - h
+    -- The Move in Unlock Mode button on the unit's first section: the selected
+    -- unit's own mover, which exists only for the EllesmereUI frame source (a
+    -- Blizzard or hidden frame has none), so the button explains itself otherwise.
+    EllesmereUI.BuildSectionUnlockJump(sharedDisplayHeader, {
+        key = function() return optState.selectedUnit end,
+        disabled = function() return ns.GetUnitFrameSource(optState.selectedUnit) ~= "eui" end,
+        disabledTooltip = "This option requires the EllesmereUI Frame Source." })
     y = EllesmereUI.BlizzStyle.Note(parent, y, "unitframes")
 
     -- Wire class theme subnav callbacks (per-unit context)
@@ -136,7 +143,7 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
         -- hence db.profile). Gates ns.ResolveUnitNickname: off = raw names, on =
         -- provider nicknames.
         { type="toggle", text="Show Nicknames",
-          tooltip="Show player nicknames from supported addons instead of character names on your main frames.",
+          tooltip="Uses nicknames from supported addons on your main frames.",
           getValue=function() return db.profile.showNicknames or false end,
           setValue=function(v)
               db.profile.showNicknames = v
@@ -149,13 +156,12 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
     -- UpdateFrameVisibility (reacts to the regen path); reuses CDM fade strings
     -- for consistency. Fade rows appear only for the EllesmereUI source.
     local _visSrcIsEui = ns.GetUnitFrameSource(optState.selectedUnit) == "eui"
-    if not EllesmereUI._prebuilding then
     AttachFrameSourceCog(visRow._leftRegion, optState.selectedUnit, {
         title = _visSrcIsEui and "Frame Source & Visibility" or "Frame Source",
         cogTooltip = _visSrcIsEui and "Frame Source & Visibility" or "Frame Source",
         extraRows = _visSrcIsEui and {
             { type = "toggle", label = "Show When Health Missing",
-              tooltip = "Shows the frame while this unit is below full health; while enabled, a frame hidden by its visibility setting can still be clicked.",
+              tooltip = "Shows the frame below full health. A hidden frame stays clickable.",
               disabled = function() return InCombatLockdown() end,
               disabledTooltip = "Change health visibility out of combat",
               get = function() return SVal("showWhenHealthMissing", false) == true end,
@@ -164,7 +170,6 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
                   if ns.UpdateFrameVisibility then ns.UpdateFrameVisibility() end
               end },
             { type = "toggle", label = "Fade Out of Combat",
-              tooltip = "Fades the entire frame (portrait, health and power bars, text) while out of combat.",
               get = function() return SVal("oocFadeEnabled", false) == true end,
               set = function(v)
                   SSet("oocFadeEnabled", v)
@@ -173,6 +178,7 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
             { type = "slider", label = "Out of Combat Alpha", min = 0, max = 100, step = 1,
               disabled = function() return not SVal("oocFadeEnabled", false) end,
               disabledTooltip = "Enable Fade Out of Combat first",
+              rawTooltip = true,
               get = function() return math.floor((SVal("oocAlpha", 0.5)) * 100 + 0.5) end,
               set = function(v)
                   SSet("oocAlpha", v / 100)
@@ -180,7 +186,6 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
               end },
         },
     })
-    end
 
     -- Non-EUI source: no EUI frame spawned, so nothing below applies. Keep the
     -- Visibility row (hosts the Frame Source cog + "Never Show" way back), grey
@@ -276,10 +281,11 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
                   UpdatePreview(); EllesmereUI:RefreshPage()
               end },
             { type="toggle", text="Dark Mode",
-              getValue=function() return db.profile.darkTheme end,
+              tooltip="This frame only. Appearance > Bars covers every frame.",
+              getValue=function() return ns.UF_DarkThemeOn(SDB()) end,
               setValue=function(v)
-                  db.profile.darkTheme = v
-                  ReloadAndUpdate(); UpdatePreview()
+                  SSet("darkTheme", v)
+                  UpdatePreview()
                   -- Dark Mode feeds the conditional-override condition.
                   EllesmereUI.Conditions_Recheck()
                   EllesmereUI:RefreshPage()
@@ -292,7 +298,7 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
             EllesmereUI.SpecOverrides_DarkCondEditActive)
     end
     -- Sync icon: Bar Texture (left region) -- pushes this unit's texture to frames
-    if not EllesmereUI._prebuilding then
+    do
         local rgn = barTexRow._leftRegion
         local function ApplyTexTo(keys)
             local src = UNIT_DB_MAP[optState.selectedUnit]()
@@ -304,26 +310,28 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
             end
             ReloadAndUpdate(); UpdatePreview(); EllesmereUI:RefreshPage()
         end
-        EllesmereUI.BuildSyncIcon({
-            region  = rgn,
-            tooltip = "Apply Bar Texture to all Frames",
-            onClick = function() ApplyTexTo(GROUP_UNIT_ORDER) end,
-            isSynced = function()
-                local g = db.profile.healthBarTexture or "none"
-                local srcTex = UNIT_DB_MAP[optState.selectedUnit]().healthBarTexture or g
-                for _, key in ipairs(GROUP_UNIT_ORDER) do
-                    if (UNIT_DB_MAP[key]().healthBarTexture or g) ~= srcTex then return false end
-                end
-                return true
-            end,
-            flashTargets = function() return { rgn } end,
-            multiApply = {
-                elementKeys   = GROUP_UNIT_ORDER,
-                elementLabels = SHORT_LABELS,
-                getCurrentKey = function() return optState.selectedUnit end,
-                onApply       = function(checkedKeys) ApplyTexTo(checkedKeys) end,
-            },
-        })
+        if not EllesmereUI._prebuilding then
+            EllesmereUI.BuildSyncIcon({
+                region  = rgn,
+                tooltip = "Apply Bar Texture to all Frames",
+                onClick = function() ApplyTexTo(GROUP_UNIT_ORDER) end,
+                isSynced = function()
+                    local g = db.profile.healthBarTexture or "none"
+                    local srcTex = UNIT_DB_MAP[optState.selectedUnit]().healthBarTexture or g
+                    for _, key in ipairs(GROUP_UNIT_ORDER) do
+                        if (UNIT_DB_MAP[key]().healthBarTexture or g) ~= srcTex then return false end
+                    end
+                    return true
+                end,
+                flashTargets = function() return { rgn } end,
+                multiApply = {
+                    elementKeys   = GROUP_UNIT_ORDER,
+                    elementLabels = SHORT_LABELS,
+                    getCurrentKey = function() return optState.selectedUnit end,
+                    onApply       = function(checkedKeys) ApplyTexTo(checkedKeys) end,
+                },
+            })
+        end
         -- Textured Background cog (same region, after the sync icon).
         EllesmereUI.BuildInlineCog(rgn, {
             title = "Texture Settings",
@@ -339,20 +347,7 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
           values=texValues, order=texOrder,
           getValue=function() return SGet("borderTexture") or "solid" end,
           setValue=function(v)
-              SSet("borderTexture", v)
-              SSet("borderTextureOffset", nil)
-              SSet("borderTextureOffsetY", nil)
-              SSet("borderTextureShiftX", nil)
-              SSet("borderTextureShiftY", nil)
-              local _bcol, _bbehind = EllesmereUI.GetBorderStyleSelectDefaults(v)
-              SSet("borderColor", _bcol)
-              SSet("borderAlpha", 1)
-              SSet("borderBehind", _bbehind)
-              local defSz = EllesmereUI.GetBorderDefaultSize("unitframes", v)
-              if defSz then SSet("borderSize", defSz) end
-              -- A style pick returns the frame to its legacy step; clear a set
-              -- exact size (false travels through mirror sync, nil would not).
-              if SGet("borderSizePx") then SDB().borderSizePx = false end
+              ns.UF_PickFrameBorderStyle(SDB(), v)
               ReloadAndUpdate()
               -- The Width / Height Offset row exists only under a textured style.
               EllesmereUI:RefreshPage(true)
@@ -388,9 +383,9 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
         end
     end
     -- Inline cog for border shift / layering (left region)
-    if not EllesmereUI._prebuilding then
+    do
         local rgn = sharedScaleBorderRow._leftRegion
-        local cogBtn = EllesmereUI.BuildInlineCog(rgn, { icon = EllesmereUI.DIRECTIONS_ICON,
+        local cogBtn = EllesmereUI.BuildInlineCog(rgn, {
             title = "Border Options",
             rows = {
                 { type = "slider", label = "Shift X", min = -10, max = 10, step = 1,
@@ -423,7 +418,6 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
                 -- The style's separator art along the health / power join
                 -- (ns.UpdatePowerSeam); only a style with seam art has one.
                 { type = "toggle", label = "Power Bar Seam",
-                  tooltip = "Draws the border style's seam art between the health bar and an attached power bar.",
                   disabled = function()
                       local pos = SVal("powerPosition", "below")
                       return not (EllesmereUI.GetBorderCompanion(SGet("borderTexture") or "solid", "sepH")
@@ -440,9 +434,39 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
             local tex = SGet("borderTexture") or "solid"
             if tex == "solid" or EllesmereUI.BlizzStyle.Get("unitframes") then cogBtn:Hide() else cogBtn:Show() end
         end
-        EllesmereUI.RegisterWidgetRefresh(UpdateCogVis)
-        UpdateCogVis()
+        if not EllesmereUI._prebuilding then
+            EllesmereUI.RegisterWidgetRefresh(UpdateCogVis)
+            UpdateCogVis()
+        end
     end
+    local function CopyBorderColorModes(dst, unit)
+        dst.borderClassColored = SGet("borderClassColored") == true
+        if unit == "player" or optState.selectedUnit == "player" then return end
+        local src = SDB()
+        for _, key in ipairs({ "borderRareColored", "borderEliteColored", "borderExcludeFriendly" }) do
+            dst[key] = src[key] == true
+        end
+        for _, key in ipairs({ "borderRareColor", "borderEliteColor" }) do
+            local c = src[key]
+            dst[key] = c and { r=c.r, g=c.g, b=c.b } or nil
+        end
+    end
+
+    local function BorderColorModesMatch(dst, unit)
+        if (dst.borderClassColored == true) ~= (SGet("borderClassColored") == true) then return false end
+        if unit == "player" or optState.selectedUnit == "player" then return true end
+        local src = SDB()
+        if (dst.borderRareColored == true) ~= (src.borderRareColored == true)
+            or (dst.borderEliteColored == true) ~= (src.borderEliteColored == true)
+            or (dst.borderExcludeFriendly == true) ~= (src.borderExcludeFriendly == true) then return false end
+        for _, key in ipairs({ "borderRareColor", "borderEliteColor" }) do
+            local r, g, b = ns.UF_ClassificationBorderRGB(src, key)
+            local dr, dg, db = ns.UF_ClassificationBorderRGB(dst, key)
+            if r ~= dr or g ~= dg or b ~= db then return false end
+        end
+        return true
+    end
+
     -- Sync icon: Border Style (left region - dropdown)
     if not EllesmereUI._prebuilding then
         local bsLeftRgn = sharedScaleBorderRow._leftRegion
@@ -468,6 +492,7 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
                         UNIT_DB_MAP[key]().borderTextureShiftY = sy
                         UNIT_DB_MAP[key]().borderBehind = bh
                         if bc then UNIT_DB_MAP[key]().borderColor = { r=bc.r, g=bc.g, b=bc.b } end
+                        CopyBorderColorModes(UNIT_DB_MAP[key](), key)
                         UNIT_DB_MAP[key]().borderAlpha = ba
                         UNIT_DB_MAP[key]().borderPowerSeam = ps
                     end
@@ -484,6 +509,7 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
                 local ps = SGet("borderPowerSeam") == true
                 for _, key in ipairs(GROUP_UNIT_ORDER) do
                     if (UNIT_DB_MAP[key]().borderTexture or "solid") ~= bt then return false end
+                    if not BorderColorModesMatch(UNIT_DB_MAP[key](), key) then return false end
                     if UNIT_DB_MAP[key]().borderTextureOffset ~= ox then return false end
                     if UNIT_DB_MAP[key]().borderTextureOffsetY ~= oy then return false end
                     if UNIT_DB_MAP[key]().borderTextureShiftX ~= sx then return false end
@@ -516,6 +542,7 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
                         UNIT_DB_MAP[key]().borderTextureShiftY = sy
                         UNIT_DB_MAP[key]().borderBehind = bh
                         if bc then UNIT_DB_MAP[key]().borderColor = { r=bc.r, g=bc.g, b=bc.b } end
+                        CopyBorderColorModes(UNIT_DB_MAP[key](), key)
                         UNIT_DB_MAP[key]().borderAlpha = ba
                         UNIT_DB_MAP[key]().borderPowerSeam = ps
                     end
@@ -527,6 +554,23 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
     -- Sync icon: Border (right region - border slider)
     if not EllesmereUI._prebuilding then
         local rgn = sharedScaleBorderRow._rightRegion
+        local function CopyBorderGradient(dst)
+            local src = SDB()
+            local r, g, b = ns.UF_BorderGradientRGB(src)
+            dst.borderGradientEnabled = src.borderGradientEnabled == true
+            dst.borderGradientDir = src.borderGradientDir or "HORIZONTAL"
+            dst.borderGradientColor = { r = r, g = g, b = b }
+            dst.borderGradientEndMode = src.borderGradientEndMode
+        end
+        local function BorderGradientMatches(dst)
+            local src = SDB()
+            if (dst.borderGradientEnabled == true) ~= (src.borderGradientEnabled == true)
+                or (dst.borderGradientDir or "HORIZONTAL") ~= (src.borderGradientDir or "HORIZONTAL")
+                or dst.borderGradientEndMode ~= src.borderGradientEndMode then return false end
+            local r, g, b = ns.UF_BorderGradientRGB(src)
+            local dr, dg, db = ns.UF_BorderGradientRGB(dst)
+            return r == dr and g == dg and b == db
+        end
         EllesmereUI.BuildSyncIcon({
             region  = rgn,
             tooltip = "Apply Border to all Frames",
@@ -566,6 +610,8 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
                             t.borderSizePx = v
                         end
                         if bc then UNIT_DB_MAP[key]().borderColor = { r=bc.r, g=bc.g, b=bc.b } end
+                        CopyBorderColorModes(UNIT_DB_MAP[key](), key)
+                        CopyBorderGradient(UNIT_DB_MAP[key]())
                         if ba then UNIT_DB_MAP[key]().borderAlpha = ba end
                         UNIT_DB_MAP[key]().borderTexture = bt
                         UNIT_DB_MAP[key]().borderTextureOffset = ox
@@ -587,6 +633,8 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
                 for _, key in ipairs(GROUP_UNIT_ORDER) do
                     if (UNIT_DB_MAP[key]().borderSize or 1) ~= bs then return false end
                     if (UNIT_DB_MAP[key]().borderTexture or "solid") ~= bt then return false end
+                    if not BorderColorModesMatch(UNIT_DB_MAP[key](), key) then return false end
+                    if not BorderGradientMatches(UNIT_DB_MAP[key]()) then return false end
                     if EllesmereUI.BorderPx(UNIT_DB_MAP[key]().borderSizePx, bs, bt) ~= bpx then return false end
                     if (UNIT_DB_MAP[key]().cornerRadius or 0) ~= cr then return false end
                     if (UNIT_DB_MAP[key]().cornerMask or 15) ~= (cm or 15) then return false end
@@ -633,6 +681,8 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
                             t.borderSizePx = v
                         end
                         if bc then UNIT_DB_MAP[key]().borderColor = { r=bc.r, g=bc.g, b=bc.b } end
+                        CopyBorderColorModes(UNIT_DB_MAP[key](), key)
+                        CopyBorderGradient(UNIT_DB_MAP[key]())
                         if ba then UNIT_DB_MAP[key]().borderAlpha = ba end
                         UNIT_DB_MAP[key]().borderTexture = bt
                         UNIT_DB_MAP[key]().borderTextureOffset = ox
@@ -647,52 +697,259 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
             },
         })
     end
-    -- Inline Border color swatch; Highlight lives on "Hover Borders" below
-    -- (same highlightColor var).
-    if not EllesmereUI._prebuilding then
-        local leftRgn = sharedScaleBorderRow._rightRegion
-        local ctrl = leftRgn._control
-        local PP = EllesmereUI.PP
+    -- Inline Border color swatches (Custom | Class Colored); Highlight lives on
+    -- "Hover Borders" below (same highlightColor var).
+    do
+        local rgn = sharedScaleBorderRow._rightRegion
+        local unit = optState.selectedUnit
+        local eliteRare = (unit == "target" or unit == "focus")
 
-        -- Border color (with alpha)
-        local borderSwatch, updateBorderSwatch = EllesmereUI.BuildColorSwatch(
-            leftRgn, sharedScaleBorderRow:GetFrameLevel() + 3,
-            function()
-                local c = SGet("borderColor") or { r = 0, g = 0, b = 0 }
-                return c.r, c.g, c.b, SVal("borderAlpha", 1)
-            end,
-            function(r, g, b, a)
-                UNIT_DB_MAP[optState.selectedUnit]().borderColor = { r=r, g=g, b=b }
-                UNIT_DB_MAP[optState.selectedUnit]().borderAlpha = a
-                ReloadAndUpdate()
-            end,
-            true, 20)
-        PP.Point(borderSwatch, "RIGHT", ctrl, "LEFT", -8, 0)
-        leftRgn._lastInline = borderSwatch  -- the Corner Radius cog chains left of the swatch
+        local gradientUnit = ns.UF_BorderGradientUnit(unit)
+        local function GradientAvailable()
+            return ns.UF_BorderGradientPainter(UNIT_DB_MAP[unit]())
+        end
+        local gradientStyleTip = EllesmereUI.BORDER_GRADIENT_STYLES_TIP
         -- Corner Radius (EllesmereUI_RoundedCorners.lua): an inline cog on the
-        -- border size control.
-        if not EllesmereUI._prebuilding then
-            EllesmereUI.BuildInlineCog(sharedScaleBorderRow._rightRegion, {
-                title = "Corner Radius", tip = "Corner Radius",
-                disabled = function() return not EllesmereUI.RoundedStyleOK(SGet("borderTexture")) end,
-                disabledTooltip = "This option requires the Solid, Glow or Shadow border style.",
-                rows = EllesmereUI.RoundedJoinRow(EllesmereUI.RoundedCornerRows({
-                    { type = "slider", label = "Corner Radius", min = 0, max = EllesmereUI.ROUNDED_MAX_RADIUS, step = 1,
-                      get = function() return SVal("cornerRadius", 0) end,
-                      set = function(v) SSet("cornerRadius", v) end },
-                }, function() return SGet("cornerMask") end, function(v) SSet("cornerMask", v) end),
-                    "Join Power Bar", "Rounds a detached power bar right above or below the frame as one shape with it.",
-                    function() return SGet("cornerJoinPower") end, function(v) SSet("cornerJoinPower", v) end,
-                    function() local pos = SGet("powerPosition") or "below"; return pos == "detached_top" or pos == "detached_bottom" end,
-                    "Detached Power Bar"),
+        -- border size control. Target and Focus add their Elite / Rare border
+        -- colors to it (Border Settings), which apply to every border style.
+        -- The border gradient is the gradient swatch left of the color swatches.
+        local ROUNDED_TIP = "This option requires the Solid, Glow or Shadow border style."
+        local function NotRounded() return not EllesmereUI.RoundedStyleOK(SGet("borderTexture")) end
+        local rows = EllesmereUI.RoundedJoinRow(EllesmereUI.RoundedCornerRows({
+            { type = "slider", label = "Corner Radius", min = 0, max = EllesmereUI.ROUNDED_MAX_RADIUS, step = 1,
+              get = function() return SVal("cornerRadius", 0) end,
+              set = function(v) SSet("cornerRadius", v) end },
+        }, function() return SGet("cornerMask") end, function(v) SSet("cornerMask", v) end),
+            "Join Power Bar", "Rounds a detached power bar right above or below the frame as one shape with it.",
+            function() return SGet("cornerJoinPower") end, function(v) SSet("cornerJoinPower", v) end,
+            function() local pos = SGet("powerPosition") or "below"; return pos == "detached_top" or pos == "detached_bottom" end,
+            "Detached Power Bar")
+        if eliteRare then
+            -- The corner rows grey out on their own here, so the overrides stay
+            -- reachable under a textured style.
+            for _, row in ipairs(rows) do
+                local own, ownTip = row.disabled, row.disabledTooltip
+                row.disabled = function() return NotRounded() or (own ~= nil and own()) end
+                row.disabledTooltip = function() if NotRounded() then return ROUNDED_TIP end return ownTip end
+            end
+        end
+        if eliteRare then
+            local GetSettings = UNIT_DB_MAP[unit]
+            local function SetOverride(key, value)
+                GetSettings()[key] = value
+                ReloadAndUpdate()
+            end
+            local function OverrideSwatch(label, enabledKey, colorKey)
+                local function Enabled() return GetSettings()[enabledKey] == true end
+                local function ColorOverride(r, g, b)
+                    local dr, dg, db = ns.UF_ClassificationBorderRGB(nil, colorKey)
+                    local function Channel(v) return math.floor(v * 255 + 0.5) end
+                    -- Match the picker's hex representation when restoring the default.
+                    if Channel(r) == Channel(dr) and Channel(g) == Channel(dg) and Channel(b) == Channel(db) then
+                        return nil
+                    end
+                    return { r=r, g=g, b=b }
+                end
+                return {
+                    tooltip = label,
+                    getValue = function() return ns.UF_ClassificationBorderRGB(GetSettings(), colorKey) end,
+                    setValue = function(r, g, b)
+                        if Enabled() then SetOverride(colorKey, ColorOverride(r, g, b)) end
+                    end,
+                    bindPicker = function()
+                        local profile, settings = db.profile, GetSettings()
+                        local oldColor = settings[colorKey]
+                        local lastColor
+                        return function(r, g, b)
+                            if optState.selectedUnit ~= unit or db.profile ~= profile
+                                or GetSettings() ~= settings or not settings[enabledKey] then return false end
+                            lastColor = ColorOverride(r, g, b)
+                            settings[colorKey] = lastColor
+                            ReloadAndUpdate()
+                        end, function()
+                            if profile[unit] ~= settings or settings[colorKey] ~= lastColor then return false end
+                            settings[colorKey] = oldColor
+                            if db.profile ~= profile then return false end
+                            ReloadAndUpdate()
+                        end
+                    end,
+                    onClick = function(self)
+                        if Enabled() and self._eabOrigClick then self._eabOrigClick(self) end
+                    end,
+                    refreshAlpha = function() return Enabled() and 1 or 0.3 end,
+                }
+            end
+            rows[#rows + 1] = { type = "reordercheck", label = "Color Overrides", ddWidth = 170, hint = "Target Types",
+                items = {
+                    { key = "borderEliteColored", label = "Elite", fixed = true },
+                    { key = "borderRareColored", label = "Rare", fixed = true },
+                },
+                get = function(key) return GetSettings()[key] == true end,
+                set = function(key, v)
+                    local snap = EllesmereUI._SOAttribution(rgn)
+                    SetOverride(key, v)
+                    EllesmereUI._settingsChanged = true
+                    EllesmereUI._NotifySettingWrite(rgn, snap)
+                end }
+            rows[#rows + 1] = { type = "multiswatch", label = "Elite/Rare Colors",
+                swatches = {
+                    OverrideSwatch("Elite", "borderEliteColored", "borderEliteColor"),
+                    OverrideSwatch("Rare", "borderRareColored", "borderRareColor"),
+                } }
+            rows[#rows + 1] = { type = "toggle", label = "Exclude Friendly Targets",
+                tooltip = "Friendly elites and rares keep their normal border color.",
+                get = function() return GetSettings().borderExcludeFriendly == true end,
+                set = function(v) SetOverride("borderExcludeFriendly", v) end }
+        end
+        local title = eliteRare and "Border Settings" or "Corner Radius"
+        EllesmereUI.BuildInlineCog(rgn, {
+            title = title,
+            tip = title,
+            disabled = (not eliteRare) and NotRounded or nil,
+            disabledTooltip = (not eliteRare) and ROUNDED_TIP or nil,
+            rows = rows,
+        })
+
+        -- Border color (with alpha) | Class Colored, left of the cog. The two
+        -- swatches pick the mode: a click on the dimmed one switches to it.
+        local function IsClassColored()
+            return SVal("borderClassColored", false)
+        end
+        local function SetColorMode(enabled)
+            local snap = EllesmereUI._SOAttribution(rgn)
+            SSet("borderClassColored", enabled)
+            EllesmereUI._settingsChanged = true
+            EllesmereUI._NotifySettingWrite(rgn, snap)
+            EllesmereUI:RefreshPage()
+        end
+        local function WriteCustomColor(settings, r, g, b, a)
+            local color = ns.UF_WriteBorderColor(settings, "border", r, g, b, a)
+            ReloadAndUpdate()
+            return color
+        end
+        local swatches = {
+            { tooltip = "Custom Color", hasAlpha = true,
+              getValue = function()
+                  local c = SGet("borderColor")
+                  return c and c.r or 0, c and c.g or 0, c and c.b or 0, SVal("borderAlpha", 1)
+              end,
+              setValue = function(r, g, b, a)
+                  WriteCustomColor(SDB(), r, g, b, a)
+              end,
+              bindPicker = function()
+                  local profile, settings = db.profile, SDB()
+                  local oldColor, oldAlpha = settings.borderColor, settings.borderAlpha
+                  local lastColor, lastAlpha
+                  return function(r, g, b, a)
+                      if optState.selectedUnit ~= unit or SDB() ~= settings or db.profile ~= profile then return false end
+                      lastColor, lastAlpha = WriteCustomColor(settings, r, g, b, a), a
+                  end, function()
+                      if profile[unit] ~= settings or settings.borderColor ~= lastColor
+                          or settings.borderAlpha ~= lastAlpha then return false end
+                      settings.borderColor, settings.borderAlpha = oldColor, oldAlpha
+                      if db.profile ~= profile then return false end
+                      ReloadAndUpdate()
+                  end
+              end,
+              onClick = function(self)
+                  if IsClassColored() then
+                      SetColorMode(false)
+                  elseif self._eabOrigClick then
+                      self._eabOrigClick(self)
+                  end
+              end,
+              refreshAlpha = function() return IsClassColored() and 0.3 or 1 end },
+            { tooltip = "Class Colored. Uses reaction colors for NPCs.", hasAlpha = false,
+              getValue = function() return ns.UF_BorderColorSample(optState.selectedUnit) end,
+              setValue = function() end,
+              onClick = function()
+                  if not IsClassColored() then SetColorMode(true) end
+              end,
+              refreshAlpha = function() return IsClassColored() and 1 or 0.3 end },
+        }
+        if gradientUnit then
+            -- The gradient swatch: the border runs from its Custom or Class color
+            -- to the end color. Its writes are for the unit and profile this page
+            -- was built for (a picker can outlive the page).
+            local profile, settings = db.profile, SDB()
+            local function Live()
+                return optState.selectedUnit == unit and db.profile == profile and SDB() == settings
+                    and GradientAvailable() ~= nil
+            end
+            local function Repaint()
+                if db.profile == profile then ReloadAndUpdate() end
+            end
+            table.insert(swatches, 1, {
+                tooltip = unit == "player" and "Gradient"
+                    or "Gradient. Active Elite/Rare overrides use their own end color.",
+                disabled = function() return not GradientAvailable() end,
+                disabledTooltip = gradientStyleTip, rawTooltip = true,
+                getValue = function() return ns.UF_BorderGradientRGB(UNIT_DB_MAP[unit]()) end,
+                setValue = function(r, g, b)
+                    if not Live() then return end
+                    settings.borderGradientColor = { r=r, g=g, b=b }
+                    ReloadAndUpdate()
+                end,
+                gradientPicker = {
+                    enabled = function() return UNIT_DB_MAP[unit]().borderGradientEnabled == true end,
+                    setEnabled = function(v)
+                        if not Live() then return end
+                        SSet("borderGradientEnabled", v and true or false)
+                    end,
+                    dir = function()
+                        return UNIT_DB_MAP[unit]().borderGradientDir == "VERTICAL" and "VERTICAL" or "HORIZONTAL"
+                    end,
+                    setDir = function(v)
+                        if not Live() then return end
+                        SSet("borderGradientDir", v)
+                    end,
+                    start = function()
+                        if IsClassColored() then return ns.UF_BorderColorSample(optState.selectedUnit) end
+                        local c = SGet("borderColor")
+                        return c and c.r or 0, c and c.g or 0, c and c.b or 0
+                    end,
+                    setStart = function(r, g, b)
+                        if not Live() then return end
+                        settings.borderColor = { r=r, g=g, b=b }
+                        local wasClass = settings.borderClassColored
+                        if wasClass then SSet("borderClassColored", false) else ReloadAndUpdate() end
+                        if wasClass then EllesmereUI:RefreshPage() end
+                    end,
+                    startCustom = function()
+                        local c = SGet("borderColor")
+                        return c and c.r or 0, c and c.g or 0, c and c.b or 0
+                    end,
+                    -- Start's Class chip: the Class Colored swatch's mode.
+                    startModes = {
+                        { id = "class", label = "Class",
+                          on = function() return IsClassColored() and true or false end,
+                          set = function()
+                              if not Live() then return end
+                              SSet("borderClassColored", true)
+                          end,
+                          color = function() return ns.UF_BorderColorSample(unit) end,
+                          follows = "Follows each unit's class or reaction color" },
+                    },
+                    -- End's chip: the end color follows each unit's class
+                    -- (borderGradientEndMode; an active Elite / Rare override
+                    -- stays the end color). Writes for this page's unit only.
+                    endModes = EllesmereUI.GradientEndModes(function() return UNIT_DB_MAP[unit]() end,
+                        "borderGradientEndMode", Repaint, { "class" },
+                        function() if Live() then return settings end end),
+                    startNote = function()
+                        if IsClassColored() then return "Class Colored. Picking a color switches the border to Custom Color." end
+                    end,
+                    snapshot = function()
+                        return EllesmereUI.KeySnapshot(settings, Repaint, "borderGradientEnabled", "borderGradientDir",
+                            "borderGradientColor", "borderGradientEndMode", "borderColor", "borderClassColored")
+                    end,
+                },
             })
         end
-        borderSwatch:SetScript("OnEnter", function()
-            EllesmereUI.ShowWidgetTooltip(borderSwatch, "Border")
-        end)
-        borderSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-
-        EllesmereUI.RegisterWidgetRefresh(function() updateBorderSwatch() end)
+        EllesmereUI.BuildInlineSwatches(rgn, swatches, {
+            disabled = function() return EllesmereUI.BlizzStyle.Get("unitframes") end,
+            disabledTooltip = function() return EllesmereUI.BlizzStyle.Label("unitframes") end,
+        })
     end
 
     -- Row 4: Show Tooltip For (checkbox-dropdown) | Frame Strata. "Show Tooltip
@@ -703,12 +960,10 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
     local tipStrataRow
     tipStrataRow, h = W:DualRow(parent, y,
         { type="dropdown", text="Show Tooltip For",
-          tooltip="Choose which tooltips appear on hover. Affects all unit frames, including boss frames.",
           values={ ["_placeholder"]="..." }, order={ "_placeholder" },
           getValue=function() return "_placeholder" end,
           setValue=function() end },
         { type="dropdown", text="Frame Strata",
-          tooltip="Controls the order that overlapping elements display in. Set higher to show above other elements.",
           values = ufStrataValues, order = ufStrataOrder,
           getValue=function() return SGet("frameStrata") or db.profile.frameStrata or "MEDIUM" end,
           setValue=function(v) SSet("frameStrata", v) end });  y = y - h
@@ -718,18 +973,14 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
         local rgn = tipStrataRow._leftRegion
         if rgn._control then rgn._control:Hide() end
         local tipItems = {
-            { key = "unit",  label = "Unit Frame",
-              tooltip = "Show the unit's tooltip when hovering the frame itself." },
-            { key = "auras", label = "Main Frames Auras",
-              tooltip = "Show aura tooltips when hovering buff and debuff icons on all unit frames except boss frames." },
-            { key = "bossauras", label = "Boss Frames Auras",
-              tooltip = "Show aura tooltips when hovering buff and debuff icons on boss frames." },
+            { key = "unit",  label = "Unit Frame" },
+            { key = "auras", label = "Main Frames Auras" },
+            { key = "bossauras", label = "Boss Frames Auras" },
         }
         -- Both aura items view the same per-unit showAuraTooltips key the runtime
         -- reads per element; they differ only in which units the setter fans to.
         local ALL_UNITS  = { "player", "target", "focus", "targettarget", "focustarget", "pet", "boss" }
         local MAIN_UNITS = { "player", "target", "focus", "targettarget", "focustarget", "pet" }
-        local PP = EllesmereUI.PP
         local cbDD, cbDDRefresh = EllesmereUI.BuildVisOptsCBDropdown(
             rgn, 210, rgn:GetFrameLevel() + 2,
             tipItems,
@@ -757,14 +1008,14 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
                 end
                 ReloadAndUpdate()
             end)
-        PP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
+        EllesmereUI.PanelPP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
         rgn._control = cbDD
         rgn._lastInline = nil
         EllesmereUI.RegisterWidgetRefresh(cbDDRefresh)
     end
 
     -- Cog on Frame Strata: custom bar stratas for detached power/text bar
-    if not EllesmereUI._prebuilding then
+    do
         local strataRgn = tipStrataRow
         if strataRgn and strataRgn._rightRegion then strataRgn = strataRgn._rightRegion end
         local barStrataValues = EllesmereUI.FRAME_STRATA_LABELS
@@ -776,9 +1027,13 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
                   get=function() return db.profile.enableCustomBarStratas or false end,
                   set=function(v) db.profile.enableCustomBarStratas = v; ReloadAndUpdate() end },
                 { type="dropdown", label="Detached Power Bar", values=barStrataValues, order=barStrataOrder,
+                  disabled=function() return not db.profile.enableCustomBarStratas end,
+                  disabledTooltip="This option requires Custom Bar Stratas.",
                   get=function() return db.profile.detachedPowerStrata or "HIGH" end,
                   set=function(v) db.profile.detachedPowerStrata = v; ReloadAndUpdate() end },
                 { type="dropdown", label="Detached Text Bar", values=barStrataValues, order=barStrataOrder,
+                  disabled=function() return not db.profile.enableCustomBarStratas end,
+                  disabledTooltip="This option requires Custom Bar Stratas.",
                   get=function() return db.profile.detachedTextBarStrata or "DIALOG" end,
                   set=function(v) db.profile.detachedTextBarStrata = v; ReloadAndUpdate() end },
             },
@@ -828,7 +1083,7 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
     local decRow
     decRow, h = W:DualRow(parent, y,
         { type="toggle", text="Show Decimal on Health Text",
-          tooltip="Show one decimal place on health text: health values like 240.5k and health percent like 77.3%. Power text is unaffected. Off by default.",
+          tooltip="Adds one decimal, like 240.5k and 77.3%. Health text only.",
           getValue=function() return db.profile.showDecimalOnText end,
           setValue=function(v)
               db.profile.showDecimalOnText = v
@@ -863,7 +1118,7 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
 
     -- Inline cog: extra decimal options. "Show 2 for Boss" (default on) gives boss
     -- frames a second decimal. Greyed out while the master decimal toggle is off.
-    if not EllesmereUI._prebuilding then
+    do
         EllesmereUI.BuildInlineCog(decRow._leftRegion, {
             disabled = function() return not db.profile.showDecimalOnText end,
             disabledTooltip = "Show Decimal on Health Text",
@@ -906,7 +1161,7 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
             hbItems[#hbItems + 1] = {
                 key = "playerThreat",
                 label = "Player Threat (Non-Tank)",
-                tooltip = "Adds a Shadow border to your player frame when you pull or hold threat as a non-tank. Only active in dungeons, raids and delves.",
+                tooltip = "Only active in dungeons, raids and delves.",
             }
         end
         local UpdateHBSwatchVis  -- forward declare; assigned after swatches
@@ -930,7 +1185,7 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
                 end
                 if UpdateHBSwatchVis then UpdateHBSwatchVis() end
             end)
-        PP.Point(cbDD, "RIGHT", rightRgn, "RIGHT", -20, 0)
+        EllesmereUI.PanelPP.Point(cbDD, "RIGHT", rightRgn, "RIGHT", -20, 0)
         rightRgn._control = cbDD
         rightRgn._lastInline = nil
 
@@ -950,7 +1205,7 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
                     d.highlightAlpha = a
                 end
                 ReloadAndUpdate()
-            end, true, 20)
+            end, true, EllesmereUI.INLINE_SWATCH_SIZE)
         hlSwatch:SetPoint("RIGHT", rightRgn._lastInline or rightRgn._control, "LEFT", -8, 0)
         rightRgn._lastInline = hlSwatch
         hlSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(hlSwatch, "Highlight") end)
@@ -968,7 +1223,7 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
                 function(r, g, b)
                     db.profile.playerThreatHasAggroColor = { r=r, g=g, b=b }
                     if ns.UpdatePlayerThreatBorder then ns.UpdatePlayerThreatBorder() end
-                end, false, 20)
+                end, false, EllesmereUI.INLINE_SWATCH_SIZE)
             hasSwatch:SetPoint("RIGHT", rightRgn._lastInline, "LEFT", -8, 0)
             rightRgn._lastInline = hasSwatch
             hasSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(hasSwatch, "Has Aggro") end)
@@ -984,7 +1239,7 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
                 function(r, g, b)
                     db.profile.playerThreatNearAggroColor = { r=r, g=g, b=b }
                     if ns.UpdatePlayerThreatBorder then ns.UpdatePlayerThreatBorder() end
-                end, false, 20)
+                end, false, EllesmereUI.INLINE_SWATCH_SIZE)
             nearSwatch:SetPoint("RIGHT", rightRgn._lastInline, "LEFT", -8, 0)
             rightRgn._lastInline = nearSwatch
             nearSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(nearSwatch, "Close to Aggro") end)
@@ -1029,7 +1284,7 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
         local pctRow
         pctRow, h = W:DualRow(parent, y,
             { type="toggle", text="Show Threat % on Target",
-              tooltip="Shows your threat percentage on the target frame while you are in combat with it. The cog adds the focus frame.",
+              tooltip="The cog adds the focus frame.",
               disabled=function() return noFrames() and not db.profile.threatPctEnabled end,
               disabledTooltip=NO_FRAMES,
               getValue=function() return db.profile.threatPctEnabled end,
@@ -1043,7 +1298,7 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
               disabled=pctOff, disabledTooltip=pctOffTip,
               getValue=function() return db.profile.threatPctPosition end,
               setValue=function(v) PctSet("threatPctPosition", v) end });  y = y - h
-        if not EllesmereUI._prebuilding then
+        do
             EllesmereUI.BuildInlineCog(pctRow._leftRegion, {
                 title = "Threat % Units",
                 disabled = pctOff,
@@ -1060,7 +1315,6 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
                 disabledTooltip = pctOffTip,
                 rows = {
                     { type="toggle", label="Color by Threat",
-                      tooltip="Colors the number by threat status. Off shows it in white.",
                       get=function() return db.profile.threatPctColorByThreat end,
                       set=function(v) PctSet("threatPctColorByThreat", v) end },
                     PctSlider("threatPctSize", "Size", 6, 20),
@@ -1071,12 +1325,12 @@ function ns.UFO_BuildDisplaySection(parent, y, ctx)
         end
     end
 
-    -- Blizzard Style, target frame: the coloured strip behind the name,
-    -- or an uncoloured header matching the player frame.
+    -- Blizzard Style, target frame: the colored strip behind the name,
+    -- or an uncolored header matching the player frame.
     if optState.selectedUnit == "target" and EllesmereUI.BlizzStyle.Active("unitframes") == "blizzard" then
         _, h = W:DualRow(parent, y,
             { type="toggle", text="Blizz Colored Target Header",
-              tooltip="Colors the strip behind the target's name by its reaction.",
+              tooltip="Colors the strip behind the name by reaction.",
               getValue=function() return UNIT_DB_MAP.target().blizzColoredHeader ~= false end,
               setValue=function(v)
                   if v then
@@ -1238,10 +1492,10 @@ function ns.UFO_BuildPortraitSection(parent, y, ctx)
         })
     end
     -- Portrait settings; the separator is offered only for attached portraits.
-    if not EllesmereUI._prebuilding then
+    do
         local rows = {
             { type="toggle", label="Custom Non-Player Portrait",
-              tooltip="Pick what NPCs show in Class art instead of their 2D portrait.",
+              tooltip="What NPCs show in Class art instead of their 2D portrait.",
               get=function() return SVal("portraitNonPlayerOn", false) end,
               set=function(v)
                   SSet("portraitNonPlayerOn", v or nil)
@@ -1250,7 +1504,7 @@ function ns.UFO_BuildPortraitSection(parent, y, ctx)
         }
         if SVal("portraitStyle", "attached") == "attached" then
             rows[#rows + 1] = { type="toggle", label="Vertical Border Separator",
-                tooltip="Draws the selected border style between the attached portrait and the bars.",
+                tooltip="Draws the border between the portrait and the bars.",
                 disabled=function()
                     return SVal("borderSize", 1) <= 0
                         or not EllesmereUI.GetBorderCompanion(SGet("borderTexture") or "solid", "sepV")
@@ -1259,6 +1513,38 @@ function ns.UFO_BuildPortraitSection(parent, y, ctx)
                 rawTooltip=true,
                 get=function() return SVal("portraitSeparator", false) end,
                 set=function(v) SSet("portraitSeparator", v or nil) end,
+            }
+        end
+        if SVal("portraitStyle", "attached") == "detached" then
+            rows[#rows + 1] = { type="toggle", label="Clickable Portrait",
+                tooltip="Clicks and hovers on the portrait act on the frame.",
+                get=function() return SVal("detachedPortraitClickable", false) end,
+                set=function(v) SSet("detachedPortraitClickable", v or nil) end,
+            }
+            rows[#rows + 1] = { type="colorpicker", label="Background Color", hasAlpha=true,
+                disabled=function() return SVal("detachedPortraitShape", "portrait") == "none" end,
+                disabledTooltip="This option requires a Shape other than None.",
+                rawTooltip=true,
+                get=function()
+                    local c = SGet("detachedPortraitBgColor")
+                    if c then return c.r, c.g, c.b, c.a or 1 end
+                    return 0.1, 0.1, 0.1, 1
+                end,
+                set=function(r, g, b, a)
+                    SSet("detachedPortraitBgColor", { r=r, g=g, b=b, a=a or 1 })
+                    UpdatePreview()
+                end,
+            }
+            -- A 3D model draws over the shape's border; on, it sits inside the
+            -- border and under it (ns.UF_PortraitShapeModel).
+            rows[#rows + 1] = { type="toggle", label="3D Portrait Below Border",
+                disabled=function()
+                    return SVal("portraitMode", "2d") ~= "3d" or SVal("detachedPortraitShape", "portrait") == "none"
+                end,
+                disabledTooltip="This option requires the 3D Art Style and a Shape other than None.",
+                rawTooltip=true,
+                get=function() return SVal("portrait3dBelowBorder", false) end,
+                set=function(v) SSet("portrait3dBelowBorder", v or nil); UpdatePreview() end,
             }
         end
         EllesmereUI.BuildInlineCog(sharedPortraitModeRow._leftRegion, {
@@ -1413,37 +1699,39 @@ function ns.UFO_BuildPortraitSection(parent, y, ctx)
           getValue=function() return SVal("portraitSide", "left") end,
           setValue=function(v) SSet("portraitSide", v); UpdatePreview() end });  y = y - h
     -- Sync icons: Portrait Size (left) and Portrait Side (right)
-    if not EllesmereUI._prebuilding then
+    do
         local rgn = sharedSizePosRow._leftRegion
-        EllesmereUI.BuildSyncIcon({
-            region  = rgn,
-            tooltip = "Apply Portrait Size to all Frames",
-            onClick = function()
-                local v = UNIT_DB_MAP[optState.selectedUnit]().portraitSize or 0
-                for _, key in ipairs(GROUP_UNIT_ORDER) do
-                    if key ~= optState.selectedUnit then UNIT_DB_MAP[key]().portraitSize = v end
-                end
-                ReloadAndUpdate(); EllesmereUI:RefreshPage()
-            end,
-            isSynced = function()
-                local v = UNIT_DB_MAP[optState.selectedUnit]().portraitSize or 0
-                for _, key in ipairs(GROUP_UNIT_ORDER) do
-                    if (UNIT_DB_MAP[key]().portraitSize or 0) ~= v then return false end
-                end
-                return true
-            end,
-            flashTargets = function() return { rgn } end,
-            multiApply = {
-                elementKeys   = GROUP_UNIT_ORDER,
-                elementLabels = SHORT_LABELS,
-                getCurrentKey = function() return optState.selectedUnit end,
-                onApply       = function(checkedKeys)
+        if not EllesmereUI._prebuilding then
+            EllesmereUI.BuildSyncIcon({
+                region  = rgn,
+                tooltip = "Apply Portrait Size to all Frames",
+                onClick = function()
                     local v = UNIT_DB_MAP[optState.selectedUnit]().portraitSize or 0
-                    for _, key in ipairs(checkedKeys) do UNIT_DB_MAP[key]().portraitSize = v end
+                    for _, key in ipairs(GROUP_UNIT_ORDER) do
+                        if key ~= optState.selectedUnit then UNIT_DB_MAP[key]().portraitSize = v end
+                    end
                     ReloadAndUpdate(); EllesmereUI:RefreshPage()
                 end,
-            },
-        })
+                isSynced = function()
+                    local v = UNIT_DB_MAP[optState.selectedUnit]().portraitSize or 0
+                    for _, key in ipairs(GROUP_UNIT_ORDER) do
+                        if (UNIT_DB_MAP[key]().portraitSize or 0) ~= v then return false end
+                    end
+                    return true
+                end,
+                flashTargets = function() return { rgn } end,
+                multiApply = {
+                    elementKeys   = GROUP_UNIT_ORDER,
+                    elementLabels = SHORT_LABELS,
+                    getCurrentKey = function() return optState.selectedUnit end,
+                    onApply       = function(checkedKeys)
+                        local v = UNIT_DB_MAP[optState.selectedUnit]().portraitSize or 0
+                        for _, key in ipairs(checkedKeys) do UNIT_DB_MAP[key]().portraitSize = v end
+                        ReloadAndUpdate(); EllesmereUI:RefreshPage()
+                    end,
+                },
+            })
+        end
         -- Zoom cog on Size slider
         local _, zoomShow
         _, zoomShow = EllesmereUI.BuildInlineCog(rgn, {
@@ -1470,7 +1758,7 @@ function ns.UFO_BuildPortraitSection(parent, y, ctx)
                   set=function(v) SSet("portraitClassZoom", v); UpdatePreview() end },
                 -- The stock styles keep their full art.
                 { type="toggle", label="Mirror Portrait",
-                  tooltip="Mirrors playable-race portraits in 2D and 3D. Always flips class art horizontally.",
+                  tooltip="Flips 2D and 3D race portraits. Class art always flips.",
                   disabled=function()
                       return EllesmereUI.BlizzStyle.Get("unitframes")
                   end,
@@ -1533,10 +1821,9 @@ function ns.UFO_BuildPortraitSection(parent, y, ctx)
     end
     sharedDetSizeRow = sharedSizePosRow
     -- Cog on Position for X/Y offsets
-    if not EllesmereUI._prebuilding then
+    do
         local posRgn = sharedSizePosRow._rightRegion
         EllesmereUI.BuildInlineCog(posRgn, {
-            icon = EllesmereUI.DIRECTIONS_ICON,
             disabled = function() return SVal("portraitStyle", "attached") ~= "detached" end,
             disabledTooltip = "This option requires Portrait Mode to be set to Detached.",
             title = "Portrait Position Offsets",
@@ -1555,6 +1842,74 @@ function ns.UFO_BuildPortraitSection(parent, y, ctx)
     -- Row 3: Shape + Shape Border (swatch + cog). HIDDEN unless Portrait Mode is
     -- Detached; the mode dropdown's setValue forces the rebuild on any change.
     if SVal("portraitStyle", "attached") == "detached" then
+    -- The Shape Border's Gradient (the parent's gradient swatch, first in the
+    -- list): from the border color (its Start; a pick there is the custom
+    -- color) to its own color across the ring art.
+    local function SBRepaint() ReloadAndUpdate(); UpdatePreview() end
+    local shapeBorderGradient = {
+        tooltip = "Gradient", hasAlpha = false,
+        getValue = function()
+            local c = SGet("detachedPortraitBorderGradientColor")
+            if c then return c.r, c.g, c.b, 1 end
+            return 0.20, 0.20, 0.80, 1
+        end,
+        setValue = function(r, g, b)
+            SDB().detachedPortraitBorderGradientColor = { r = r, g = g, b = b }
+            SBRepaint()
+        end,
+        gradientPicker = EllesmereUI.GradientPickerKeys(SDB, "detachedPortraitBorderGradientEnabled",
+            "detachedPortraitBorderGradientDir", SBRepaint, {
+            start = function()
+                if SVal("detachedPortraitClassColor", true) then
+                    -- The palette's class color, as the ring draws it.
+                    local _, ct = UnitClass("player")
+                    local cc = ct and EllesmereUI.GetClassColor(ct)
+                    if cc then return cc.r, cc.g, cc.b, 1 end
+                    return 1, 1, 1, 1
+                end
+                local c = SGet("detachedPortraitBorderColor") or { r = 0, g = 0, b = 0 }
+                return c.r, c.g, c.b, 1
+            end,
+            setStart = function(r, g, b)
+                local t = SDB()
+                local wasClass = SVal("detachedPortraitClassColor", true)
+                t.detachedPortraitBorderColor = { r = r, g = g, b = b }
+                t.detachedPortraitClassColor = false
+                SBRepaint()
+                if wasClass then EllesmereUI:RefreshPage() end
+            end,
+            startCustom = function()
+                local c = SGet("detachedPortraitBorderColor") or { r = 0, g = 0, b = 0 }
+                return c.r, c.g, c.b, 1
+            end,
+            -- Start's Class chip: the Class Colored swatch's mode.
+            startModes = {
+                { id = "class", label = "Class",
+                  on = function() return SVal("detachedPortraitClassColor", true) and true or false end,
+                  set = function() SSet("detachedPortraitClassColor", true); SBRepaint() end,
+                  color = function()
+                      local _, ct = UnitClass("player")
+                      local cc = ct and EllesmereUI.GetClassColor(ct)
+                      if cc then return cc.r, cc.g, cc.b end
+                      return 1, 1, 1
+                  end,
+                  follows = "Follows each unit's class or reaction color" },
+            },
+            -- End's chip: the end color follows each unit's class
+            -- (detachedPortraitBorderGradientEndMode).
+            endModes = EllesmereUI.GradientEndModes(SDB, "detachedPortraitBorderGradientEndMode", SBRepaint, { "class" }),
+            startNote = function()
+                if SVal("detachedPortraitClassColor", true) then
+                    return "Each unit's class or reaction color (yours shown here). Picking a color switches to the custom border color."
+                end
+            end,
+            snapshot = function()
+                return EllesmereUI.KeySnapshot(SDB(), SBRepaint, "detachedPortraitBorderGradientEnabled",
+                    "detachedPortraitBorderGradientDir", "detachedPortraitBorderGradientColor",
+                    "detachedPortraitBorderGradientEndMode", "detachedPortraitBorderColor", "detachedPortraitClassColor")
+            end,
+        }),
+    }
     local sharedShapeBorderRow
     sharedShapeBorderRow, h = W:DualRow(parent, y,
         { type="dropdown", text="Shape", values=detPortraitShapeValues, order=detPortraitShapeOrder,
@@ -1566,6 +1921,7 @@ function ns.UFO_BuildPortraitSection(parent, y, ctx)
           end },
         { type="multiSwatch", text="Shape Border",
           swatches = {
+            shapeBorderGradient,
             { tooltip = "Custom Color",
               hasAlpha = false,
               getValue = function()
@@ -1610,7 +1966,7 @@ function ns.UFO_BuildPortraitSection(parent, y, ctx)
               end },
           } });  y = y - h
     -- Cog on Shape Border for border settings
-    if not EllesmereUI._prebuilding then
+    do
         local borderRgn = sharedShapeBorderRow._rightRegion
         local borderCog = {
             disabled = function() return SVal("portraitStyle", "attached") ~= "detached" end,
@@ -1624,9 +1980,9 @@ function ns.UFO_BuildPortraitSection(parent, y, ctx)
                   get=function() return SVal("detachedPortraitBorderOpacity", 100) end,
                   set=function(v) SSet("detachedPortraitBorderOpacity", v); UpdatePreview() end },
                 { type="toggle", label="Unit Color in Dark Mode",
-                  tooltip="Keeps the unit's class or reaction color on the ring in Dark Mode instead of your own class color.",
+                  tooltip="Keeps class or reaction color on the ring in Dark Mode.",
                   disabled=function()
-                      return not (SVal("detachedPortraitClassColor", true) and db.profile.darkTheme)
+                      return not (SVal("detachedPortraitClassColor", true) and ns.UF_DarkThemeOn(SDB()))
                   end,
                   disabledTooltip="This option requires the Class Colored Shape Border and Dark Mode.",
                   rawTooltip=true,
@@ -1645,14 +2001,13 @@ function ns.UFO_BuildPortraitSection(parent, y, ctx)
                   order={ "none", "border", "pixels", "pixels-textured", "pixels-shadow", "pixels-textured-shadow", "thin-border" },
                   -- "Pixels Textured Ring Shadow" needs more than the 130px default.
                   ddWidth=190,
-                  tooltip="Adds a second ring around a round portrait; Match Frame Border follows your frame border style.",
+                  tooltip="Match Frame Border follows your frame border style.",
                   disabled=function() return not ns.UF_ROUND_SHAPES[SVal("detachedPortraitShape", "portrait")] end,
                   disabledTooltip="This option requires a Circle or Pixels Circle Shape.",
                   rawTooltip=true,
                   get=function() return SVal("detachedPortraitOuterRing", "none") end,
                   set=function(v) SSet("detachedPortraitOuterRing", v); UpdatePreview() end },
                 { type="slider", label="Outer Ring Size", min=100, max=140, step=1,
-                  tooltip="Size of the outer ring relative to the portrait.",
                   disabled=function()
                       return not ns.UF_ROUND_SHAPES[SVal("detachedPortraitShape", "portrait")]
                           or SVal("detachedPortraitOuterRing", "none") == "none"
@@ -1668,7 +2023,6 @@ function ns.UFO_BuildPortraitSection(parent, y, ctx)
                   set=function(v) SSet("detachedPortraitOuterRingScale", v); UpdatePreview() end },
                 -- The 3D model draws over the shadow texture, so 2D and class art only.
                 { type="toggle", label="Inner Shadow",
-                  tooltip="Adds a soft shadow inside a round portrait.",
                   disabled=function()
                       return not ns.UF_ROUND_SHAPES[SVal("detachedPortraitShape", "portrait")]
                           or SVal("portraitMode", "2d") == "3d"
@@ -1725,7 +2079,19 @@ function ns.UFO_BuildPortraitSection(parent, y, ctx)
         local SB_EXTRAS = {
             detachedPortraitUnitColorDark = false, detachedPortraitOuterRing = "none",
             detachedPortraitOuterRingScale = 118, detachedPortraitInnerShadow = false,
+            detachedPortraitBorderGradientEnabled = false, detachedPortraitBorderGradientDir = "HORIZONTAL",
+            -- Unset (the picked end color) compares as false; a copy keeps it unset.
+            detachedPortraitBorderGradientEndMode = false,
         }
+        -- The Gradient's end color travels as a copy and compares by component.
+        local function CopySBGradColor(src, d)
+            local gc = src.detachedPortraitBorderGradientColor
+            d.detachedPortraitBorderGradientColor = gc and { r = gc.r, g = gc.g, b = gc.b } or nil
+        end
+        local function SBGradColorEq(a, b)
+            if a == nil or b == nil then return a == b end
+            return a.r == b.r and a.g == b.g and a.b == b.b
+        end
         EllesmereUI.BuildSyncIcon({
             region  = rgn,
             tooltip = "Apply Shape Border to all Frames",
@@ -1744,6 +2110,7 @@ function ns.UFO_BuildPortraitSection(parent, y, ctx)
                         d.detachedPortraitBorderSize = bs
                         d.detachedPortraitClassColor = cc
                         for k in pairs(SB_EXTRAS) do d[k] = src[k] end
+                        CopySBGradColor(src, d)
                     end
                 end
                 ReloadAndUpdate(); EllesmereUI:RefreshPage()
@@ -1764,6 +2131,9 @@ function ns.UFO_BuildPortraitSection(parent, y, ctx)
                         if sv == nil then sv = def end
                         if dv == nil then dv = def end
                         if sv ~= dv then return false end
+                    end
+                    if not SBGradColorEq(src.detachedPortraitBorderGradientColor, d.detachedPortraitBorderGradientColor) then
+                        return false
                     end
                 end
                 return true
@@ -1787,6 +2157,7 @@ function ns.UFO_BuildPortraitSection(parent, y, ctx)
                         d.detachedPortraitBorderSize = bs
                         d.detachedPortraitClassColor = cc
                         for k in pairs(SB_EXTRAS) do d[k] = src[k] end
+                        CopySBGradColor(src, d)
                     end
                     ReloadAndUpdate(); EllesmereUI:RefreshPage()
                 end,
@@ -1815,19 +2186,16 @@ function ns.UFO_BuildPortraitSection(parent, y, ctx)
         dragonRow, h = W:DualRow(parent, y,
             EllesmereUI.BlizzStyle.Gate("unitframes", { type="toggle",
               text=playerDragon and "Enable Player Frame Dragon" or "Enable Elite Enemy Dragon",
-              tooltip=playerDragon and "Curls Blizzard's gold dragon around the portrait."
-                  or "Curls a gold dragon around the portrait of elite and boss enemies, and a silver one around rares.",
               getValue=function() return DVal("on") end,
               setValue=function(v)
                   DSet("detachedPortraitWinglessDragon", v)
                   EllesmereUI:RefreshPage()
               end }),
             EllesmereUI.BlizzStyle.Gate("unitframes", { type="slider", text="Dragon Size", min=50, max=200, step=1,
-              tooltip="Size of the dragon, as a percent of its fit around the portrait.",
               disabled=dragonOff, disabledTooltip=dragonName,
               getValue=function() return DVal("scale") end,
               setValue=function(v) DSet("detachedPortraitWinglessDragonScale", v) end }));  y = y - h
-        if not EllesmereUI._prebuilding then
+        do
             local rows = {
                 { type="slider", label="X Offset", min=-100, max=100, step=1,
                   get=function() return DVal("x") end,
@@ -1836,28 +2204,23 @@ function ns.UFO_BuildPortraitSection(parent, y, ctx)
                   get=function() return DVal("y") end,
                   set=function(v) DSet("detachedPortraitWinglessDragonY", v) end },
                 { type="toggle", label="Flip Dragon",
-                  tooltip="Turns the dragon to face the other way around the portrait.",
                   get=function() return DVal("flip") end,
                   set=function(v) DSet("detachedPortraitWinglessDragonFlip", v) end },
                 { type="toggle", label="Use Class Color",
-                  tooltip=playerDragon and "Tints the dragon with your class color instead of gold."
-                      or "Tints the dragon with your class color instead of gold or silver.",
                   get=function() return DVal("classColor") end,
                   set=function(v) DSet("detachedPortraitWinglessDragonClassColor", v) end },
                 { type="dropdown", label="Dragon Strata",
                   values=ns._ufDragonStrataValues, order=ns._ufDragonStrataOrder,
-                  tooltip="Match Frame draws the dragon with the portrait. A higher strata draws it over the rest of the frame, border included.",
+                  tooltip="Match Frame layers it with the portrait; higher draws over the border.",
                   get=function() return DVal("strata") end,
                   set=function(v) DSet("detachedPortraitWinglessDragonStrata", v) end },
                 { type="slider", label="Dragon Frame Level", min=1, max=30, step=1,
-                  tooltip="Raises the dragon within its strata. Higher values draw it over more of the frame.",
                   get=function() return DVal("level") end,
                   set=function(v) DSet("detachedPortraitWinglessDragonLevel", v) end },
             }
             -- The enemy dragon keeps the Elite/Rare Indicator's instance rule.
             if not playerDragon then
                 rows[#rows + 1] = { type="toggle", label="Show in Instances",
-                  tooltip="Also show the dragon in dungeons and raids, where most enemies are elite.",
                   get=function() return DVal("instances") end,
                   set=function(v) DSet("detachedPortraitWinglessDragonInstances", v) end }
             end
@@ -1997,7 +2360,7 @@ function ns.UFO_BuildTextBarSection(parent, y, ctx)
                 UNIT_DB_MAP[optState.selectedUnit]().btbBgColor = { r=r, g=g, b=b }
                 UNIT_DB_MAP[optState.selectedUnit]().btbBgOpacity = a
                 ReloadAndUpdate(); UpdatePreview()
-            end, true, 20)
+            end, true, EllesmereUI.INLINE_SWATCH_SIZE)
         sw:SetPoint("RIGHT", btbRgn._lastInline or btbRgn._control, "LEFT", -12, 0)
         btbRgn._lastInline = sw
         -- Disabled state for swatch when text bar is off
@@ -2021,10 +2384,9 @@ function ns.UFO_BuildTextBarSection(parent, y, ctx)
         sw:HookScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
     end
     -- Cog on Position for X/Y offsets
-    if not EllesmereUI._prebuilding then
+    do
         local posRgn = sharedBtbToggleRow._rightRegion
         EllesmereUI.BuildInlineCog(posRgn, {
-            icon = EllesmereUI.DIRECTIONS_ICON,
             disabled = function() local pos = SVal("btbPosition", "bottom"); return not SVal("bottomTextBar", false) or (pos ~= "detached_top" and pos ~= "detached_bottom") end,
             disabledTooltip = function() return not SVal("bottomTextBar", false) and "Text Bar" or "This option requires a detached position to be active." end,
             title = "Detached Position Offsets",
@@ -2135,109 +2497,66 @@ function ns.UFO_BuildTextBarSection(parent, y, ctx)
         })
     end
 
+    -- Custom on each slot opens the text slots' format popup; its format is
+    -- the slot's own, so it is never cleared from the other slots. A selection
+    -- keeps the page, so all three menus follow it.
+    local function RefreshBtbMenus()
+        local t, c = sharedBtbTextRow, sharedBtbCenterRow
+        ns.UFO_RefreshMenus(t and t._leftRegion, t and t._rightRegion, c and c._leftRegion)
+    end
+    local function SetBtbLeft(v)
+        SSet("btbLeftContent", v)
+        if ns.UF_IsUniqueContent(v) then
+            if SGet("btbRightContent") == v then SSet("btbRightContent", "none") end
+            if SGet("btbCenterContent") == v then SSet("btbCenterContent", "none") end
+        end
+        ReloadAndUpdate(); UpdatePreview(); RefreshBtbMenus()
+    end
+    local function SetBtbRight(v)
+        SSet("btbRightContent", v)
+        if ns.UF_IsUniqueContent(v) then
+            if SGet("btbLeftContent") == v then SSet("btbLeftContent", "none") end
+            if SGet("btbCenterContent") == v then SSet("btbCenterContent", "none") end
+        end
+        ReloadAndUpdate(); UpdatePreview(); RefreshBtbMenus()
+    end
+    local function SetBtbCenter(v)
+        SSet("btbCenterContent", v)
+        if v ~= "none" then
+            SSet("btbLeftContent", "none")
+            SSet("btbRightContent", "none")
+        end
+        ReloadAndUpdate(); UpdatePreview(); RefreshBtbMenus()
+    end
+    local function BtbValues(prefix, setValue)
+        return ns.UFO_CustomTextValues(btbTextValues,
+            function() return SVal(prefix .. "Content", "none") end,
+            function()
+                ns.UFO_EditCustomText(prefix, ctx.SDB(), optState.selectedUnit, function() setValue("custom") end)
+            end)
+    end
+
     -- Row 3: Left Text + Right Text
     sharedBtbTextRow, h = W:DualRow(parent, y,
-        { type="dropdown", text="Left Text", values=btbTextValues, order=btbTextOrder,
+        { type="dropdown", text="Left Text", values=BtbValues("btbLeft", SetBtbLeft), order=btbTextOrder,
           disabled=function() return not SVal("bottomTextBar", false) end,
           disabledTooltip="Text Bar",
           getValue=function() return SVal("btbLeftContent", "none") end,
-          setValue=function(v)
-              SSet("btbLeftContent", v)
-              if v ~= "none" then
-                  if SGet("btbRightContent") == v then SSet("btbRightContent", "none") end
-                  if SGet("btbCenterContent") == v then SSet("btbCenterContent", "none") end
-              end
-              ReloadAndUpdate(); UpdatePreview()
-          end },
-        { type="dropdown", text="Right Text", values=btbTextValues, order=btbTextOrder,
+          setValue=SetBtbLeft },
+        { type="dropdown", text="Right Text", values=BtbValues("btbRight", SetBtbRight), order=btbTextOrder,
           disabled=function() return not SVal("bottomTextBar", false) end,
           disabledTooltip="Text Bar",
           getValue=function() return SVal("btbRightContent", "none") end,
-          setValue=function(v)
-              SSet("btbRightContent", v)
-              if v ~= "none" then
-                  if SGet("btbLeftContent") == v then SSet("btbLeftContent", "none") end
-                  if SGet("btbCenterContent") == v then SSet("btbCenterContent", "none") end
-              end
-              ReloadAndUpdate(); UpdatePreview()
-          end });  y = y - h
-    -- Inline color swatches on BTB Left Text: Custom + Class (CDM Border Size
-    -- pattern). Power Color stays in the cog; the three modes are mutually exclusive.
+          setValue=SetBtbRight });  y = y - h
     if not EllesmereUI._prebuilding then
-        local btbLRgn = sharedBtbTextRow._leftRegion
-        local function blOff() return SVal("btbLeftContent", "none") == "none" or not SVal("bottomTextBar", false) end
-        local blClassSwatch, blUpdateClassSwatch = EllesmereUI.BuildColorSwatch(
-            btbLRgn, btbLRgn:GetFrameLevel() + 5,
-            function()
-                local _, classFile = UnitClass("player")
-                local cc = classFile and (CUSTOM_CLASS_COLORS or RAID_CLASS_COLORS)[classFile]
-                if cc then return cc.r, cc.g, cc.b end
-                return 1, 1, 1
-            end,
-            function() end, nil, 20)
-        PP.Point(blClassSwatch, "RIGHT", btbLRgn._lastInline or btbLRgn._control, "LEFT", -8, 0)
-        blClassSwatch:SetScript("OnClick", function()
-            if blOff() then return end
-            SSet("btbLeftClassColor", true); SSet("btbLeftPowerColor", false)
-            UpdatePreview(); EllesmereUI:RefreshPage()
-        end)
-        blClassSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(blClassSwatch, "Class Colored") end)
-        blClassSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-        local blSwGet = function()
-            return SVal("btbLeftColorR", 1), SVal("btbLeftColorG", 1), SVal("btbLeftColorB", 1)
-        end
-        local blSwSet = function(r, g, b)
-            SSet("btbLeftColorR", r); SSet("btbLeftColorG", g); SSet("btbLeftColorB", b)
-            UpdatePreview()
-        end
-        local blSwatch, blUpdateSwatch = EllesmereUI.BuildColorSwatch(btbLRgn, btbLRgn:GetFrameLevel() + 5, blSwGet, blSwSet, nil, 20)
-        PP.Point(blSwatch, "RIGHT", blClassSwatch, "LEFT", -8, 0)
-        btbLRgn._lastInline = blSwatch
-        local blOrigClick = blSwatch:GetScript("OnClick")
-        blSwatch:SetScript("OnClick", function(self, ...)
-            if blOff() then return end
-            if SVal("btbLeftClassColor", false) or SVal("btbLeftPowerColor", false) then
-                SSet("btbLeftClassColor", false); SSet("btbLeftPowerColor", false)
-                UpdatePreview(); EllesmereUI:RefreshPage(); return
-            end
-            if blOrigClick then blOrigClick(self, ...) end
-        end)
-        blSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(blSwatch, "Custom Colored") end)
-        blSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-        -- Power Color swatch: shows the player's current power color; click to
-        -- select power-colored mode. Same per-unit power resolution as the power
-        -- bar text (white fallback when the power token can't resolve).
-        local blPowerSwatch, blUpdatePowerSwatch = EllesmereUI.BuildColorSwatch(
-            btbLRgn, btbLRgn:GetFrameLevel() + 5,
-            function()
-                local _, pToken = UnitPowerType("player")
-                local info = EllesmereUI.GetPowerColor(pToken or "MANA")
-                if info then return info.r, info.g, info.b end
-                return 1, 1, 1
-            end,
-            function() end, nil, 20)
-        PP.Point(blPowerSwatch, "RIGHT", blSwatch, "LEFT", -8, 0)
-        btbLRgn._lastInline = blPowerSwatch
-        blPowerSwatch:SetScript("OnClick", function()
-            if blOff() then return end
-            SSet("btbLeftPowerColor", true); SSet("btbLeftClassColor", false)
-            UpdatePreview(); EllesmereUI:RefreshPage()
-        end)
-        blPowerSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(blPowerSwatch, "Power Colored") end)
-        blPowerSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-        local function UpdateBlSwatches()
-            local off = blOff()
-            local isClass = SVal("btbLeftClassColor", false)
-            local isPower = SVal("btbLeftPowerColor", false)
-            blSwatch:SetAlpha((isClass or isPower or off) and 0.3 or 1)
-            blClassSwatch:SetAlpha((isClass and not off) and 1 or 0.3)
-            blPowerSwatch:SetAlpha((isPower and not off) and 1 or 0.3)
-        end
-        RegisterWidgetRefresh(function() blUpdateSwatch(); blUpdateClassSwatch(); blUpdatePowerSwatch(); UpdateBlSwatches() end)
-        UpdateBlSwatches()
+        local apply = function() ReloadAndUpdate(); UpdatePreview() end
+        ns.UFO_AddCustomFormatAccessor(sharedBtbTextRow._leftRegion, "BTB Left Text", "btbLeft",
+            SVal("btbLeftContent", "none"), ctx.SDB, apply)
+        ns.UFO_AddCustomFormatAccessor(sharedBtbTextRow._rightRegion, "BTB Right Text", "btbRight",
+            SVal("btbRightContent", "none"), ctx.SDB, apply)
     end
     -- Cogwheel on BTB Left Text
-    if not EllesmereUI._prebuilding then
+    do
         local btbLRgn = sharedBtbTextRow._leftRegion
         EllesmereUI.BuildInlineCog(btbLRgn, {
             disabled = function() return not SVal("bottomTextBar", false) or SVal("btbLeftContent", "none") == "none" end,
@@ -2274,7 +2593,7 @@ function ns.UFO_BuildTextBarSection(parent, y, ctx)
                     { tooltip = "Class Colored", hasAlpha = false,
                       getValue = function()
                           local _, ct = UnitClass("player")
-                          local cc = ct and (CUSTOM_CLASS_COLORS or RAID_CLASS_COLORS)[ct]
+                          local cc = ct and EllesmereUI.GetClassColor(ct)
                           if cc then return cc.r, cc.g, cc.b end
                           return 1, 1, 1
                       end,
@@ -2294,83 +2613,83 @@ function ns.UFO_BuildTextBarSection(parent, y, ctx)
                                 }),
         })
     end
-    -- Inline color swatches on BTB Right Text: Custom + Class (Power Color stays in
-    -- the cog; the three modes are mutually exclusive).
+    -- Inline color swatches on BTB Left Text: Custom + Class (CDM Border Size
+    -- pattern). Power Color stays in the cog; the three modes are mutually exclusive.
     if not EllesmereUI._prebuilding then
-        local btbRRgn = sharedBtbTextRow._rightRegion
-        local function brOff() return SVal("btbRightContent", "none") == "none" or not SVal("bottomTextBar", false) end
-        local brClassSwatch, brUpdateClassSwatch = EllesmereUI.BuildColorSwatch(
-            btbRRgn, btbRRgn:GetFrameLevel() + 5,
+        local btbLRgn = sharedBtbTextRow._leftRegion
+        local function blOff() return SVal("btbLeftContent", "none") == "none" or not SVal("bottomTextBar", false) end
+        local blClassSwatch, blUpdateClassSwatch = EllesmereUI.BuildColorSwatch(
+            btbLRgn, btbLRgn:GetFrameLevel() + 5,
             function()
                 local _, classFile = UnitClass("player")
-                local cc = classFile and (CUSTOM_CLASS_COLORS or RAID_CLASS_COLORS)[classFile]
+                local cc = classFile and EllesmereUI.GetClassColor(classFile)
                 if cc then return cc.r, cc.g, cc.b end
                 return 1, 1, 1
             end,
-            function() end, nil, 20)
-        PP.Point(brClassSwatch, "RIGHT", btbRRgn._lastInline or btbRRgn._control, "LEFT", -8, 0)
-        brClassSwatch:SetScript("OnClick", function()
-            if brOff() then return end
-            SSet("btbRightClassColor", true); SSet("btbRightPowerColor", false)
+            function() end, nil, EllesmereUI.INLINE_SWATCH_SIZE)
+        PP.Point(blClassSwatch, "RIGHT", btbLRgn._lastInline or btbLRgn._control, "LEFT", -8, 0)
+        blClassSwatch:SetScript("OnClick", function()
+            if blOff() then return end
+            SSet("btbLeftClassColor", true); SSet("btbLeftPowerColor", false)
             UpdatePreview(); EllesmereUI:RefreshPage()
         end)
-        brClassSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(brClassSwatch, "Class Colored") end)
-        brClassSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-        local brSwGet = function()
-            return SVal("btbRightColorR", 1), SVal("btbRightColorG", 1), SVal("btbRightColorB", 1)
+        blClassSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(blClassSwatch, "Class Colored") end)
+        blClassSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
+        local blSwGet = function()
+            return SVal("btbLeftColorR", 1), SVal("btbLeftColorG", 1), SVal("btbLeftColorB", 1)
         end
-        local brSwSet = function(r, g, b)
-            SSet("btbRightColorR", r); SSet("btbRightColorG", g); SSet("btbRightColorB", b)
+        local blSwSet = function(r, g, b)
+            SSet("btbLeftColorR", r); SSet("btbLeftColorG", g); SSet("btbLeftColorB", b)
             UpdatePreview()
         end
-        local brSwatch, brUpdateSwatch = EllesmereUI.BuildColorSwatch(btbRRgn, btbRRgn:GetFrameLevel() + 5, brSwGet, brSwSet, nil, 20)
-        PP.Point(brSwatch, "RIGHT", brClassSwatch, "LEFT", -8, 0)
-        btbRRgn._lastInline = brSwatch
-        local brOrigClick = brSwatch:GetScript("OnClick")
-        brSwatch:SetScript("OnClick", function(self, ...)
-            if brOff() then return end
-            if SVal("btbRightClassColor", false) or SVal("btbRightPowerColor", false) then
-                SSet("btbRightClassColor", false); SSet("btbRightPowerColor", false)
+        local blSwatch, blUpdateSwatch = EllesmereUI.BuildColorSwatch(btbLRgn, btbLRgn:GetFrameLevel() + 5, blSwGet, blSwSet, nil, EllesmereUI.INLINE_SWATCH_SIZE)
+        PP.Point(blSwatch, "RIGHT", blClassSwatch, "LEFT", -8, 0)
+        btbLRgn._lastInline = blSwatch
+        local blOrigClick = blSwatch:GetScript("OnClick")
+        blSwatch:SetScript("OnClick", function(self, ...)
+            if blOff() then return end
+            if SVal("btbLeftClassColor", false) or SVal("btbLeftPowerColor", false) then
+                SSet("btbLeftClassColor", false); SSet("btbLeftPowerColor", false)
                 UpdatePreview(); EllesmereUI:RefreshPage(); return
             end
-            if brOrigClick then brOrigClick(self, ...) end
+            if blOrigClick then blOrigClick(self, ...) end
         end)
-        brSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(brSwatch, "Custom Colored") end)
-        brSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
+        blSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(blSwatch, "Custom Colored") end)
+        blSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
         -- Power Color swatch: shows the player's current power color; click to
         -- select power-colored mode. Same per-unit power resolution as the power
         -- bar text (white fallback when the power token can't resolve).
-        local brPowerSwatch, brUpdatePowerSwatch = EllesmereUI.BuildColorSwatch(
-            btbRRgn, btbRRgn:GetFrameLevel() + 5,
+        local blPowerSwatch, blUpdatePowerSwatch = EllesmereUI.BuildColorSwatch(
+            btbLRgn, btbLRgn:GetFrameLevel() + 5,
             function()
                 local _, pToken = UnitPowerType("player")
                 local info = EllesmereUI.GetPowerColor(pToken or "MANA")
                 if info then return info.r, info.g, info.b end
                 return 1, 1, 1
             end,
-            function() end, nil, 20)
-        PP.Point(brPowerSwatch, "RIGHT", brSwatch, "LEFT", -8, 0)
-        btbRRgn._lastInline = brPowerSwatch
-        brPowerSwatch:SetScript("OnClick", function()
-            if brOff() then return end
-            SSet("btbRightPowerColor", true); SSet("btbRightClassColor", false)
+            function() end, nil, EllesmereUI.INLINE_SWATCH_SIZE)
+        PP.Point(blPowerSwatch, "RIGHT", blSwatch, "LEFT", -8, 0)
+        btbLRgn._lastInline = blPowerSwatch
+        blPowerSwatch:SetScript("OnClick", function()
+            if blOff() then return end
+            SSet("btbLeftPowerColor", true); SSet("btbLeftClassColor", false)
             UpdatePreview(); EllesmereUI:RefreshPage()
         end)
-        brPowerSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(brPowerSwatch, "Power Colored") end)
-        brPowerSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-        local function UpdateBrSwatches()
-            local off = brOff()
-            local isClass = SVal("btbRightClassColor", false)
-            local isPower = SVal("btbRightPowerColor", false)
-            brSwatch:SetAlpha((isClass or isPower or off) and 0.3 or 1)
-            brClassSwatch:SetAlpha((isClass and not off) and 1 or 0.3)
-            brPowerSwatch:SetAlpha((isPower and not off) and 1 or 0.3)
+        blPowerSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(blPowerSwatch, "Power Colored") end)
+        blPowerSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
+        local function UpdateBlSwatches()
+            local off = blOff()
+            local isClass = SVal("btbLeftClassColor", false)
+            local isPower = SVal("btbLeftPowerColor", false)
+            blSwatch:SetAlpha((isClass or isPower or off) and 0.3 or 1)
+            blClassSwatch:SetAlpha((isClass and not off) and 1 or 0.3)
+            blPowerSwatch:SetAlpha((isPower and not off) and 1 or 0.3)
         end
-        RegisterWidgetRefresh(function() brUpdateSwatch(); brUpdateClassSwatch(); brUpdatePowerSwatch(); UpdateBrSwatches() end)
-        UpdateBrSwatches()
+        RegisterWidgetRefresh(function() blUpdateSwatch(); blUpdateClassSwatch(); blUpdatePowerSwatch(); UpdateBlSwatches() end)
+        UpdateBlSwatches()
     end
     -- Cogwheel on BTB Right Text
-    if not EllesmereUI._prebuilding then
+    do
         local btbRRgn = sharedBtbTextRow._rightRegion
         EllesmereUI.BuildInlineCog(btbRRgn, {
             disabled = function() return not SVal("bottomTextBar", false) or SVal("btbRightContent", "none") == "none" end,
@@ -2407,7 +2726,7 @@ function ns.UFO_BuildTextBarSection(parent, y, ctx)
                     { tooltip = "Class Colored", hasAlpha = false,
                       getValue = function()
                           local _, ct = UnitClass("player")
-                          local cc = ct and (CUSTOM_CLASS_COLORS or RAID_CLASS_COLORS)[ct]
+                          local cc = ct and EllesmereUI.GetClassColor(ct)
                           if cc then return cc.r, cc.g, cc.b end
                           return 1, 1, 1
                       end,
@@ -2427,6 +2746,81 @@ function ns.UFO_BuildTextBarSection(parent, y, ctx)
                                 }),
         })
     end
+    -- Inline color swatches on BTB Right Text: Custom + Class (Power Color stays in
+    -- the cog; the three modes are mutually exclusive).
+    if not EllesmereUI._prebuilding then
+        local btbRRgn = sharedBtbTextRow._rightRegion
+        local function brOff() return SVal("btbRightContent", "none") == "none" or not SVal("bottomTextBar", false) end
+        local brClassSwatch, brUpdateClassSwatch = EllesmereUI.BuildColorSwatch(
+            btbRRgn, btbRRgn:GetFrameLevel() + 5,
+            function()
+                local _, classFile = UnitClass("player")
+                local cc = classFile and EllesmereUI.GetClassColor(classFile)
+                if cc then return cc.r, cc.g, cc.b end
+                return 1, 1, 1
+            end,
+            function() end, nil, EllesmereUI.INLINE_SWATCH_SIZE)
+        PP.Point(brClassSwatch, "RIGHT", btbRRgn._lastInline or btbRRgn._control, "LEFT", -8, 0)
+        brClassSwatch:SetScript("OnClick", function()
+            if brOff() then return end
+            SSet("btbRightClassColor", true); SSet("btbRightPowerColor", false)
+            UpdatePreview(); EllesmereUI:RefreshPage()
+        end)
+        brClassSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(brClassSwatch, "Class Colored") end)
+        brClassSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
+        local brSwGet = function()
+            return SVal("btbRightColorR", 1), SVal("btbRightColorG", 1), SVal("btbRightColorB", 1)
+        end
+        local brSwSet = function(r, g, b)
+            SSet("btbRightColorR", r); SSet("btbRightColorG", g); SSet("btbRightColorB", b)
+            UpdatePreview()
+        end
+        local brSwatch, brUpdateSwatch = EllesmereUI.BuildColorSwatch(btbRRgn, btbRRgn:GetFrameLevel() + 5, brSwGet, brSwSet, nil, EllesmereUI.INLINE_SWATCH_SIZE)
+        PP.Point(brSwatch, "RIGHT", brClassSwatch, "LEFT", -8, 0)
+        btbRRgn._lastInline = brSwatch
+        local brOrigClick = brSwatch:GetScript("OnClick")
+        brSwatch:SetScript("OnClick", function(self, ...)
+            if brOff() then return end
+            if SVal("btbRightClassColor", false) or SVal("btbRightPowerColor", false) then
+                SSet("btbRightClassColor", false); SSet("btbRightPowerColor", false)
+                UpdatePreview(); EllesmereUI:RefreshPage(); return
+            end
+            if brOrigClick then brOrigClick(self, ...) end
+        end)
+        brSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(brSwatch, "Custom Colored") end)
+        brSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
+        -- Power Color swatch: shows the player's current power color; click to
+        -- select power-colored mode. Same per-unit power resolution as the power
+        -- bar text (white fallback when the power token can't resolve).
+        local brPowerSwatch, brUpdatePowerSwatch = EllesmereUI.BuildColorSwatch(
+            btbRRgn, btbRRgn:GetFrameLevel() + 5,
+            function()
+                local _, pToken = UnitPowerType("player")
+                local info = EllesmereUI.GetPowerColor(pToken or "MANA")
+                if info then return info.r, info.g, info.b end
+                return 1, 1, 1
+            end,
+            function() end, nil, EllesmereUI.INLINE_SWATCH_SIZE)
+        PP.Point(brPowerSwatch, "RIGHT", brSwatch, "LEFT", -8, 0)
+        btbRRgn._lastInline = brPowerSwatch
+        brPowerSwatch:SetScript("OnClick", function()
+            if brOff() then return end
+            SSet("btbRightPowerColor", true); SSet("btbRightClassColor", false)
+            UpdatePreview(); EllesmereUI:RefreshPage()
+        end)
+        brPowerSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(brPowerSwatch, "Power Colored") end)
+        brPowerSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
+        local function UpdateBrSwatches()
+            local off = brOff()
+            local isClass = SVal("btbRightClassColor", false)
+            local isPower = SVal("btbRightPowerColor", false)
+            brSwatch:SetAlpha((isClass or isPower or off) and 0.3 or 1)
+            brClassSwatch:SetAlpha((isClass and not off) and 1 or 0.3)
+            brPowerSwatch:SetAlpha((isPower and not off) and 1 or 0.3)
+        end
+        RegisterWidgetRefresh(function() brUpdateSwatch(); brUpdateClassSwatch(); brUpdatePowerSwatch(); UpdateBrSwatches() end)
+        UpdateBrSwatches()
+    end
     -- Sync icons: BTB Left Text (left) and BTB Right Text (right)
     if not EllesmereUI._prebuilding then
         local rgn = sharedBtbTextRow._leftRegion
@@ -2434,14 +2828,22 @@ function ns.UFO_BuildTextBarSection(parent, y, ctx)
             region  = rgn,
             tooltip = "Apply Text Bar Left Text to all Frames",
             onClick = function()
-                local v = UNIT_DB_MAP[optState.selectedUnit]().btbLeftContent or "none"
-                for _, key in ipairs(GROUP_UNIT_ORDER) do UNIT_DB_MAP[key]().btbLeftContent = v end
+                local src = UNIT_DB_MAP[optState.selectedUnit]()
+                local v, fmt = src.btbLeftContent or "none", src.btbLeftCustomFormat
+                for _, key in ipairs(GROUP_UNIT_ORDER) do
+                    local d = UNIT_DB_MAP[key]()
+                    d.btbLeftContent = v
+                    if v == "custom" then d.btbLeftCustomFormat = fmt end
+                end
                 ReloadAndUpdate(); EllesmereUI:RefreshPage()
             end,
             isSynced = function()
-                local v = UNIT_DB_MAP[optState.selectedUnit]().btbLeftContent or "none"
+                local src = UNIT_DB_MAP[optState.selectedUnit]()
+                local v, fmt = src.btbLeftContent or "none", src.btbLeftCustomFormat or ""
                 for _, key in ipairs(GROUP_UNIT_ORDER) do
-                    if (UNIT_DB_MAP[key]().btbLeftContent or "none") ~= v then return false end
+                    local d = UNIT_DB_MAP[key]()
+                    if (d.btbLeftContent or "none") ~= v then return false end
+                    if v == "custom" and (d.btbLeftCustomFormat or "") ~= fmt then return false end
                 end
                 return true
             end,
@@ -2451,8 +2853,13 @@ function ns.UFO_BuildTextBarSection(parent, y, ctx)
                 elementLabels = SHORT_LABELS,
                 getCurrentKey = function() return optState.selectedUnit end,
                 onApply       = function(checkedKeys)
-                    local v = UNIT_DB_MAP[optState.selectedUnit]().btbLeftContent or "none"
-                    for _, key in ipairs(checkedKeys) do UNIT_DB_MAP[key]().btbLeftContent = v end
+                    local src = UNIT_DB_MAP[optState.selectedUnit]()
+                    local v, fmt = src.btbLeftContent or "none", src.btbLeftCustomFormat
+                    for _, key in ipairs(checkedKeys) do
+                        local d = UNIT_DB_MAP[key]()
+                        d.btbLeftContent = v
+                        if v == "custom" then d.btbLeftCustomFormat = fmt end
+                    end
                     ReloadAndUpdate(); EllesmereUI:RefreshPage()
                 end,
             },
@@ -2464,14 +2871,22 @@ function ns.UFO_BuildTextBarSection(parent, y, ctx)
             region  = rgn,
             tooltip = "Apply Text Bar Right Text to all Frames",
             onClick = function()
-                local v = UNIT_DB_MAP[optState.selectedUnit]().btbRightContent or "none"
-                for _, key in ipairs(GROUP_UNIT_ORDER) do UNIT_DB_MAP[key]().btbRightContent = v end
+                local src = UNIT_DB_MAP[optState.selectedUnit]()
+                local v, fmt = src.btbRightContent or "none", src.btbRightCustomFormat
+                for _, key in ipairs(GROUP_UNIT_ORDER) do
+                    local d = UNIT_DB_MAP[key]()
+                    d.btbRightContent = v
+                    if v == "custom" then d.btbRightCustomFormat = fmt end
+                end
                 ReloadAndUpdate(); EllesmereUI:RefreshPage()
             end,
             isSynced = function()
-                local v = UNIT_DB_MAP[optState.selectedUnit]().btbRightContent or "none"
+                local src = UNIT_DB_MAP[optState.selectedUnit]()
+                local v, fmt = src.btbRightContent or "none", src.btbRightCustomFormat or ""
                 for _, key in ipairs(GROUP_UNIT_ORDER) do
-                    if (UNIT_DB_MAP[key]().btbRightContent or "none") ~= v then return false end
+                    local d = UNIT_DB_MAP[key]()
+                    if (d.btbRightContent or "none") ~= v then return false end
+                    if v == "custom" and (d.btbRightCustomFormat or "") ~= fmt then return false end
                 end
                 return true
             end,
@@ -2481,8 +2896,13 @@ function ns.UFO_BuildTextBarSection(parent, y, ctx)
                 elementLabels = SHORT_LABELS,
                 getCurrentKey = function() return optState.selectedUnit end,
                 onApply       = function(checkedKeys)
-                    local v = UNIT_DB_MAP[optState.selectedUnit]().btbRightContent or "none"
-                    for _, key in ipairs(checkedKeys) do UNIT_DB_MAP[key]().btbRightContent = v end
+                    local src = UNIT_DB_MAP[optState.selectedUnit]()
+                    local v, fmt = src.btbRightContent or "none", src.btbRightCustomFormat
+                    for _, key in ipairs(checkedKeys) do
+                        local d = UNIT_DB_MAP[key]()
+                        d.btbRightContent = v
+                        if v == "custom" then d.btbRightCustomFormat = fmt end
+                    end
                     ReloadAndUpdate(); EllesmereUI:RefreshPage()
                 end,
             },
@@ -2491,100 +2911,22 @@ function ns.UFO_BuildTextBarSection(parent, y, ctx)
 
     -- Row 4: Center Text + Class Icon
     sharedBtbCenterRow, h = W:DualRow(parent, y,
-        { type="dropdown", text="Center Text", values=btbTextValues, order=btbTextOrder,
+        { type="dropdown", text="Center Text", values=BtbValues("btbCenter", SetBtbCenter), order=btbTextOrder,
           disabled=function() return not SVal("bottomTextBar", false) end,
           disabledTooltip="Text Bar",
           getValue=function() return SVal("btbCenterContent", "none") end,
-          setValue=function(v)
-              SSet("btbCenterContent", v)
-              if v ~= "none" then
-                  SSet("btbLeftContent", "none")
-                  SSet("btbRightContent", "none")
-              end
-              ReloadAndUpdate(); UpdatePreview()
-          end },
+          setValue=SetBtbCenter },
         { type="dropdown", text="Class Icon", values=classIconValues, order=classIconOrder,
           disabled=function() return not SVal("bottomTextBar", false) end,
           disabledTooltip="Text Bar",
           getValue=function() return SVal("btbClassIcon", "none") end,
           setValue=function(v) SSet("btbClassIcon", v); UpdatePreview() end });  y = y - h
-    -- Inline color swatches on BTB Center Text: Custom + Class (Power Color stays in
-    -- the cog; the three modes are mutually exclusive).
     if not EllesmereUI._prebuilding then
-        local btbCRgn = sharedBtbCenterRow._leftRegion
-        local function bcOff() return SVal("btbCenterContent", "none") == "none" or not SVal("bottomTextBar", false) end
-        local bcClassSwatch, bcUpdateClassSwatch = EllesmereUI.BuildColorSwatch(
-            btbCRgn, btbCRgn:GetFrameLevel() + 5,
-            function()
-                local _, classFile = UnitClass("player")
-                local cc = classFile and (CUSTOM_CLASS_COLORS or RAID_CLASS_COLORS)[classFile]
-                if cc then return cc.r, cc.g, cc.b end
-                return 1, 1, 1
-            end,
-            function() end, nil, 20)
-        PP.Point(bcClassSwatch, "RIGHT", btbCRgn._lastInline or btbCRgn._control, "LEFT", -8, 0)
-        bcClassSwatch:SetScript("OnClick", function()
-            if bcOff() then return end
-            SSet("btbCenterClassColor", true); SSet("btbCenterPowerColor", false)
-            UpdatePreview(); EllesmereUI:RefreshPage()
-        end)
-        bcClassSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(bcClassSwatch, "Class Colored") end)
-        bcClassSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-        local bcSwGet = function()
-            return SVal("btbCenterColorR", 1), SVal("btbCenterColorG", 1), SVal("btbCenterColorB", 1)
-        end
-        local bcSwSet = function(r, g, b)
-            SSet("btbCenterColorR", r); SSet("btbCenterColorG", g); SSet("btbCenterColorB", b)
-            UpdatePreview()
-        end
-        local bcSwatch, bcUpdateSwatch = EllesmereUI.BuildColorSwatch(btbCRgn, btbCRgn:GetFrameLevel() + 5, bcSwGet, bcSwSet, nil, 20)
-        PP.Point(bcSwatch, "RIGHT", bcClassSwatch, "LEFT", -8, 0)
-        btbCRgn._lastInline = bcSwatch
-        local bcOrigClick = bcSwatch:GetScript("OnClick")
-        bcSwatch:SetScript("OnClick", function(self, ...)
-            if bcOff() then return end
-            if SVal("btbCenterClassColor", false) or SVal("btbCenterPowerColor", false) then
-                SSet("btbCenterClassColor", false); SSet("btbCenterPowerColor", false)
-                UpdatePreview(); EllesmereUI:RefreshPage(); return
-            end
-            if bcOrigClick then bcOrigClick(self, ...) end
-        end)
-        bcSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(bcSwatch, "Custom Colored") end)
-        bcSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-        -- Power Color swatch: shows the player's current power color; click to
-        -- select power-colored mode. Same per-unit power resolution as the power
-        -- bar text (white fallback when the power token can't resolve).
-        local bcPowerSwatch, bcUpdatePowerSwatch = EllesmereUI.BuildColorSwatch(
-            btbCRgn, btbCRgn:GetFrameLevel() + 5,
-            function()
-                local _, pToken = UnitPowerType("player")
-                local info = EllesmereUI.GetPowerColor(pToken or "MANA")
-                if info then return info.r, info.g, info.b end
-                return 1, 1, 1
-            end,
-            function() end, nil, 20)
-        PP.Point(bcPowerSwatch, "RIGHT", bcSwatch, "LEFT", -8, 0)
-        btbCRgn._lastInline = bcPowerSwatch
-        bcPowerSwatch:SetScript("OnClick", function()
-            if bcOff() then return end
-            SSet("btbCenterPowerColor", true); SSet("btbCenterClassColor", false)
-            UpdatePreview(); EllesmereUI:RefreshPage()
-        end)
-        bcPowerSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(bcPowerSwatch, "Power Colored") end)
-        bcPowerSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-        local function UpdateBcSwatches()
-            local off = bcOff()
-            local isClass = SVal("btbCenterClassColor", false)
-            local isPower = SVal("btbCenterPowerColor", false)
-            bcSwatch:SetAlpha((isClass or isPower or off) and 0.3 or 1)
-            bcClassSwatch:SetAlpha((isClass and not off) and 1 or 0.3)
-            bcPowerSwatch:SetAlpha((isPower and not off) and 1 or 0.3)
-        end
-        RegisterWidgetRefresh(function() bcUpdateSwatch(); bcUpdateClassSwatch(); bcUpdatePowerSwatch(); UpdateBcSwatches() end)
-        UpdateBcSwatches()
+        ns.UFO_AddCustomFormatAccessor(sharedBtbCenterRow._leftRegion, "BTB Center Text", "btbCenter",
+            SVal("btbCenterContent", "none"), ctx.SDB, function() ReloadAndUpdate(); UpdatePreview() end)
     end
     -- Cogwheel on BTB Center Text
-    if not EllesmereUI._prebuilding then
+    do
         local btbCRgn = sharedBtbCenterRow._leftRegion
         EllesmereUI.BuildInlineCog(btbCRgn, {
             disabled = function() return not SVal("bottomTextBar", false) or SVal("btbCenterContent", "none") == "none" end,
@@ -2621,7 +2963,7 @@ function ns.UFO_BuildTextBarSection(parent, y, ctx)
                     { tooltip = "Class Colored", hasAlpha = false,
                       getValue = function()
                           local _, ct = UnitClass("player")
-                          local cc = ct and (CUSTOM_CLASS_COLORS or RAID_CLASS_COLORS)[ct]
+                          local cc = ct and EllesmereUI.GetClassColor(ct)
                           if cc then return cc.r, cc.g, cc.b end
                           return 1, 1, 1
                       end,
@@ -2641,8 +2983,83 @@ function ns.UFO_BuildTextBarSection(parent, y, ctx)
                                 }),
         })
     end
-    -- Cogwheel on Class Icon for size/location/x/y
+    -- Inline color swatches on BTB Center Text: Custom + Class (Power Color stays in
+    -- the cog; the three modes are mutually exclusive).
     if not EllesmereUI._prebuilding then
+        local btbCRgn = sharedBtbCenterRow._leftRegion
+        local function bcOff() return SVal("btbCenterContent", "none") == "none" or not SVal("bottomTextBar", false) end
+        local bcClassSwatch, bcUpdateClassSwatch = EllesmereUI.BuildColorSwatch(
+            btbCRgn, btbCRgn:GetFrameLevel() + 5,
+            function()
+                local _, classFile = UnitClass("player")
+                local cc = classFile and EllesmereUI.GetClassColor(classFile)
+                if cc then return cc.r, cc.g, cc.b end
+                return 1, 1, 1
+            end,
+            function() end, nil, EllesmereUI.INLINE_SWATCH_SIZE)
+        PP.Point(bcClassSwatch, "RIGHT", btbCRgn._lastInline or btbCRgn._control, "LEFT", -8, 0)
+        bcClassSwatch:SetScript("OnClick", function()
+            if bcOff() then return end
+            SSet("btbCenterClassColor", true); SSet("btbCenterPowerColor", false)
+            UpdatePreview(); EllesmereUI:RefreshPage()
+        end)
+        bcClassSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(bcClassSwatch, "Class Colored") end)
+        bcClassSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
+        local bcSwGet = function()
+            return SVal("btbCenterColorR", 1), SVal("btbCenterColorG", 1), SVal("btbCenterColorB", 1)
+        end
+        local bcSwSet = function(r, g, b)
+            SSet("btbCenterColorR", r); SSet("btbCenterColorG", g); SSet("btbCenterColorB", b)
+            UpdatePreview()
+        end
+        local bcSwatch, bcUpdateSwatch = EllesmereUI.BuildColorSwatch(btbCRgn, btbCRgn:GetFrameLevel() + 5, bcSwGet, bcSwSet, nil, EllesmereUI.INLINE_SWATCH_SIZE)
+        PP.Point(bcSwatch, "RIGHT", bcClassSwatch, "LEFT", -8, 0)
+        btbCRgn._lastInline = bcSwatch
+        local bcOrigClick = bcSwatch:GetScript("OnClick")
+        bcSwatch:SetScript("OnClick", function(self, ...)
+            if bcOff() then return end
+            if SVal("btbCenterClassColor", false) or SVal("btbCenterPowerColor", false) then
+                SSet("btbCenterClassColor", false); SSet("btbCenterPowerColor", false)
+                UpdatePreview(); EllesmereUI:RefreshPage(); return
+            end
+            if bcOrigClick then bcOrigClick(self, ...) end
+        end)
+        bcSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(bcSwatch, "Custom Colored") end)
+        bcSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
+        -- Power Color swatch: shows the player's current power color; click to
+        -- select power-colored mode. Same per-unit power resolution as the power
+        -- bar text (white fallback when the power token can't resolve).
+        local bcPowerSwatch, bcUpdatePowerSwatch = EllesmereUI.BuildColorSwatch(
+            btbCRgn, btbCRgn:GetFrameLevel() + 5,
+            function()
+                local _, pToken = UnitPowerType("player")
+                local info = EllesmereUI.GetPowerColor(pToken or "MANA")
+                if info then return info.r, info.g, info.b end
+                return 1, 1, 1
+            end,
+            function() end, nil, EllesmereUI.INLINE_SWATCH_SIZE)
+        PP.Point(bcPowerSwatch, "RIGHT", bcSwatch, "LEFT", -8, 0)
+        btbCRgn._lastInline = bcPowerSwatch
+        bcPowerSwatch:SetScript("OnClick", function()
+            if bcOff() then return end
+            SSet("btbCenterPowerColor", true); SSet("btbCenterClassColor", false)
+            UpdatePreview(); EllesmereUI:RefreshPage()
+        end)
+        bcPowerSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(bcPowerSwatch, "Power Colored") end)
+        bcPowerSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
+        local function UpdateBcSwatches()
+            local off = bcOff()
+            local isClass = SVal("btbCenterClassColor", false)
+            local isPower = SVal("btbCenterPowerColor", false)
+            bcSwatch:SetAlpha((isClass or isPower or off) and 0.3 or 1)
+            bcClassSwatch:SetAlpha((isClass and not off) and 1 or 0.3)
+            bcPowerSwatch:SetAlpha((isPower and not off) and 1 or 0.3)
+        end
+        RegisterWidgetRefresh(function() bcUpdateSwatch(); bcUpdateClassSwatch(); bcUpdatePowerSwatch(); UpdateBcSwatches() end)
+        UpdateBcSwatches()
+    end
+    -- Cogwheel on Class Icon for size/location/x/y
+    do
         local ciRgn = sharedBtbCenterRow._rightRegion
         EllesmereUI.BuildInlineCog(ciRgn, {
             disabled = function() return not SVal("bottomTextBar", false) or SVal("btbClassIcon", "none") == "none" end,
@@ -2671,14 +3088,22 @@ function ns.UFO_BuildTextBarSection(parent, y, ctx)
             region  = rgn,
             tooltip = "Apply Text Bar Center Text to all Frames",
             onClick = function()
-                local v = UNIT_DB_MAP[optState.selectedUnit]().btbCenterContent or "none"
-                for _, key in ipairs(GROUP_UNIT_ORDER) do UNIT_DB_MAP[key]().btbCenterContent = v end
+                local src = UNIT_DB_MAP[optState.selectedUnit]()
+                local v, fmt = src.btbCenterContent or "none", src.btbCenterCustomFormat
+                for _, key in ipairs(GROUP_UNIT_ORDER) do
+                    local d = UNIT_DB_MAP[key]()
+                    d.btbCenterContent = v
+                    if v == "custom" then d.btbCenterCustomFormat = fmt end
+                end
                 ReloadAndUpdate(); EllesmereUI:RefreshPage()
             end,
             isSynced = function()
-                local v = UNIT_DB_MAP[optState.selectedUnit]().btbCenterContent or "none"
+                local src = UNIT_DB_MAP[optState.selectedUnit]()
+                local v, fmt = src.btbCenterContent or "none", src.btbCenterCustomFormat or ""
                 for _, key in ipairs(GROUP_UNIT_ORDER) do
-                    if (UNIT_DB_MAP[key]().btbCenterContent or "none") ~= v then return false end
+                    local d = UNIT_DB_MAP[key]()
+                    if (d.btbCenterContent or "none") ~= v then return false end
+                    if v == "custom" and (d.btbCenterCustomFormat or "") ~= fmt then return false end
                 end
                 return true
             end,
@@ -2688,8 +3113,13 @@ function ns.UFO_BuildTextBarSection(parent, y, ctx)
                 elementLabels = SHORT_LABELS,
                 getCurrentKey = function() return optState.selectedUnit end,
                 onApply       = function(checkedKeys)
-                    local v = UNIT_DB_MAP[optState.selectedUnit]().btbCenterContent or "none"
-                    for _, key in ipairs(checkedKeys) do UNIT_DB_MAP[key]().btbCenterContent = v end
+                    local src = UNIT_DB_MAP[optState.selectedUnit]()
+                    local v, fmt = src.btbCenterContent or "none", src.btbCenterCustomFormat
+                    for _, key in ipairs(checkedKeys) do
+                        local d = UNIT_DB_MAP[key]()
+                        d.btbCenterContent = v
+                        if v == "custom" then d.btbCenterCustomFormat = fmt end
+                    end
                     ReloadAndUpdate(); EllesmereUI:RefreshPage()
                 end,
             },
@@ -2765,7 +3195,7 @@ function ns.UFO_BuildExtrasSection(parent, y, ctx)
             elseif key == "standard" then
                 return COMBAT_MEDIA_P .. "combat-indicator-custom.png", 0, 1, 0, 1
             else
-                -- New full-colour combat icons (combat0..combat5), shown as-is.
+                -- New full-color combat icons (combat0..combat5), shown as-is.
                 return COMBAT_MEDIA_P .. key .. ".tga", 0, 1, 0, 1
             end
         end },
@@ -2850,69 +3280,37 @@ function ns.UFO_BuildExtrasSection(parent, y, ctx)
 
     -- Eyeball toggle + cog + swatch on combat indicator dropdown
     -- (player + target only -- the focus row is dimmed with a tooltip)
-    if SVisible("combatIndicatorStyle") and not EllesmereUI._prebuilding then
+    if SVisible("combatIndicatorStyle") then
         local ciRgn = sharedAddRow1._leftRegion
-        local EYE_VISIBLE   = EllesmereUI.EYE_VISIBLE_ICON
-        local EYE_INVISIBLE = EllesmereUI.EYE_INVISIBLE_ICON
-        local eyeBtn = CreateFrame("Button", nil, ciRgn)
-        eyeBtn:SetSize(26, 26)
-        eyeBtn:SetPoint("RIGHT", ciRgn._lastInline or ciRgn._control, "LEFT", -8, 0)
-        eyeBtn:SetFrameLevel(ciRgn:GetFrameLevel() + 5)
-        eyeBtn:SetAlpha(0.4)
-        ciRgn._lastInline = eyeBtn
-        local eyeTex = eyeBtn:CreateTexture(nil, "OVERLAY")
-        eyeTex:SetAllPoints()
-        local function RefreshCombatEye()
-            eyeTex:SetTexture(optState.showCombatIndicatorPreview and EYE_INVISIBLE or EYE_VISIBLE)
-        end
-        RefreshCombatEye()
-        eyeBtn:SetScript("OnClick", function()
-            optState.showCombatIndicatorPreview = not optState.showCombatIndicatorPreview
+        if not EllesmereUI._prebuilding then
+            local EYE_VISIBLE   = EllesmereUI.EYE_VISIBLE_ICON
+            local EYE_INVISIBLE = EllesmereUI.EYE_INVISIBLE_ICON
+            local eyeBtn = CreateFrame("Button", nil, ciRgn)
+            eyeBtn:SetSize(26, 26)
+            eyeBtn:SetPoint("RIGHT", ciRgn._lastInline or ciRgn._control, "LEFT", -8, 0)
+            eyeBtn:SetFrameLevel(ciRgn:GetFrameLevel() + 5)
+            EllesmereUI.SetGlyphAlpha(eyeBtn, 0.4)
+            ciRgn._lastInline = eyeBtn
+            local eyeTex = eyeBtn:CreateTexture(nil, "OVERLAY")
+            eyeTex:SetAllPoints()
+            local function RefreshCombatEye()
+                eyeTex:SetTexture(optState.showCombatIndicatorPreview and EYE_INVISIBLE or EYE_VISIBLE)
+            end
             RefreshCombatEye()
-            UpdatePreview()
-        end)
-        eyeBtn:SetScript("OnEnter", function(self)
-            self:SetAlpha(0.7)
-            EllesmereUI.ShowWidgetTooltip(self, optState.showCombatIndicatorPreview and "Hide combat indicator preview" or "Show combat indicator preview")
-        end)
-        eyeBtn:SetScript("OnLeave", function(self)
-            self:SetAlpha(0.4)
-            EllesmereUI.HideWidgetTooltip()
-        end)
-
-        -- Inline color swatch for custom color. Same order and spacing as
-        -- the Heal Absorb Style row above: eye, swatch, cog at -8 gaps,
-        -- with the swatch dimmed + click-blocked (never hidden, so the
-        -- inline chain keeps its spacing) when the color doesn't apply.
-        local combatSwatch = EllesmereUI.BuildColorSwatch(ciRgn, ciRgn:GetFrameLevel() + 5,
-            function()
-                local cc = SGetSupported("combatIndicatorCustomColor")
-                cc = cc or { r=1, g=1, b=1 }
-                return cc.r, cc.g, cc.b, 1
-            end,
-            function(r, g, b)
-                UNIT_DB_MAP[optState.selectedUnit]().combatIndicatorCustomColor = { r=r, g=g, b=b }
-                ReloadAndUpdate(); UpdatePreview()
-            end, false, 20)
-        combatSwatch:SetPoint("RIGHT", ciRgn._lastInline or ciRgn._control, "LEFT", -8, 0)
-        ciRgn._lastInline = combatSwatch
-        local combatSwatchBlock = CreateFrame("Frame", nil, combatSwatch)
-        combatSwatchBlock:SetAllPoints()
-        combatSwatchBlock:SetFrameLevel(combatSwatch:GetFrameLevel() + 10)
-        combatSwatchBlock:EnableMouse(true)
-        combatSwatchBlock:Hide()
-        local function UpdateSwatchVisibility()
-            local colorMode = SValSupported("combatIndicatorColor", "custom")
-            local style = SValSupported("combatIndicatorStyle", "class")
-            -- All custom combat icons (combat0..5) are shown as-is, so the custom-
-            -- color swatch doesn't apply to them.
-            local isRawIcon = style:find("^combat%d") and true or false
-            local usable = colorMode == "custom" and style ~= "none" and not isRawIcon
-            combatSwatch:SetAlpha(usable and 1 or 0.3)
-            if usable then combatSwatchBlock:Hide() else combatSwatchBlock:Show() end
+            eyeBtn:SetScript("OnClick", function()
+                optState.showCombatIndicatorPreview = not optState.showCombatIndicatorPreview
+                RefreshCombatEye()
+                UpdatePreview()
+            end)
+            eyeBtn:SetScript("OnEnter", function(self)
+                EllesmereUI.SetGlyphAlpha(self, 0.7)
+                EllesmereUI.ShowWidgetTooltip(self, optState.showCombatIndicatorPreview and "Hide combat indicator preview" or "Show combat indicator preview")
+            end)
+            eyeBtn:SetScript("OnLeave", function(self)
+                EllesmereUI.SetGlyphAlpha(self, 0.4)
+                EllesmereUI.HideWidgetTooltip()
+            end)
         end
-        UpdateSwatchVisibility()
-        RegisterWidgetRefresh(UpdateSwatchVisibility)
 
         -- Cog popup for combat indicator settings
         -- "healthbar" is the long-standing stored value for centered-on-health-bar,
@@ -2952,6 +3350,42 @@ function ns.UFO_BuildExtrasSection(parent, y, ctx)
                   set=function(v) SSetSupported("combatIndicatorY", v); ReloadAndUpdate(); UpdatePreview() end },
             },
         })
+
+        -- Inline color swatch for custom color. Same order and spacing as
+        -- the Heal Absorb Style row above: eye, cog, swatch at -8 gaps,
+        -- with the swatch dimmed + click-blocked (never hidden, so the
+        -- inline chain keeps its spacing) when the color doesn't apply.
+        if not EllesmereUI._prebuilding then
+            local combatSwatch = EllesmereUI.BuildColorSwatch(ciRgn, ciRgn:GetFrameLevel() + 5,
+                function()
+                    local cc = SGetSupported("combatIndicatorCustomColor")
+                    cc = cc or { r=1, g=1, b=1 }
+                    return cc.r, cc.g, cc.b, 1
+                end,
+                function(r, g, b)
+                    UNIT_DB_MAP[optState.selectedUnit]().combatIndicatorCustomColor = { r=r, g=g, b=b }
+                    ReloadAndUpdate(); UpdatePreview()
+                end, false, EllesmereUI.INLINE_SWATCH_SIZE)
+            combatSwatch:SetPoint("RIGHT", ciRgn._lastInline or ciRgn._control, "LEFT", -8, 0)
+            ciRgn._lastInline = combatSwatch
+            local combatSwatchBlock = CreateFrame("Frame", nil, combatSwatch)
+            combatSwatchBlock:SetAllPoints()
+            combatSwatchBlock:SetFrameLevel(combatSwatch:GetFrameLevel() + 10)
+            combatSwatchBlock:EnableMouse(true)
+            combatSwatchBlock:Hide()
+            local function UpdateSwatchVisibility()
+                local colorMode = SValSupported("combatIndicatorColor", "custom")
+                local style = SValSupported("combatIndicatorStyle", "class")
+                -- All custom combat icons (combat0..5) are shown as-is, so the custom-
+                -- color swatch doesn't apply to them.
+                local isRawIcon = style:find("^combat%d") and true or false
+                local usable = colorMode == "custom" and style ~= "none" and not isRawIcon
+                combatSwatch:SetAlpha(usable and 1 or 0.3)
+                if usable then combatSwatchBlock:Hide() else combatSwatchBlock:Show() end
+            end
+            UpdateSwatchVisibility()
+            RegisterWidgetRefresh(UpdateSwatchVisibility)
+        end
     end
     end -- _showAbsorbsCombat
 
@@ -2968,7 +3402,7 @@ function ns.UFO_BuildExtrasSection(parent, y, ctx)
         eyeBtn:SetSize(26, 26)
         eyeBtn:SetPoint("RIGHT", rgn._lastInline or rgn._control, "LEFT", -8, 0)
         eyeBtn:SetFrameLevel(rgn:GetFrameLevel() + 5)
-        eyeBtn:SetAlpha(0.4)
+        EllesmereUI.SetGlyphAlpha(eyeBtn, 0.4)
         rgn._lastInline = eyeBtn
         local eyeTex = eyeBtn:CreateTexture(nil, "OVERLAY")
         eyeTex:SetAllPoints()
@@ -2983,11 +3417,11 @@ function ns.UFO_BuildExtrasSection(parent, y, ctx)
             UpdatePreview()
         end)
         eyeBtn:SetScript("OnEnter", function(self)
-            self:SetAlpha(0.7)
+            EllesmereUI.SetGlyphAlpha(self, 0.7)
             EllesmereUI.ShowWidgetTooltip(self, (eyes[key] and "Hide " or "Show ") .. what .. " preview")
         end)
         eyeBtn:SetScript("OnLeave", function(self)
-            self:SetAlpha(0.4)
+            EllesmereUI.SetGlyphAlpha(self, 0.4)
             EllesmereUI.HideWidgetTooltip()
         end)
     end
@@ -3008,11 +3442,11 @@ function ns.UFO_BuildExtrasSection(parent, y, ctx)
           disabled=raidMarkerOff, disabledTooltip="Raid Marker",
           getValue=function() return SValSupported("raidMarkerSize", 28) end,
           setValue=function(v) SSetSupported("raidMarkerSize", v) end });  y = y - h
-    if not EllesmereUI._prebuilding then
+    do
         local rgn = sharedAddRow4._rightRegion
         local rmPosValues = { ["left"]="Left", ["center"]="Center", ["right"]="Right" }
         local rmPosOrder  = { "left", "center", "right" }
-        EllesmereUI.BuildInlineCog(rgn, { icon = EllesmereUI.DIRECTIONS_ICON, disabled = raidMarkerOff, disabledTooltip = "Raid Marker",
+        EllesmereUI.BuildInlineCog(rgn, { disabled = raidMarkerOff, disabledTooltip = "Raid Marker",
             title = "Raid Marker Settings",
             rows = {
                 { type="dropdown", label="Position", values=rmPosValues, order=rmPosOrder,
@@ -3120,7 +3554,7 @@ function ns.UFO_BuildExtrasSection(parent, y, ctx)
               setValue=function(v) SSetSupported("leaderIndicatorSize", v) end });  y = y - h
         SApplySupport(sharedAddRow5._leftRegion, "leaderIndicatorEnabled")
         SApplySupport(sharedAddRow5._rightRegion, "leaderIndicatorSize")
-        if not EllesmereUI._prebuilding then
+        do
             local rgn = sharedAddRow5._rightRegion
             local leaderPosValues = { ["topleft"]="Top Left", ["topright"]="Top Right", ["bottomleft"]="Bottom Left", ["bottomright"]="Bottom Right", ["portrait"]="Portrait" }
             local leaderPosOrder = { "topleft", "topright", "bottomleft", "bottomright", "portrait" }
@@ -3128,7 +3562,6 @@ function ns.UFO_BuildExtrasSection(parent, y, ctx)
                 title = "Leader Indicator Settings",
                 rows = {
                     { type="dropdown", label="Icon Style",
-                      tooltip="Art used for the leader crown and the assistant icon.",
                       values={ blizzard = "Blizzard", pixels = "Pixels" }, order={ "blizzard", "pixels" },
                       get=function() return SValSupported("leaderIndicatorStyle", "blizzard") end,
                       set=function(v) SSetSupported("leaderIndicatorStyle", v) end },
@@ -3216,7 +3649,7 @@ function ns.UFO_BuildExtrasSection(parent, y, ctx)
         local eliteRow
         eliteRow, h = W:DualRow(parent, y,
             { type="toggle", text="Elite/Rare Indicator",
-              tooltip="Marks elite, rare elite and rare targets; the Pixels Dragon style also marks players.",
+              tooltip="The Pixels Dragon style also marks players.",
               getValue=function() return not eliteIndOff() end,
               setValue=function(v)
                   eliteSet("eliteIndicatorEnabled", v)
@@ -3232,18 +3665,17 @@ function ns.UFO_BuildExtrasSection(parent, y, ctx)
               setValue=function(v) eliteSet("eliteIndicatorSize", v) end });  y = y - h
         SApplySupport(eliteRow._leftRegion, "eliteIndicatorEnabled")
         SApplySupport(eliteRow._rightRegion, "eliteIndicatorSize")
-        if not EllesmereUI._prebuilding then
+        do
             EllesmereUI.BuildInlineCog(eliteRow._leftRegion, { disabled = eliteIndOff, disabledTooltip = "Elite/Rare Indicator",
                 title = "Elite/Rare Indicator",
                 rows = {
                     { type="toggle", label="Show in Instances",
-                      tooltip="Also show the badge in dungeons and raids, where most enemies are elite.",
                       get=function() return SValSupported("eliteIndicatorShowInInstances", false) == true end,
                       set=function(v) eliteSet("eliteIndicatorShowInInstances", v) end },
                 },
             })
         end
-        if not EllesmereUI._prebuilding then
+        do
             local elitePosValues = { ["topleft"]="Top Left", ["topright"]="Top Right", ["bottomleft"]="Bottom Left", ["bottomright"]="Bottom Right", ["portrait"]="Portrait" }
             local elitePosOrder = { "topleft", "topright", "bottomleft", "bottomright", "portrait" }
             local function stockStyle() return EllesmereUI.BlizzStyle.Get("unitframes") end
@@ -3253,7 +3685,7 @@ function ns.UFO_BuildExtrasSection(parent, y, ctx)
                 title = "Elite/Rare Indicator Settings",
                 rows = {
                     { type="dropdown", label="Style",
-                      tooltip="Badge shows a small icon; Pixels Dragon wraps the portrait in classification art.",
+                      tooltip="Pixels Dragon wraps the portrait in classification art.",
                       values={ badge = "Badge", pixelsDragon = "Pixels Dragon" },
                       order={ "badge", "pixelsDragon" },
                       disabled=stockStyle, disabledTooltip=stockStyleTip, requireState="disabled",
@@ -3285,70 +3717,70 @@ function ns.UFO_BuildExtrasSection(parent, y, ctx)
         parent._ufEliteRow = eliteRow
     end
 
-    -- Row 5c: Faction Indicator (mode + filters cog) | Icon Size (+ position cog).
-    -- Player and target. On the player frame it is a PvP-flagged indicator
-    -- (PvP Flag defaults to Flagged Only there); Opposite Faction and Players
-    -- Only are target-only.
+    -- Row 5c: Faction/PvP Indicator | Icon Size (+ position cog). Player and
+    -- target. The dropdown is a view over the two saved keys, nothing migrated:
+    -- Never = factionIndicatorMode "off"; the other three are factionIndicatorPvP
+    -- ("only" / "dim" / "ignore"), a pick of one turning an off mode on (an
+    -- unset PvP key reads When PvP Flagged on the player, Dim on the target, as
+    -- the runtime defaults do). Target only, in the cog: Opposite Faction Only
+    -- (mode "opposite") and Players Only.
     if optState.selectedUnit == "player" or optState.selectedUnit == "target" then
         local isTarget = optState.selectedUnit == "target"
         local function factionIndOff()
             return SValSupported("factionIndicatorMode", "off") == "off"
         end
-        local modeValues, modeOrder
-        if isTarget then
-            modeValues = { off = "Off", always = "Always", opposite = "Opposite Faction" }
-            modeOrder = { "off", "always", "opposite" }
-        else
-            modeValues = { off = "Off", always = "On" }
-            modeOrder = { "off", "always" }
-        end
+        local pvpDefault = isTarget and "dim" or "only"
+        local showValues = { off = "Never", only = "When PvP Flagged", dim = "Always (Dim Unflagged)", ignore = "Always" }
+        local showOrder = { "off", "only", "dim", "ignore" }
         local factionRow
         factionRow, h = W:DualRow(parent, y,
-            { type="dropdown", text="Faction Indicator", values=modeValues, order=modeOrder,
+            { type="dropdown", text="Faction/PvP Indicator", values=showValues, order=showOrder,
               getValue=function()
-                  local v = SValSupported("factionIndicatorMode", "off")
-                  if not isTarget and v == "opposite" then v = "always" end
-                  return v
+                  -- Both keys are read every time (the Spec Overrides marks).
+                  local mode = SValSupported("factionIndicatorMode", "off")
+                  local pvp = SValSupported("factionIndicatorPvP", pvpDefault)
+                  if mode == "off" then return "off" end
+                  if pvp == "only" or pvp == "dim" then return pvp end
+                  return "ignore" -- the runtime draws any other value undimmed
               end,
               setValue=function(v)
-                  SSetSupported("factionIndicatorMode", v)
+                  if v == "off" then
+                      SSetSupported("factionIndicatorMode", "off")
+                  else
+                      -- An on mode (Opposite Faction Only included) is kept.
+                      if factionIndOff() then SDB().factionIndicatorMode = "always" end
+                      SSetSupported("factionIndicatorPvP", v)
+                  end
                   EllesmereUI:RefreshPage()
               end },
             { type="slider", text="Faction Icon Size", min=8, max=48, step=1,
-              disabled=factionIndOff, disabledTooltip="Faction Indicator",
+              disabled=factionIndOff, disabledTooltip="Faction/PvP Indicator",
               getValue=function() return SValSupported("factionIndicatorSize", 18) end,
               setValue=function(v) SSetSupported("factionIndicatorSize", v) end });  y = y - h
         SApplySupport(factionRow._leftRegion, "factionIndicatorMode")
         SApplySupport(factionRow._rightRegion, "factionIndicatorSize")
-        if not EllesmereUI._prebuilding then
-            local pvpValues = { dim = "Dim Unflagged", only = "Flagged Only", ignore = "Ignore" }
-            local pvpOrder = { "dim", "only", "ignore" }
-            local pvpDefault = isTarget and "dim" or "only"
-            local rows = {
-                { type="dropdown", label="PvP Flag", values=pvpValues, order=pvpOrder,
-                  get=function() return SValSupported("factionIndicatorPvP", pvpDefault) end,
-                  set=function(v) SSetSupported("factionIndicatorPvP", v) end },
-            }
-            if isTarget then
-                rows[#rows + 1] = { type="toggle", label="Players Only",
-                  tooltip="Hide the faction badge on faction NPCs such as guards.",
-                  get=function() return SValSupported("factionIndicatorPlayersOnly", false) == true end,
-                  set=function(v) SSetSupported("factionIndicatorPlayersOnly", v) end }
-            end
-            EllesmereUI.BuildInlineCog(factionRow._leftRegion, { disabled = factionIndOff, disabledTooltip = "Faction Indicator",
-                title = "Faction Indicator",
-                rows = rows,
+        if isTarget then
+            EllesmereUI.BuildInlineCog(factionRow._leftRegion, { disabled = factionIndOff, disabledTooltip = "Faction/PvP Indicator",
+                title = "Faction/PvP Indicator",
+                rows = {
+                    { type="toggle", label="Opposite Faction Only",
+                      get=function() return SValSupported("factionIndicatorMode", "off") == "opposite" end,
+                      set=function(v) SSetSupported("factionIndicatorMode", v and "opposite" or "always") end },
+                    { type="toggle", label="Players Only",
+                      get=function() return SValSupported("factionIndicatorPlayersOnly", false) == true end,
+                      set=function(v) SSetSupported("factionIndicatorPlayersOnly", v) end },
+                },
             })
         end
-        if not EllesmereUI._prebuilding then
+        do
             local factionPosValues = { ["topleft"]="Top Left", ["topright"]="Top Right", ["bottomleft"]="Bottom Left", ["bottomright"]="Bottom Right", ["portrait"]="Portrait" }
             local factionPosOrder = { "topleft", "topright", "bottomleft", "bottomright", "portrait" }
-            EllesmereUI.BuildInlineCog(factionRow._rightRegion, { disabled = factionIndOff, disabledTooltip = "Faction Indicator",
-                title = "Faction Indicator Settings",
+            EllesmereUI.BuildInlineCog(factionRow._rightRegion, { disabled = factionIndOff, disabledTooltip = "Faction/PvP Indicator",
+                title = "Faction/PvP Indicator Settings",
                 rows = {
                     { type="dropdown", label="Icon Style",
                       values=EllesmereUI.FACTION_ART_LABELS, order=EllesmereUI.FACTION_ART_ORDER,
-                      get=function() return SValSupported("factionIndicatorStyle", "pvp") end,
+                      get=function() return SValSupported("factionIndicatorStyle", "crest") end,
                       set=function(v) SSetSupported("factionIndicatorStyle", v) end },
                     { type="dropdown", label="Position", values=factionPosValues, order=factionPosOrder,
                       get=function() return SValSupported("factionIndicatorPosition", "topright") end,
@@ -3362,14 +3794,85 @@ function ns.UFO_BuildExtrasSection(parent, y, ctx)
                 },
             })
         end
-        -- Size only: the player's mode list (Off/On) differs from the target's
-        -- (with Opposite Faction), so the mode has no clean cross-frame copy.
+        -- Size only: the dropdown is two keys with per-frame defaults, and
+        -- Opposite Faction Only is the target's alone.
         if not EllesmereUI._prebuilding then
             BuildLeaderSync(factionRow._rightRegion, "factionIndicatorSize", 18,
                 "Apply Faction Icon Size to all Frames")
         end
-        ns._ufAddPvEye(factionRow._leftRegion, "faction", "faction indicator")
+        ns._ufAddPvEye(factionRow._leftRegion, "faction", "faction/PvP indicator")
         parent._ufFactionRow = factionRow
+
+        -- Row 5d (player only: the countdown is the player's own): PvP Flagged
+        -- Timer, the side of the badge its text sits on | Timer Text Size (+ X/Y
+        -- cog). Off by default (None); needs the indicator.
+        if not isTarget then
+            local function timerOff()
+                return factionIndOff() or SValSupported("factionIndicatorTimer", "none") == "none"
+            end
+            local function timerTip()
+                return factionIndOff() and "Faction/PvP Indicator" or "PvP Flagged Timer"
+            end
+            local timerRow
+            timerRow, h = W:DualRow(parent, y,
+                { type="dropdown", text="PvP Flagged Timer",
+                  tooltip="Time left before your PvP flag drops.",
+                  values={ none = "None", left = "Left", right = "Right", top = "Top", bottom = "Bottom" },
+                  order={ "none", "left", "right", "top", "bottom" },
+                  disabled=factionIndOff, disabledTooltip="Faction/PvP Indicator",
+                  getValue=function() return SValSupported("factionIndicatorTimer", "none") end,
+                  setValue=function(v)
+                      SSetSupported("factionIndicatorTimer", v)
+                      EllesmereUI:RefreshPage()
+                  end },
+                { type="slider", text="Timer Text Size", min=6, max=40, step=1,
+                  disabled=timerOff, disabledTooltip=timerTip,
+                  getValue=function() return SValSupported("factionIndicatorTimerSize", 12) end,
+                  setValue=function(v) SSetSupported("factionIndicatorTimerSize", v) end });  y = y - h
+            SApplySupport(timerRow._leftRegion, "factionIndicatorTimer")
+            SApplySupport(timerRow._rightRegion, "factionIndicatorTimerSize")
+            EllesmereUI.BuildInlineCog(timerRow._rightRegion, { disabled = timerOff, disabledTooltip = timerTip,
+                title = "PvP Flagged Timer Settings",
+                rows = {
+                    { type="slider", label="X Offset", min=-200, max=200, step=1,
+                      get=function() return SValSupported("factionIndicatorTimerX", 0) end,
+                      set=function(v) SSetSupported("factionIndicatorTimerX", v) end },
+                    { type="slider", label="Y Offset", min=-200, max=200, step=1,
+                      get=function() return SValSupported("factionIndicatorTimerY", 0) end,
+                      set=function(v) SSetSupported("factionIndicatorTimerY", v) end },
+                },
+            })
+            ns._ufAddPvEye(timerRow._leftRegion, "pvpTimer", "PvP flagged timer")
+            parent._ufPvpTimerRow = timerRow
+        end
+    end
+
+    -- Row 6: Rested Indicator | Self Ping Only (player only). Rested mirrors
+    -- Quality of Life's EXTRAS row (EllesmereUI.RestedIndicatorCfg).
+    if optState.selectedUnit == "player" then
+        local restRow
+        restRow, h = W:DualRow(parent, y, EllesmereUI.RestedIndicatorCfg(),
+            { type="toggle", text="Self Ping Only",
+              tooltip="Any ping on the player frame pings you, not your health.",
+              getValue=function() return db.profile.player.pingSelfOnly == true end,
+              setValue=function(v) db.profile.player.pingSelfOnly = v end })
+        y = y - h
+        EllesmereUI.BuildRestedIndicatorCog(restRow._leftRegion)
+    end
+
+    -- Row 6: Targeting Sound Effects | blank (target only; one setting for the
+    -- profile). Blizzard's own target frame plays them itself, so the row greys
+    -- out while the Target frame is on Blizzard Default.
+    if optState.selectedUnit == "target" then
+        local soundRow
+        soundRow, h = W:DualRow(parent, y,
+            { type="toggle", text="Targeting Sound Effects",
+              disabled=function() return ns.GetUnitFrameSource("target") == "blizzard" end,
+              disabledTooltip="Blizzard's target frame plays these sounds itself.", rawTooltip=true,
+              getValue=function() return db.profile.targetSounds == true end,
+              setValue=function(v) db.profile.targetSounds = v; ns.UF_SyncTargetSounds() end },
+            EllesmereUI.BlankRowCfg())
+        y = y - h
     end
 
     return y, sharedAddHeader, sharedAddRow1, sharedAddRow4, sharedAddRow5
