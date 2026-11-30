@@ -10,11 +10,64 @@ if not ns then return end  -- module disabled: no options page
 local abs = math.abs
 
 local PAGE_DISPLAY   = "Class, Power and Health Bars"
+
 local PAGE_CASTBAR   = "Cast Bar"
 local PAGE_GCD       = "GCD Bar"
 local PAGE_SWING     = "Swing Timer"   -- WoW Forever only (C_SwingTimer)
 local PAGE_TOTEM     = "Totem Bar"
 local PAGE_UNLOCK    = "Unlock Mode"
+
+-- Health/Power Text: the template's Spec Overrides accessor, on a Custom text or one
+-- holding a template an override may switch back to; once per region.
+local function HasFormatAccessor(rgn, text)
+    local cc = rgn._captureCfg
+    if not cc then return false end
+    if cc.text == text and not cc.accessors then return true end
+    for _, a in ipairs(cc.accessors or {}) do
+        if a.text == text then return true end
+    end
+    return false
+end
+function ns.ERB_AddCustomFormatAccessor(rgn, label, cfg, apply)
+    local c = cfg()
+    if not (c and rgn) or EllesmereUI._prebuilding then return end
+    if c.textFormat ~= "custom" and type(c.textCustomFormat) ~= "string" then return end
+    if HasFormatAccessor(rgn, label .. " Custom Format") then return end
+    EllesmereUI.TextTags.AddFormatAccessor(rgn, label,
+        function() local t = cfg(); return t and t.textCustomFormat end,
+        function(v) local t = cfg(); if t then t.textCustomFormat = v; apply() end end)
+end
+-- Health/Power Text values with a Custom entry: it opens the template popup (preview
+-- in color(c), help examples o.examples), then setValue("custom"). The save gives the
+-- row (o.region(), once built) the accessor and reports the write to Spec Overrides,
+-- as the factory reports its own.
+function ns.ERB_CustomTextValues(values, cat, cfg, color, setValue, o)
+    local TT = EllesmereUI.TextTags
+    return TT.MenuValues(values, function()
+        local c = cfg(); if not c then return end
+        TT.EditPopup({
+            cat = cat, color = color(c), examples = o.examples,
+            get = function() return c.textCustomFormat end,
+            set = function(txt) c.textCustomFormat = txt end,
+            onSave = function()
+                setValue("custom")
+                local rgn = o.region()
+                if rgn then
+                    ns.ERB_AddCustomFormatAccessor(rgn, o.label, cfg, o.apply)
+                    EllesmereUI._NotifySettingWrite(rgn, EllesmereUI._SOAttribution(rgn))
+                end
+            end,
+        })
+    end, { selected = function() local c = cfg(); return c and c.textFormat == "custom" end })
+end
+-- The menu reads Custom's pencil alpha when it is built: after a pick, built again
+-- once the list has closed.
+function ns.ERB_RefreshTextMenu(rgn)
+    C_Timer.After(0, function()
+        local dd = rgn and rgn._control
+        if dd and dd._invalidateMenu then dd._invalidateMenu() end
+    end)
+end
 
 -- WoW Forever shows the first tab as "Main Resources" and the totem tab as
 -- "Totem Bars" (it holds the Call Totem Bar too). Display only: the page
@@ -27,7 +80,7 @@ end
 -- Classic WoW UI: each bar's Border Size slot sizes the vanilla frame round
 -- the bar (stockBorderScale, a percentage of the frame's full size; nil =
 -- the shared default) in place of the gated EUI border size. The border
--- row's colour swatch, offset cog and style sync stand down under it; this
+-- row's color swatch, offset cog and style sync stand down under it; this
 -- sync copies the size. The cast bar row does the same on its own style key.
 function ns.ERB_ClassicBorderRow()
     return EllesmereUI.BlizzStyle.Active("resourcebars") == "classic"
@@ -260,7 +313,7 @@ initFrame:SetScript("OnEvent", function(self)
     end
 
     local FONT_PATH = (EllesmereUI.GetFontPath("resourceBars"))
-        or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\Expressway.TTF"
+        or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\EUI Highway.ttf"
     local SetPVFont = EllesmereUI.ApplyModuleFont
     local CONTENT_PAD = 45
     local SIDE_PAD = 20
@@ -443,7 +496,7 @@ initFrame:SetScript("OnEvent", function(self)
         local ft = sb:GetStatusBarTexture()
         UnsnapTex(ft)
 
-        -- Fill colour: custom > class colour (health) or power type colour (power).
+        -- Fill color: custom > class color (health) or power type color (power).
         local ptype = (not isHealth) and _G._ERB_GetPrimaryPowerType and _G._ERB_GetPrimaryPowerType()
         local typeCol
         if isHealth then
@@ -472,7 +525,7 @@ initFrame:SetScript("OnEvent", function(self)
         local bandOn, bands, bandMode, bandRev
         if _G._ERB_ResolveBandConfig then bandOn, bands, bandMode, bandRev = _G._ERB_ResolveBandConfig(c, tsEntry) end
         local thEntry = (tsEntry and tsEntry.thresholdEnabled ~= false) and tsEntry or nil
-        -- Health colours at or below the threshold; power above it, or below with Partial Only.
+        -- Health colors at or below the threshold; power above it, or below with Partial Only.
         local below = isHealth
         if not isHealth and thEntry then
             below = thEntry.thresholdPartialOnly
@@ -480,10 +533,10 @@ initFrame:SetScript("OnEvent", function(self)
         end
         local tPct = thEntry and (thEntry.thresholdPct or c.thresholdPct or 30)
 
-        -- The random fill only: a threshold or band colours it when the value reaches it, as live.
+        -- The random fill only: a threshold or band colors it when the value reaches it, as live.
         local pct = isHealth and (100 - math.floor(_previewBarFillPct / 3)) or _previewBarFillPct
 
-        local aR, aG, aB, aA  -- threshold or band colour in force, nil = base colour
+        local aR, aG, aB, aA  -- threshold or band color in force, nil = base color
         if bandOn and _G._ERB_FindCountBand then
             local band = _G._ERB_FindCountBand(bands, (bandMode == "value") and (mx * pct / 100) or pct, bandRev)
             if band then aR, aG, aB, aA = band.r or 1, band.g or 1, band.b or 1, band.a or 1 end
@@ -583,6 +636,8 @@ initFrame:SetScript("OnEvent", function(self)
             elseif fmt == "curmaxhp" then txt = curStr .. " / " .. ns.AbbreviateValue(mx, "maxHealth")
             elseif fmt == "perhpnosign" then txt = pctStr
             elseif fmt == "perhpnum" then txt = pctStr .. "% | " .. curStr
+            elseif fmt == "custom" then
+                txt = ns.ERB_CustomText(ns.ERB_HealthTags, c.textCustomFormat, math.floor(mx * pct / 100), mx, pct)
             else txt = pctStr .. "%" end
         else
             local percentText = tostring(pct) .. ((c.showPercent == false) and "" or "%")
@@ -594,6 +649,8 @@ initFrame:SetScript("OnEvent", function(self)
             elseif fmt == "curpp" then txt = curStr
             elseif fmt == "curmaxpp" then txt = curStr .. " / " .. ns.AbbreviateValue(mx, "power")
             elseif fmt == "perpp" then txt = percentText
+            elseif fmt == "custom" then
+                txt = ns.ERB_CustomText(ns.ERB_PowerTags, c.textCustomFormat, math.floor(mx * pct / 100), mx, pct)
             else txt = curStr end
         end
         SetPVFont(text, FONT_PATH, c.textSize or 11)
@@ -696,7 +753,7 @@ initFrame:SetScript("OnEvent", function(self)
                         pc._barBg:SetColorTexture(sp.bgR, sp.bgG, sp.bgB, sp.bgA)
                     end
                     UnsnapTex(pc._barBg)
-                    -- Textured Background on the preview's one background, in the colour above.
+                    -- Textured Background on the preview's one background, in the color above.
                     if p.general.barTextureBg or pc._barBg._erbBgTex then
                         local br, bgg, bb, ba = sp.bgR, sp.bgG, sp.bgB, sp.bgA
                         if sp.darkTheme then
@@ -861,7 +918,7 @@ initFrame:SetScript("OnEvent", function(self)
                 local _pvReverse = _pvTsEntry2 and _pvTsEntry2.thresholdReverse
                 if _pvReverse == nil then _pvReverse = sp.thresholdReverse end
                 if _pvReverse then _pvPartialOnly = false end
-                -- The random fill only: a threshold or band colours it when the value reaches it, as live.
+                -- The random fill only: a threshold or band colors it when the value reaches it, as live.
                 local filledCount = _previewPipCount
                 -- _previewPipCount is randomized against a generic 5-pip preview; rescale for other counts (e.g. 18 Sweeping Strikes)
                 if numPips ~= 5 then
@@ -882,7 +939,7 @@ initFrame:SetScript("OnEvent", function(self)
                     useThresh = band ~= nil
                     if band then tr, tg, tb = band.r or 1, band.g or 1, band.b or 1 end
                 end
-                -- Recolor Text Instead: the count text takes the colour, the pips stay at base.
+                -- Recolor Text Instead: the count text takes the color, the pips stay at base.
                 pc._pvTextCol = nil
                 if _pvTsEntry2 and _pvTsEntry2.thresholdTextInstead and sp.showText then
                     if useThresh then pc._pvTextCol = { tr, tg, tb } end
@@ -926,7 +983,7 @@ initFrame:SetScript("OnEvent", function(self)
                         pip._bg:SetColorTexture(sp.bgR, sp.bgG, sp.bgB, sp.bgA)
                     end
                     UnsnapTex(pip._bg)
-                    -- Textured Background, as live, in the colour above.
+                    -- Textured Background, as live, in the color above.
                     if p.general.barTextureBg or pip._bg._erbBgTex then
                         local br, bgg, bb, ba = sp.bgR, sp.bgG, sp.bgB, sp.bgA
                         if sp.darkTheme then
@@ -1215,7 +1272,7 @@ initFrame:SetScript("OnEvent", function(self)
                 if tc then
                     pc._countText:SetTextColor(tc[1], tc[2], tc[3], 1)
                 else
-                    pc._countText:SetTextColor(sp.textR or 1, sp.textG or 1, sp.textB or 1, 0.9)  -- live base text colour
+                    pc._countText:SetTextColor(sp.textR or 1, sp.textG or 1, sp.textB or 1, 0.9)  -- live base text color
                 end
                 pc._countText:Show()
             elseif pc._countText then
@@ -2174,7 +2231,7 @@ initFrame:SetScript("OnEvent", function(self)
         bandPopup:Show()
     end
 
-    -- Colour list editor: a per-threshold-entry list of { spellID, r,g,b,a } stored in
+    -- Color list editor: a per-threshold-entry list of { spellID, r,g,b,a } stored in
     -- entry[o.field] (per-spec via the entry's specIDs). List order = priority: the first
     -- matching spell wins, and rows drag to reorder like BuildCogPopup's 'reorder' row.
     -- Buff Colors and Spender Colors each build one. o = { field, title, addLabel }
@@ -2717,6 +2774,7 @@ initFrame:SetScript("OnEvent", function(self)
     --    disabledFn      -- fn() returns true while the bar is off; disabledTip names the bar for its tooltip
     --    pageParent / pageTopY / pageBotY -- (required) the section's page frame and its Y range (pageBotY is
     --                       a fn, read when the editor first opens); the editor covers that range
+    --    pageHdr         -- (required) the section header; the editor hangs below it
     --    pageBotExtra    -- px the editor also covers below pageBotY (a row the page appends after the section)
     --    defaultR/G/B/A  -- default threshold color (new entries, the swatch and the band editor)
     --    roleShortcuts   -- bool: the spec picker offers All Healers / All Tanks / All DPS
@@ -2735,6 +2793,7 @@ initFrame:SetScript("OnEvent", function(self)
     --                       the entries whose rules set barInput
     --    entryRules      -- fn(ent, rules, barData) adjusts the selected entry's rules (see RefreshDetail)
     -- Returns settingsBtn (the button frame).
+    local _openThrPage  -- the one editor page shown, across all sections
     local function BuildThresholdSettingsButton(cfg)
         local parentRgn = cfg.parentRgn
         local THR_FIELD = cfg.thresholdField or "thresholdPct"
@@ -2917,9 +2976,12 @@ initFrame:SetScript("OnEvent", function(self)
             local botY     = cfg.pageBotY() - (cfg.pageBotExtra or 0)
 
             thrPage = CreateFrame("Frame", nil, parent)
-            PP.Point(thrPage, "TOPLEFT", parent, "TOPLEFT", CONTENT_PAD, cfg.pageTopY)
-            PP.Point(thrPage, "TOPRIGHT", parent, "TOPRIGHT", -CONTENT_PAD, cfg.pageTopY)
-            PP.Point(thrPage, "BOTTOMLEFT", parent, "TOPLEFT", CONTENT_PAD, botY)
+            -- Hung off the section header so a module search reflow carries it along
+            PP.Point(thrPage, "TOPLEFT", cfg.pageHdr, "BOTTOMLEFT", 0, 0)
+            PP.Point(thrPage, "TOPRIGHT", cfg.pageHdr, "BOTTOMRIGHT", 0, 0)
+            PP.Height(thrPage, cfg.pageTopY - botY)
+            -- Search re-anchors and re-shows page children; this opens only from its button
+            thrPage._searchIgnore = true
             -- The unlock-mode cycle can leave this lazily-built frame with an undefined rect, so capture the resolved anchors: ToggleFrame re-asserts them before every Show to force a rect recompute.
             local _thrPts = {}
             for p = 1, thrPage:GetNumPoints() do _thrPts[p] = { thrPage:GetPoint(p) } end
@@ -2939,6 +3001,29 @@ initFrame:SetScript("OnEvent", function(self)
             end, repaint = RepaintRows, gen = PoolGen(thrPage) }
             thrPage:SetScript("OnShow", function(self) ThrEditorShown(self, ed) end)
             thrPage:SetScript("OnHide", ThrEditorHidden)
+            local content = parent:GetParent()
+            thrPage:HookScript("OnShow", function(self)
+                -- One editor at a time, so the other section's rows come back
+                if _openThrPage and _openThrPage ~= self then _openThrPage:Hide() end
+                _openThrPage = self
+                -- A search-shortened page can end above the editor: stretch it while open
+                local top, hb = content:GetTop(), cfg.pageHdr:GetBottom()
+                if not (top and hb) then return end
+                local need = top - hb + self:GetHeight() + 30
+                if need > content:GetHeight() then
+                    self._grewFrom = content:GetHeight()
+                    content:SetHeight(need)
+                    self._grewTo = content:GetHeight()
+                end
+            end)
+            thrPage:HookScript("OnHide", function(self)
+                if _openThrPage == self then _openThrPage = nil end
+                -- Undo the stretch unless a search pass has resized the page since
+                if self._grewTo and math.abs(content:GetHeight() - self._grewTo) < 0.5 then
+                    content:SetHeight(self._grewFrom)
+                end
+                self._grewFrom, self._grewTo = nil, nil
+            end)
             local obg = thrPage:CreateTexture(nil, "BACKGROUND"); obg:SetAllPoints()
             obg:SetColorTexture(13 / 255, 17 / 255, 25 / 255, 1)
             -- 1px center divider in the global BORDER style
@@ -4008,7 +4093,7 @@ initFrame:SetScript("OnEvent", function(self)
     end
 
     -- Rows the Blizzard kit replaces but the classic cast bar leaves to the
-    -- user (its background colour and opacity): gated only while Blizzard
+    -- user (its background color and opacity): gated only while Blizzard
     -- Style renders, live under Classic WoW UI. Returns cfg for inline use.
     function ns.ERB_CastBlizzOnlyGate(cfg)
         if EllesmereUI.BlizzStyle.Active("castbar") == "blizzard" then
@@ -4225,7 +4310,7 @@ initFrame:SetScript("OnEvent", function(self)
         end
         local fillOp = (cb.fillOpacity or 100) / 100
         if blizzKit then
-            -- The stock fill art is pre-coloured; the live bar skips its colour pass too.
+            -- The stock fill art is pre-colored; the live bar skips its color pass too.
             fillTex:SetVertexColor(1, 1, 1, 1)
         elseif cb.gradientEnabled then
             local dir = cb.gradientDir or "HORIZONTAL"

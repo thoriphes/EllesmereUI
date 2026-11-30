@@ -199,7 +199,7 @@ local function InitBuffBarsPage(PP, DB, Refresh, FONT_PATH, GetCDMOptOutline, Ga
                 local spInfo = C_Spell and C_Spell.GetSpellInfo and C_Spell.GetSpellInfo(cfg.spellID)
                 iconID = spInfo and spInfo.iconID
             end
-            wrap._icon._tex:SetTexture(iconID or 134400)
+            ns.SetTBBIconTexture(wrap._icon, iconID or 134400)
         end
         -- Unassigned: dim ALL bar content (fill/texts/icon/border) under a black overlay
         -- frame with a centered hint, above the bar's own layers so it draws over the fill/gradient stack.
@@ -604,8 +604,11 @@ local function InitBuffBarsPage(PP, DB, Refresh, FONT_PATH, GetCDMOptOutline, Ga
         if _tbbSpellPickerMenu then _tbbSpellPickerMenu:Hide() end
     end)
 
-    -- Show the "Custom Buff ID" popup with Spell ID + Duration fields
-    local function ShowCustomBuffIDPopup(anchorFrame, barCfg, onChanged)
+    -- Show the "Custom Buff ID" popup with Spell ID + Duration fields, or with
+    -- cooldown set the "Custom Cooldown ID" popup (Spell ID alone): a cooldown
+    -- tracking bar for any spell the character knows, which the cooldown bar
+    -- engine draws from the spell's own cooldown (EUI_CDM_BuffBarCooldown.lua).
+    local function ShowCustomBuffIDPopup(anchorFrame, barCfg, onChanged, cooldown)
         local popupName = "EUI_TBB_CustomBuffPopup"
         local popup = _G[popupName]
         if not popup then
@@ -633,6 +636,8 @@ local function InitBuffBarsPage(PP, DB, Refresh, FONT_PATH, GetCDMOptOutline, Ga
             title:SetPoint("TOP", popup, "TOP", 0, -18)
             title:SetTextColor(1, 1, 1, 1)
             title:SetText(EllesmereUI.L("Custom Buff ID"))
+            popup._title = title
+            popup._fullH = POPUP_H
 
             local sidLbl = popup:CreateFontString(nil, "OVERLAY")
             sidLbl:SetFont(FONT_PATH, 11, GetCDMOptOutline())
@@ -667,6 +672,7 @@ local function InitBuffBarsPage(PP, DB, Refresh, FONT_PATH, GetCDMOptOutline, Ga
             durLbl:SetPoint("TOPLEFT", sidBox, "BOTTOMLEFT", 0, -12)
             durLbl:SetTextColor(0.7, 0.7, 0.7, 1)
             durLbl:SetText(EllesmereUI.L("Duration (seconds)"))
+            popup._durLbl = durLbl
 
             local durBox = CreateFrame("EditBox", nil, popup)
             durBox:SetSize(180, 28)
@@ -735,8 +741,18 @@ local function InitBuffBarsPage(PP, DB, Refresh, FONT_PATH, GetCDMOptOutline, Ga
             _G[popupName] = popup
         end
 
-        local curSID = (barCfg.spellID and barCfg.spellID > 0 and not barCfg.popularKey) and barCfg.spellID or nil
-        local curDur = barCfg.customDuration or nil
+        -- Dress the shared popup for its mode: the cooldown form has no duration.
+        popup._title:SetText(EllesmereUI.L(cooldown and "Custom Cooldown ID" or "Custom Buff ID"))
+        popup._durLbl:SetShown(not cooldown)
+        popup._durBox:SetShown(not cooldown)
+        popup._status:ClearAllPoints()
+        popup._status:SetPoint("TOP", cooldown and popup._sidBox or popup._durBox, "BOTTOM", 0, -6)
+        popup:SetHeight(cooldown and (popup._fullH - 50) or popup._fullH)
+
+        local isCd = barCfg.trackType == "cooldown"
+        local curSID = (barCfg.spellID and barCfg.spellID > 0 and not barCfg.popularKey
+            and (isCd == (cooldown and true or false))) and barCfg.spellID or nil
+        local curDur = (not cooldown) and barCfg.customDuration or nil
         popup._sidBox:SetText(curSID and tostring(curSID) or "")
         popup._durBox:SetText(curDur and tostring(curDur) or "")
         popup._status:SetText("")
@@ -758,6 +774,22 @@ local function InitBuffBarsPage(PP, DB, Refresh, FONT_PATH, GetCDMOptOutline, Ga
             if not sid or sid <= 0 then SetStatus("Enter a valid spell ID"); return end
             sid = math.floor(sid)
             if not C_Spell.GetSpellName(sid) then SetStatus("Unknown spell ID"); return end
+            if cooldown then
+                popup._dimmer:Hide()
+                barCfg.spellID        = sid
+                barCfg.spellIDs       = nil
+                barCfg.popularKey     = nil
+                barCfg.glowBased      = nil
+                barCfg.customDuration = nil
+                barCfg.trackType      = "cooldown"
+                barCfg.baseSpellID    = nil
+                barCfg.name           = C_Spell.GetSpellName(sid)
+                barCfg.customName     = nil
+                Refresh()
+                ns.BuildTrackedBuffBars()
+                if onChanged then onChanged() end
+                return
+            end
             if not dur or dur <= 0 then SetStatus("Enter a duration in seconds"); return end
             dur = math.floor(dur)
             popup._dimmer:Hide()
@@ -846,6 +878,43 @@ local function InitBuffBarsPage(PP, DB, Refresh, FONT_PATH, GetCDMOptOutline, Ga
         csItem:SetScript("OnClick", function()
             menu:Hide()
             ShowCustomBuffIDPopup(anchorFrame, barCfg, onChanged)
+        end)
+        mH = mH + ITEM_H
+
+        -- "Custom Cooldown ID": a cooldown bar for any spell by its ID (the
+        -- Cooldowns list below offers only Blizzard's catalog). Selected while the
+        -- bar tracks a cooldown that list does not hold.
+        local cdSpells = ns.GetCDMSpellsForBar and ns.GetCDMSpellsForBar("cooldowns") or {}
+        local isCustomCdSelected = false
+        if barCfg.trackType == "cooldown" and not barCfg.popularKey and not barCfg.spellIDs
+           and barCfg.spellID and barCfg.spellID > 0 then
+            isCustomCdSelected = true
+            for _, sp in ipairs(cdSpells) do
+                if sp.spellID == barCfg.spellID then isCustomCdSelected = false; break end
+            end
+        end
+        local ccItem = CreateFrame("Button", nil, inner)
+        ccItem:SetHeight(ITEM_H)
+        ccItem:SetPoint("TOPLEFT", inner, "TOPLEFT", 1, -mH)
+        ccItem:SetPoint("TOPRIGHT", inner, "TOPRIGHT", -1, -mH)
+        ccItem:SetFrameLevel(menu:GetFrameLevel() + 2)
+        local ccHl = ccItem:CreateTexture(nil, "ARTWORK", nil, -1)
+        ccHl:SetAllPoints(); ccHl:SetColorTexture(1, 1, 1, 0)
+        local ccLbl = ccItem:CreateFontString(nil, "OVERLAY")
+        ccLbl:SetFont(FONT_PATH, 11, GetCDMOptOutline())
+        ccLbl:SetPoint("LEFT", 10, 0)
+        ccLbl:SetJustifyH("LEFT")
+        ccLbl:SetText(EllesmereUI.L("Custom Cooldown ID"))
+        local function PaintCc()
+            local s = isCustomCdSelected
+            ccLbl:SetTextColor(s and 1 or tDimR, s and 1 or tDimG, s and 1 or tDimB, s and 1 or tDimA)
+        end
+        PaintCc()
+        ccItem:SetScript("OnEnter", function() ccLbl:SetTextColor(1,1,1,1); ccHl:SetColorTexture(1,1,1,hlA) end)
+        ccItem:SetScript("OnLeave", function() PaintCc(); ccHl:SetColorTexture(1,1,1,0) end)
+        ccItem:SetScript("OnClick", function()
+            menu:Hide()
+            ShowCustomBuffIDPopup(anchorFrame, barCfg, onChanged, true)
         end)
         mH = mH + ITEM_H
 
@@ -1104,8 +1173,8 @@ local function InitBuffBarsPage(PP, DB, Refresh, FONT_PATH, GetCDMOptOutline, Ga
         end
 
         -- "Cooldowns" section: pick a spell COOLDOWN to track instead of a buff
-        -- (cfg.trackType="cooldown"), sourced from Essential+Utility pools + settings catalog; skipped when empty.
-        local cdSpells = ns.GetCDMSpellsForBar and ns.GetCDMSpellsForBar("cooldowns") or {}
+        -- (cfg.trackType="cooldown"), sourced from Essential+Utility pools + settings catalog
+        -- (cdSpells, read above for the Custom Cooldown ID entry); skipped when empty.
         if #cdSpells > 0 then
             local cdDiv = inner:CreateTexture(nil, "ARTWORK")
             cdDiv:SetHeight(1); cdDiv:SetColorTexture(1, 1, 1, 0.10)
@@ -1953,7 +2022,7 @@ local function InitBuffBarsPage(PP, DB, Refresh, FONT_PATH, GetCDMOptOutline, Ga
                                 ns.FOCUSKICK_SOUND_PATHS, names, ns.FOCUSKICK_SOUND_ORDER)
                             values._menuOpts.anchor = "RIGHT"
                             -- Match the CDM icon menu's flyouts: the CDM options font at 11 and
-                            -- the speaker atlas in its own colour.
+                            -- the speaker atlas in its own color.
                             values._menuOpts.labelFont = { FONT_PATH, 11, GetCDMOptOutline() }
                             values._menuOpts.iconNativeColor = true
                             local refresh
@@ -2823,7 +2892,7 @@ local function InitBuffBarsPage(PP, DB, Refresh, FONT_PATH, GetCDMOptOutline, Ga
             prDDBg:SetAllPoints()
             prDDBg:SetColorTexture(EllesmereUI.DD_BG_R, EllesmereUI.DD_BG_G, EllesmereUI.DD_BG_B, EllesmereUI.DD_BG_A)
             local prDDBrd = EllesmereUI.MakeRoundedBorder(prDD, 1, 1, 1, EllesmereUI.DD_BRD_A, prDDBg)
-            -- Resting alpha on the text colour, the channel PrApplyNormal /
+            -- Resting alpha on the text color, the channel PrApplyNormal /
             -- PrApplyHover write, so a hover and leave land back on it.
             local prDDLbl = EllesmereUI.MakeFont(prDD, 13, nil, 1, 1, 1, EllesmereUI.DD_TXT_A)
             prDDLbl:SetJustifyH("LEFT")
@@ -3516,6 +3585,40 @@ local function InitBuffBarsPage(PP, DB, Refresh, FONT_PATH, GetCDMOptOutline, Ga
                   bd.texture = v; RefreshTBB()
               end })
         );  y = y - h
+        -- Inline cog on Bar Texture: Textured Background (greyed with the dropdown).
+        do
+            local tbbTexRow = _  -- the row DualRow just returned
+            EllesmereUI.BuildInlineCog(tbbTexRow._rightRegion, {
+                -- Classic keeps the user's texture and background: only Blizzard Style blocks it.
+                disabled = function() return EllesmereUI.BlizzStyle.Active("cdmbars") == "blizzard" end,
+                disabledTooltip = function() return EllesmereUI.BlizzStyle.Label("cdmbars") end,
+                requireState = "disabled",
+                title = "Texture Settings",
+                rows = {
+                    { type = "toggle", label = "Textured Background",
+                      tooltip = "Draws the bar texture on the background too.",
+                      disabled = function()
+                          local bd = SelectedTBB(); if not bd or (bd.texture or "none") == "none" then return true end
+                          -- As live: flat while the fill (or its gradient, EUI style only) is see-through.
+                          if (bd.fillA or 1) < 1 then return true end
+                          return bd.gradientEnabled and not EllesmereUI.BlizzStyle.Get("cdmbars") and (bd.gradientA or 1) < 1
+                      end,
+                      disabledTooltip = function()
+                          local bd = SelectedTBB()
+                          if not bd or (bd.texture or "none") == "none" then
+                              return "This option requires a Bar Texture other than None."
+                          end
+                          return "This option requires a fully opaque Fill Color."
+                      end,
+                      rawTooltip = true,
+                      get = function() local bd = SelectedTBB(); return (bd and bd.textureBg) or false end,
+                      set = function(v)
+                          local bd = SelectedTBB(); if not bd then return end
+                          bd.textureBg = v and true or false; RefreshTBB()
+                      end },
+                },
+            })
+        end
 
         -- Name Text (dropdown + cog) | Duration Text (dropdown + cog)
         local TBB_POS_VALUES = { none = "None", center = "Center", top = "Top", bottom = "Bottom", left = "Left", right = "Right" }
@@ -4115,7 +4218,7 @@ local function InitBuffBarsPage(PP, DB, Refresh, FONT_PATH, GetCDMOptOutline, Ga
         -- Visibility: one control, the shared axis list plus the TBB-only Hide When
         -- Inactive row (single-lane, so it rides in as an extraItem). No mouseover for
         -- CDM-family bars; "Only In Combat" is the In Combat axis.
-        local _, tbbVisH = EllesmereUI.BuildVisibilityRow(W, parent, y,
+        local tbbVisRow, tbbVisH = EllesmereUI.BuildVisibilityRow(W, parent, y,
             { getStore = SelectedTBB, legacyKey = "barVisibility",
               caps = { partyIncludesRaid = false, noMouseover = true, luaDragonriding = true },
               onChanged = function() RefreshTBB() end,
@@ -4142,8 +4245,29 @@ local function InitBuffBarsPage(PP, DB, Refresh, FONT_PATH, GetCDMOptOutline, Ga
               getValue = function() local bd = SelectedTBB(); return bd and bd.iconDisplay or "none" end,
               setValue = function(v)
                   local bd = SelectedTBB(); if not bd then return end
-                  bd.iconDisplay = v; RefreshTBB()
+                  bd.iconDisplay = v; RefreshTBB(); EllesmereUI:RefreshPage()
               end });  y = y - tbbVisH
+        EllesmereUI.BuildInlineCog(tbbVisRow._rightRegion, {
+            title = "Icon Settings", tip = "Icon Settings",
+            disabled = function()
+                local bd = SelectedTBB()
+                return EllesmereUI.BlizzStyle.Get("cdmbars") or not bd or (bd.iconDisplay or "none") == "none"
+            end,
+            disabledTooltip = function()
+                if EllesmereUI.BlizzStyle.Get("cdmbars") then return EllesmereUI.BlizzStyle.Label("cdmbars") end
+                return "This option requires an icon position to be selected."
+            end,
+            requireState = "disabled",
+            rows = {
+                { type = "toggle", label = "Show Icon Divider",
+                  tooltip = "Use the bar's border style, size and color between the icon and the fill.",
+                  get = function() local bd = SelectedTBB(); return bd and bd.showIconDivider == true end,
+                  set = function(v)
+                      local bd = SelectedTBB(); if not bd then return end
+                      bd.showIconDivider = v; RefreshTBB()
+                  end },
+            },
+        })
 
         -- Opacity | Background Color (moved up from its old trailing half-row below)
         local iconRow
@@ -4270,7 +4394,7 @@ local function InitBuffBarsPage(PP, DB, Refresh, FONT_PATH, GetCDMOptOutline, Ga
             local function UpdateSwatchStates()
                 local bd = SelectedTBB()
                 local isAuto = false
-                -- Blizzard Style keeps the flat atlas fill, so the gradient end colour is inert there.
+                -- Blizzard Style keeps the flat atlas fill, so the gradient end color is inert there.
                 local noGrad = not bd or not bd.gradientEnabled or EllesmereUI.BlizzStyle.Get("cdmbars")
                 -- Fill swatch: disabled in auto mode
                 if isAuto then fillSwatch:SetAlpha(0.3); fillBlock:Show()
@@ -4343,6 +4467,24 @@ local function InitBuffBarsPage(PP, DB, Refresh, FONT_PATH, GetCDMOptOutline, Ga
             end
             -- Inline border color swatch on Border Size (right region); none
             -- under Classic WoW UI, whose slider sizes the vanilla frame.
+            EllesmereUI.BuildInlineCog(tbbBsRow._rightRegion, {
+                title = "Corner Radius", tip = "Corner Radius",
+                disabled = function()
+                    local bd = SelectedTBB()
+                    return EllesmereUI.BlizzStyle.Get("cdmbars") or not bd or not EllesmereUI.RoundedStyleOK(bd.borderTexture)
+                end,
+                disabledTooltip = function()
+                    if EllesmereUI.BlizzStyle.Get("cdmbars") then return EllesmereUI.BlizzStyle.Label("cdmbars") end
+                    return "This option requires the Solid, Glow or Shadow border style."
+                end,
+                requireState = "disabled",
+                rows = { EllesmereUI.AuraRadiusRow(
+                    function() local bd = SelectedTBB(); return bd and bd.borderCornerRadius or 0 end,
+                    function(v)
+                        local bd = SelectedTBB()
+                        if bd then bd.borderCornerRadius = v; RefreshTBB() end
+                    end) },
+            })
             if EllesmereUI.BlizzStyle.Active("cdmbars") ~= "classic" then
                 local rgn = tbbBsRow._rightRegion
                 local ctrl = rgn._control
@@ -4357,7 +4499,7 @@ local function InitBuffBarsPage(PP, DB, Refresh, FONT_PATH, GetCDMOptOutline, Ga
                         bd.borderR, bd.borderG, bd.borderB = r, g, b; RefreshTBB()
                     end,
                     false, 20)
-                PP.Point(borderSwatch, "RIGHT", ctrl, "LEFT", -8, 0)
+                PP.Point(borderSwatch, "RIGHT", rgn._lastInline or ctrl, "LEFT", -8, 0)
                 EllesmereUI.RegisterWidgetRefresh(function() updateBorderSwatch() end)
                 EllesmereUI.BlizzStyle.BlockInline("cdmbars", borderSwatch)
             end

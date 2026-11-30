@@ -905,7 +905,6 @@ BuildAllCDMBars = function()
     ns.RescanCdReadySoundFlag()   -- set the Audio Effect on CD Ready gate (once) before refresh
     ns.RescanBuffReplaceFlag()    -- set the Replace with Buff gate (once) before the route map
     ns.RescanCustomItemFlag()     -- set the custom-item buff-injection gate (once)
-    ns.RescanCustomForceCountFlag() -- set the "Show Charges" custom-spell gate (once)
     ns.RescanCustomRangeColorFlag() -- set the "Out of Range Coloring" custom-spell gate (once)
     ns.RescanReverseSwipeFlag()   -- set the Reverse Swipe gate (once) before refresh
     ns.RescanThresholdTextFlag()  -- set the Threshold Text gate (once) before refresh
@@ -1166,7 +1165,15 @@ function ns.NormalizeRacialAssignments()
                     -- (the custom-bar copy when one exists, see keeperList).
                     kept = true
                 elseif not activePresent and not kept then
-                    -- No active racial anywhere: promote this foreign one.
+                    -- No active racial anywhere: promote this foreign one. Its
+                    -- per-icon settings (the profile's Custom Active State entry)
+                    -- follow the slot when this character's racial has none of
+                    -- its own; an entry it already has is left as it is.
+                    local cas = p.customActiveStates
+                    if cas and type(cas[sid]) == "table" and cas[active] == nil then
+                        cas[active] = EllesmereUI.Lite.DeepCopy(cas[sid])
+                        ns._cdmResGen = (ns._cdmResGen or 0) + 1
+                    end
                     list[i] = active
                     kept = true
                     ns._spellOrderDirty = true

@@ -1070,6 +1070,20 @@ local function BuildCoreFields(frame, fontPath, sy, cfg, apply, isBuff)
             { type = "slider", label = "Precise Below (minutes, 0 = off)", min = 0, max = 90, step = 1,
               get = function() return cfg.durationPrecisionThreshold and cfg.durationPrecisionThreshold / 60 or 0 end,
               set = function(v) cfg.durationPrecisionThreshold = v > 0 and math.floor(v * 60 + 0.5) or nil; apply() end },
+            { type = "slider", label = "Decimals Below (seconds, 0 = off)", min = 0, max = 10, step = 1,
+              get = function() return cfg.durationDecimalThreshold or 0 end,
+              set = function(v) cfg.durationDecimalThreshold = v > 0 and v or nil; apply() end },
+            { type = "slider", label = "Color Below (seconds, 0 = off)", min = 0, max = 30, step = 1,
+              get = function() return cfg.durationColorBelowThreshold or 0 end,
+              set = function(v) cfg.durationColorBelowThreshold = v > 0 and v or nil; apply() end },
+            { type = "colorpicker", label = "Color When Below",
+              disabled = function() return not cfg.durationColorBelowThreshold end,
+              disabledTooltip = EllesmereUI.DisabledTooltip("Color Below"),
+              get = function() return cfg.durationColorBelowR or 1, cfg.durationColorBelowG or 0.25, cfg.durationColorBelowB or 0.25 end,
+              set = function(r, g, b)
+                  cfg.durationColorBelowR, cfg.durationColorBelowG, cfg.durationColorBelowB = r, g, b
+                  apply()
+              end },
         } })
         local swatch, updateSwatch = EllesmereUI.BuildColorSwatch(
             rgn, dsRow:GetFrameLevel() + 3,
@@ -1235,7 +1249,7 @@ local function BuildDisplayFields(frame, fontPath, sy, cfg, apply, isBuff)
             rows = borderCogRows,
         })
         local function UpdateBorderCogVisibility()
-            if cogBtn then cogBtn:SetShown((cfg.borderTexture or "solid") ~= "solid"
+            if cogBtn then cogBtn:SetShown((cfg.borderTexture or "solid") ~= "solid" and cfg.borderTexture ~= ""
                 and not IsMaskShape(cfg.iconShape)
                 and not EllesmereUI.BlizzStyle.Get("playerauras")) end
         end
@@ -1357,6 +1371,14 @@ local function BuildDisplayFields(frame, fontPath, sy, cfg, apply, isBuff)
     ); sy = sy - hh
     do
         local rgn = styleRow._rightRegion
+        EllesmereUI.BuildInlineCog(rgn, EllesmereUI.AuraRadiusCogCfg(cfg.borderTexture,
+            function() return cfg.borderCornerRadius or 0 end,
+            function(v) cfg.borderCornerRadius = v; apply() end,
+            function() return IsMaskShape(cfg.iconShape) or EllesmereUI.BlizzStyle.Get("playerauras") end,
+            function()
+                if EllesmereUI.BlizzStyle.Get("playerauras") then return EllesmereUI.BlizzStyle.Label("playerauras") end
+                return "This option requires a non-custom shape to be selected"
+            end))
         local swatch, updateSwatch = EllesmereUI.BuildColorSwatch(
             rgn, styleRow:GetFrameLevel() + 3,
             function()
@@ -1380,6 +1402,7 @@ local function BuildDisplayFields(frame, fontPath, sy, cfg, apply, isBuff)
         end
         local function CopyBorderTo(entry)
             entry.cfg.borderSize = cfg.borderSize
+            entry.cfg.borderCornerRadius = cfg.borderCornerRadius or 0
             -- The exact size travels with its step, verbatim (string/false/nil);
             -- a target whose value was set is cleared with false, never nil.
             local px = cfg.borderSizePx
@@ -1399,7 +1422,7 @@ local function BuildDisplayFields(frame, fontPath, sy, cfg, apply, isBuff)
         end
         EllesmereUI.BuildSyncIcon({
             region  = rgn,
-            tooltip = "Apply Border Size and Color to all Bars",
+            tooltip = "Apply Border Size, Corner Radius and Color to all Bars",
             onClick = function()
                 for _, entry in ipairs(PabAllBarEntries()) do
                     if entry.cfg ~= cfg then CopyBorderTo(entry) end
@@ -1413,6 +1436,7 @@ local function BuildDisplayFields(frame, fontPath, sy, cfg, apply, isBuff)
                     local c = entry.cfg
                     if (c.borderSize or 1) ~= size or (c.borderR or 0) ~= r or (c.borderG or 0) ~= g
                         or (c.borderB or 0) ~= b or (c.borderA or 1) ~= a
+                        or (c.borderCornerRadius or 0) ~= (cfg.borderCornerRadius or 0)
                         or (c.borderSizePx or false) ~= (cfg.borderSizePx or false) then
                         return false
                     end
@@ -1717,7 +1741,7 @@ local function BuildDispelColorFields(frame, fontPath, sy, cfg, apply)
     end
 
     -- Blizzard Style paints the stock per-type border art, so the palette has
-    -- nothing to colour: the whole section stays out (fully gated rows hide).
+    -- nothing to color: the whole section stays out (fully gated rows hide).
     if EllesmereUI.BlizzStyle.Get("playerauras") then return sy end
 
     _, hh = W:SectionHeader(frame, "DISPEL COLORS", sy); sy = sy - hh

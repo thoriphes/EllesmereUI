@@ -31,13 +31,19 @@ function ns.CharSheetStyle()
     return v
 end
 function ns.CharSheetStock() return ns.CharSheetStyle() ~= "eui" end
+-- WoW Forever: the Show Average Item Level toggles (on unless false); retail always on.
+local function AvgIlvlOn(key)
+    return not (EllesmereUI.IS_FOREVER and EllesmereUIDB and EllesmereUIDB[key] == false)
+end
+function ns.CharSheetShowAvgIlvl() return AvgIlvlOn("charSheetShowAvgIlvl") end
+function ns.InspectShowAvgIlvl() return AvgIlvlOn("inspectShowAvgIlvl") end
 -- Blizz Default on WoW Forever: the slot text on Blizzard's Forever sheet.
 -- False off Forever.
 function ns.CharSheetForever()
     return EllesmereUI.IS_FOREVER == true and ns.CharSheetStock()
 end
 -- Stock styles' "Blizzard UI Color" (on unless turned off): every stat
--- category in Blizzard's yellow in place of its own colour. nil when it does
+-- category in Blizzard's yellow in place of its own color. nil when it does
 -- not apply (always under the EllesmereUI look).
 -- Stock styles: Blizzard's stats pane parked off-screen (method calls, never
 -- Hide) so the EllesmereUI stats section, a child of the pane anchored over
@@ -55,7 +61,8 @@ function ns.CharSheetParkStatsPane()
 end
 function ns.CharSheetBlizzColor()
     if not ns.CharSheetStock() then return nil end
-    if EllesmereUIDB and EllesmereUIDB.charSheetBlizzColors == false then return nil end
+    -- WoW Forever has no control for it: always on under Blizz Default there.
+    if not EllesmereUI.IS_FOREVER and EllesmereUIDB and EllesmereUIDB.charSheetBlizzColors == false then return nil end
     local c = ns._csBlizzYellow
     if not c then
         local n = _G.NORMAL_FONT_COLOR
@@ -290,7 +297,6 @@ end
 -- frame without distorting: native aspect 561x433, and on resize the tex coords
 -- are recomputed centered, cropping the overflow. Returns bg, overlay.
 function ns.SheetBackdrop(frame)
-    local BG_ASPECT = 561 / 433
     local bg = frame:CreateTexture(nil, "BACKGROUND", nil, -8)
     bg:SetTexture("Interface\\AddOns\\EllesmereUI\\media\\modern_blizz.png")
     bg:SetAllPoints(frame)
@@ -299,30 +305,7 @@ function ns.SheetBackdrop(frame)
     overlay:SetColorTexture(0, 0, 0, 0.62)
     overlay:SetAllPoints(frame)
 
-    local BASE_L, BASE_R, BASE_T, BASE_B = 0.25, 1, 0, 0.75
-    local BASE_U = BASE_R - BASE_L  -- 0.75
-    local BASE_V = BASE_B - BASE_T  -- 0.75
-    local function UpdateBgTexCoords()
-        local fw, fh = frame:GetSize()
-        -- Secrecy test BEFORE the zero check: that check is itself a
-        -- comparison and throws on a secret size. Matches the engine.
-        if issecretvalue and (issecretvalue(fw) or issecretvalue(fh)) then return end
-        if fw == 0 or fh == 0 then return end
-        local frameAspect = fw / fh
-        if frameAspect > BG_ASPECT then
-            local visV = BASE_V * (BG_ASPECT / frameAspect)
-            local trimV = (BASE_V - visV) / 2
-            bg:SetTexCoord(BASE_L, BASE_R, BASE_T + trimV, BASE_B - trimV)
-        else
-            local visU = BASE_U * (frameAspect / BG_ASPECT)
-            local trimU = (BASE_U - visU) / 2
-            bg:SetTexCoord(BASE_L + trimU, BASE_R - trimU, BASE_T, BASE_B)
-        end
-    end
-    -- One script hook instead of three setter hooks; also fires for
-    -- anchor-driven resizes (same shape as WSkin.Shell).
-    frame:HookScript("OnSizeChanged", UpdateBgTexCoords)
-    UpdateBgTexCoords()
+    ns.WSkin.FitBackdropOnResize(frame, bg)
     return bg, overlay
 end
 
@@ -501,12 +484,10 @@ local function PreSkinCharacterSheet()
     local bg, bgOverlay = ns.SheetBackdrop(frame)
     GetFFD(frame).bg = bg
     GetFFD(frame).bgOverlay = bgOverlay
-    -- Standard window-reskin border (AdventureMap_TopBorder atlas), as on every skinned window.
-    if ns.WSkin and ns.WSkin.AtlasBorder then ns.WSkin.AtlasBorder(frame) end
-    -- Lets the Modern flat backdrop live-swap in for the atlas when the user picks Modern here.
     if ns.WSkin and ns.WSkin.AdoptShell then
-        ns.WSkin.AdoptShell("charsheet", frame, bg, GetFFD(frame).bgOverlay)
+        ns.WSkin.AdoptShell("charsheet", frame, bg, bgOverlay)
     end
+    if ns.WSkin and ns.WSkin.AtlasBorder then ns.WSkin.AtlasBorder(frame) end
 
     -- PlayerModel: SetUnit("player") natively follows shapeshift forms and Dracthyr Visage. Backdrop + hover glow live on a sibling frame (the 3D model draws on top).
     -- Its level (and the text overlays' after it) comes from CharacterFrame's own, never a fixed
@@ -814,7 +795,7 @@ local function PreSkinCharacterSheet()
             local iconTexture = _G[slotName .. "IconTexture"]
             if iconTexture then
                 local z = (EllesmereUIDB and EllesmereUIDB.charSheetIconZoom) or 0.07
-                iconTexture:SetTexCoord(z, z, z, 1 - z, 1 - z, z, 1 - z, 1 - z)
+                ns.WSkin.SetIconCrop(iconTexture, z)
             end
             local normalTexture = _G[slotName .. "NormalTexture"]
             if normalTexture then
@@ -2554,7 +2535,7 @@ local function SkinCharacterSheet()
 
                 local value = sectionContainer:CreateFontString(nil, "OVERLAY")
                 value:SetFont(fontPath, 10, "")
-                -- "Blizzard UI Color" colours only the titles; values take the label grey.
+                -- "Blizzard UI Color" colors only the titles; values take the label grey.
                 if ns.CharSheetBlizzColor() then
                     value:SetTextColor(0.7, 0.7, 0.7, 0.8)
                 else
@@ -3081,7 +3062,7 @@ local function SkinCharacterSheet()
 
         if slot.icon then
             local z = (EllesmereUIDB and EllesmereUIDB.charSheetIconZoom) or 0.07
-            slot.icon:SetTexCoord(z, 1 - z, z, 1 - z)
+            ns.WSkin.SetIconCrop(slot.icon, z)
         end
 
         local normalTexture = _G[slotName .. "NormalTexture"]
@@ -3632,7 +3613,7 @@ local function SkinCharacterSheet()
             -- longer names.
             label:SetPoint("RIGHT", button, "RIGHT", -24, 0)
             -- Gold set names read white here; red (items missing) and the
-            -- green New Set label stay as Blizzard colours them.
+            -- green New Set label stay as Blizzard colors them.
             if button.setID then
                 local _, _, _, _, _, _, _, numLost = C_EquipmentSet.GetEquipmentSetInfo(button.setID)
                 if (numLost or 0) == 0 then label:SetTextColor(1, 1, 1, 1) end
@@ -4704,7 +4685,7 @@ end
 -- dropped. A post-hook on EquipmentFlyout_UpdateItems, so it re-applies after
 -- every fill (Blizzard re-shows and re-sizes its strips each time). Regions
 -- only, plus child frames: no key is ever written onto a flyout button, and
--- the rarity edge takes an explicit colour read off Blizzard's ring, so no
+-- the rarity edge takes an explicit color read off Blizzard's ring, so no
 -- method hook lands on the buttons either.
 do
     local function FlyoutSkinActive()
@@ -4724,7 +4705,7 @@ do
             if btn.icon then WSkin.SquareIcon(btn.icon) end
         end
         -- The ring is Blizzard's quality cue, rounded: hidden by alpha, its
-        -- colour carried over to the square edge on every fill.
+        -- color carried over to the square edge on every fill.
         local ring = btn.IconBorder
         if ring then ring:SetAlpha(0) end
         if btn.icon then
@@ -5067,7 +5048,7 @@ function EllesmereUI._refreshCharSheetIconZoom()
     for _, slotName in ipairs(EUI_ALL_SLOTS) do
         local slot = _G[slotName]
         if slot and slot.icon then
-            slot.icon:SetTexCoord(z, 1 - z, z, 1 - z)
+            ns.WSkin.SetIconCrop(slot.icon, z)
         end
     end
 end

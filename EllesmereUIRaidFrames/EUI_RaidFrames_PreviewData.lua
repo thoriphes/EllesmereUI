@@ -842,7 +842,8 @@ local function ApplyPreviewData(f, index, roles, classTokens)
         EllesmereUI.ApplyBorderStyle(f._border, bs, bc.r, bc.g, bc.b, s.borderAlpha or 1,
             s.borderTexture or "solid", s.borderTextureOffset, s.borderTextureOffsetY,
             s.borderTextureShiftX, s.borderTextureShiftY, "unitframes", bs, nil,
-            EllesmereUI.BorderPx(s.borderSizePx, bs, s.borderTexture or "solid"))
+            EllesmereUI.BorderPx(s.borderSizePx, bs, s.borderTexture or "solid"),
+            s.borderGradientEnabled and ns.RF_BorderGradientPainter(s))
         if f._ApplyBorderColor then f._ApplyBorderColor() end
     end
     -- Rounded corners, as on the live cells (stock styles stay square).
@@ -1041,6 +1042,8 @@ local function ApplyPreviewData(f, index, roles, classTokens)
             if border and dc then border[1], border[2], border[3] = dc.r, dc.g, dc.b end
             ns.RFC_ApplyAuraBorder(ddi._borderFrame, ddi._borderFrame, border,
                 (ddi._cooldown or ddi):GetFrameLevel())
+            EllesmereUI.PreviewAuraCorners(ddi, ddi._tex, ddi._cooldown, ddi._borderFrame,
+                border and border.cornerRadius, border and border.texture, border and border.size)
 
             if ddi._cooldown then ddi._cooldown:Hide() end
             if ddi._count then ddi._count:SetText("") end

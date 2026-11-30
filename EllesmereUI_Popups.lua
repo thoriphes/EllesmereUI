@@ -147,7 +147,7 @@ end
 
 -- Announcement action button, 38 tall: primary is bright, secondary dim. opts: w;
 -- secondary; hoverA (secondary border alpha on hover); hoverRGB {r,g,b} (secondary
--- hovers to that colour instead, border alpha 0.95); square (the square outline,
+-- hovers to that color instead, border alpha 0.95); square (the square outline,
 -- for a window that is square by design). The caller anchors it.
 function EllesmereUI.MakeActionButton(parent, font, text, r, g, b, opts)
     local secondary, hoverRGB = opts.secondary, opts.hoverRGB
@@ -188,8 +188,8 @@ function EllesmereUI.MakeActionButton(parent, font, text, r, g, b, opts)
 end
 
 -- Fading popup button (confirm and input popups): 125x27; text and border lerp from the
--- default to the hover colours over 0.1s. Exposes btn._lbl, btn._resetAnim and
--- btn._setColors (new colours, same argument order as the defaults below).
+-- default to the hover colors over 0.1s. Exposes btn._lbl, btn._resetAnim and
+-- btn._setColors (new colors, same argument order as the defaults below).
 -- square (optional): the square outline, for a window that is square by design.
 function EllesmereUI.MakePopupButton(parent, anchorPoint, anchorTo, anchorRef, xOff, yOff, defR, defG, defB, defA, hovR, hovG, hovB, hovA, bDefR, bDefG, bDefB, bDefA, bHovR, bHovG, bHovB, bHovA, square)
     local FADE_DUR = 0.1
@@ -232,7 +232,7 @@ function EllesmereUI.MakePopupButton(parent, anchorPoint, anchorTo, anchorRef, x
 
     btn._lbl = lbl
     btn._resetAnim = function() progress = 0; target = 0; Apply(0); btn:SetScript("OnUpdate", nil) end
-    -- Replaces the default and hover colours and repaints at the current hover progress.
+    -- Replaces the default and hover colors and repaints at the current hover progress.
     btn._setColors = function(...)
         defR, defG, defB, defA, hovR, hovG, hovB, hovA,
             bDefR, bDefG, bDefB, bDefA, bHovR, bHovG, bHovB, bHovA = ...
@@ -943,14 +943,15 @@ end
 --  Custom Input Popup  (matches EllesmereUI aesthetic, with EditBox)
 --  Usage:  EllesmereUI:ShowInputPopup({ title, message, placeholder, confirmText, cancelText, onConfirm, onCancel })
 --          onConfirm receives the entered text as its first argument. A copy box for
---          a link: initialText + selectText (starts selected) + hideCancel (one button).
+--          a link: initialText + selectText (starts selected) + hideCancel (one button)
+--          + allowEmpty (that button still closes it once the text is cut or deleted).
 --          infoTooltip (string or function) adds a hover info badge left of the input;
 --          infoTooltipOpts go to ShowWidgetTooltip, anchored to the popup frame.
 --          preview(text) returns a preview line (under the input, below previewLabel,
 --          in previewColor) and a hint line. complete(text, cursor) returns
 --          items { text, label, desc, detail }, from, to: a suggestion list under the input
 --          (Up/Down select, Tab inserts, Esc closes it). messageSize sets the message size,
---          messageColor { r, g, b[, a] } its colour (a red note). warning adds an
+--          messageColor { r, g, b[, a] } its color (a red note). warning adds an
 --          orange line under the input, redWarning a red one below it. numeric takes digits
 --          only. validate(text) runs on a confirm: a message it returns shows in red under
 --          the input and keeps the popup open. checkbox (a label) adds a box above the
@@ -1344,10 +1345,10 @@ function EllesmereUI:ShowInputPopup(opts)
     popup._info._tip = opts.infoTooltip
     popup._info._tipOpts = opts.infoTooltipOpts
     popup._info:SetShown(opts.infoTooltip ~= nil)
-    -- Optional colour swatch left of the input (opts.swatch = { get, onClick,
+    -- Optional color swatch left of the input (opts.swatch = { get, onClick,
     -- tooltip }), built on its first use. It is painted from get() -> r, g, b
     -- as the popup shows and each time the caller's onClick(swatch, repaint)
-    -- calls repaint(). The caller opens the colour picker, and an open one
+    -- calls repaint(). The caller opens the color picker, and an open one
     -- closes with the popup: before a confirm runs its callback, and when the
     -- popup is dismissed (so the picker's own cancel comes first).
     local sw = opts.swatch
@@ -1764,8 +1765,9 @@ end
 --  even one step fits); Shift on -/+ moves by the range's shiftStep when set.
 --  Built once per caller, dressed by opts.skin, refilled on every use:
 --    d:SetRange(step, max[, shiftStep]), d:SetValue(n), d:Current(),
---    d:Open(owner), d:FocusInput(); d._eb, d._extra, d._buttons[key].
---  opts: name, width, height, title, editWidth, maxLetters, extraLine,
+--    d:Open(owner[, xOffset]), d:FocusInput(); d._eb, d._extra, d._buttons[key].
+--    d._title, d._minus and d._plus are available for visual layout.
+--  opts: name, width, height, title, editWidth, maxLetters, extraLine, maxFormat,
 --    buttons = { { key, label, width, height, point ("BOTTOMLEFT", "BOTTOM" or
 --    "BOTTOMRIGHT"), onClick, tooltip (text, or a function read on every
 --    hover), tooltipOpts (ShowWidgetTooltip's opts), primary } }, onEnter, onChange(n),
@@ -1810,7 +1812,11 @@ function EllesmereUI.CreateQuantityDialog(opts)
     end
     function d:SetRange(step, top, shiftStep)
         d._step, d._max, d._shiftStep = math.max(step or 1, 1), top, shiftStep
-        d._maxLbl:SetText("/ " .. top)
+        if opts.maxFormat then
+            d._maxLbl:SetFormattedText(opts.maxFormat, top)
+        else
+            d._maxLbl:SetText("/ " .. top)
+        end
     end
     local function Nudge(dir)
         d:SetValue(d:Current() + dir * ((IsShiftKeyDown() and d._shiftStep) or d._step))
@@ -1890,9 +1896,9 @@ function EllesmereUI.CreateQuantityDialog(opts)
     end)
     EllesmereUI.RegisterEscapeClose(d)
 
-    function d:Open(owner)
+    function d:Open(owner, xOffset)
         d:ClearAllPoints()
-        d:SetPoint("BOTTOMLEFT", owner, "TOPLEFT", -4, 6)
+        d:SetPoint("BOTTOMLEFT", owner, "TOPLEFT", xOffset or -4, 6)
         d:Show()
     end
     -- Keyboard on the amount, or, with a controller cursor on screen, the
@@ -1905,8 +1911,11 @@ function EllesmereUI.CreateQuantityDialog(opts)
             eb:HighlightText()
         end
     end
+    d._title, d._minus, d._plus = title, minus, plus
     return d
 end
+
+EllesmereUI.QuantityDialogHasLayoutControls = true
 
 -- Blizzard's StackSplitFrame when it is open on owner and ours to take over:
 -- returns its max. Not when a key is still held in it (its OnHide replays key

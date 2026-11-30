@@ -46,7 +46,7 @@ local function MakeStyledButton(btn, text, fontSize, colours, onClick, square)
         brd = EllesmereUI.MakeRoundedBorder(btn, c[9], c[10], c[11], c[12], bg)
     end
     local lbl = MakeFont(btn, fontSize, nil, c[17], c[18], c[19])
-    -- The resting alpha lives in the text colour, as the hover scripts below set it
+    -- The resting alpha lives in the text color, as the hover scripts below set it
     -- (a region alpha on top would multiply with it after the first hover).
     lbl:SetTextColor(c[17], c[18], c[19], c[20])
     lbl:SetPoint("CENTER")
@@ -65,7 +65,7 @@ local function MakeStyledButton(btn, text, fontSize, colours, onClick, square)
     return bg, brd, lbl
 end
 
--- Pre-built colour arrays for the two button styles
+-- Pre-built color arrays for the two button styles
 local WB_COLOURS = {  -- Button hover style
     BTN_BG_R, BTN_BG_G, BTN_BG_B, BTN_BG_A,  BTN_BG_R, BTN_BG_G, BTN_BG_B, BTN_BG_HA,
     1, 1, 1, BTN_BRD_A,  1, 1, 1, BTN_BRD_HA,
@@ -274,7 +274,7 @@ local function IsPanelFamilyAnchor(region)
     return false
 end
 
--- opts (optional): { color = {r,g,b}, width = number } overrides text colour / forces width
+-- opts (optional): { color = {r,g,b}, width = number } overrides text color / forces width
 local function ShowWidgetTooltip(label, text, opts)
     -- Suppress in M+/raid/PvP combat: frame APIs return secret values in tainted execution; opts.force bypasses.
     if not (opts and opts.force) then
@@ -467,7 +467,7 @@ local function ResolveThemeColor(theme)
 end
 EllesmereUI.ResolveThemeColor = ResolveThemeColor
 
---- Internal: snap accent to all registered one-time elements (no transition). Colour objects are reused to avoid per-tick allocations.
+--- Internal: snap accent to all registered one-time elements (no transition). Color objects are reused to avoid per-tick allocations.
 local _gradStart = CreateColor(0, 0, 0, 0)
 local _gradEnd   = CreateColor(0, 0, 0, 0)
 
@@ -490,7 +490,7 @@ end
 
 --- Internal: apply accent instantly (for color picker dragging, resets, etc.)
 local function ApplyAccentLive(r, g, b)
-    -- Canonical colour table updated in place, then registered one-time elements
+    -- Canonical color table updated in place, then registered one-time elements
     ELLESMERE_GREEN.r, ELLESMERE_GREEN.g, ELLESMERE_GREEN.b = r, g, b
     UpdateAccentElements(r, g, b)
 
@@ -501,7 +501,7 @@ local function ApplyAccentLive(r, g, b)
     EllesmereUI:RefreshPage()
 end
 
---- SetActiveTheme: persists and applies with an animated transition. Changes only the options panel background; accent colour is independent (accent swatch / class colour toggle).
+--- SetActiveTheme: persists and applies with an animated transition. Changes only the options panel background; accent color is independent (accent swatch / class color toggle).
 EllesmereUI.SetActiveTheme = function(theme)
     if not EllesmereUIDB then EllesmereUIDB = {} end
     EllesmereUIDB.activeTheme = theme
@@ -633,6 +633,7 @@ end
 --  Opt-in item forms:
 --    "---"               a separator line
 --    isActive = true     accent label on a highlight while not hovered
+--    checked = boolean   keeps the menu open; onClick returns the new state
 --    tooltip = "..."     widget tooltip while hovered
 --    children = { ... }  a submenu of items, opened on hover (arrow on the row)
 --    isInput = true      a number box: getValue() fills it, Enter hands
@@ -674,7 +675,7 @@ local CTX_LOOKS = {
                 left = 8, right = -18, noWrap = true, ctxBg = true, popupBorder = true,
                 plainFont = true },
     -- atlas: the panel's art in place of its fill and borders (drawn past
-    -- its edges); lit: the hovered and active label colour.
+    -- its edges); lit: the hovered and active label color.
     meterForever = { rowH = 22, sepH = 7, pad = 0, size = 11, minW = 100, textPad = 50,
                 left = 8, right = -18, noWrap = true, ctxBg = true, popupBorder = true,
                 plainFont = true, atlas = "common-dropdown-bg", lit = { r = 1, g = 0.82, b = 0 } },
@@ -706,6 +707,7 @@ local function CtxRowEnter(row)
     end
     local item = row._item
     CtxPaint(row, true)
+    if item.checked ~= nil then row._checkWash:Show() end
     if item.tooltip then
         CtxRoot(row._panel)._tip = true
         EllesmereUI.ShowWidgetTooltip(row, item.tooltip)
@@ -725,6 +727,7 @@ local function CtxRowLeave(row)
         EllesmereUI.HideWidgetTooltip()
     end
     CtxPaint(row, item.isActive)
+    if item.checked ~= nil then row._checkWash:SetShown(item.checked) end
     -- A submenu stays open while the pointer moved into it.
     local sub = row._panel._sub
     if sub and item.children and not (sub:IsShown() and sub:IsMouseOver()) then
@@ -734,7 +737,16 @@ end
 
 local function CtxRowClick(row)
     local item = row._item
-    if row._disabled or item.children then return end
+    if row._disabled or not item or item.children then return end
+    if item.checked ~= nil then
+        local checked = item.onClick and item.onClick()
+        if type(checked) == "boolean" then
+            item.checked = checked
+            row._check:SetShown(checked)
+            row._checkWash:SetShown(checked or row:IsMouseOver())
+        end
+        return
+    end
     CtxRoot(row._panel):Hide()
     if item.onClick then item.onClick() end
 end
@@ -861,7 +873,12 @@ local function CtxRow(panel, i)
     row._panel = panel
     row:SetScript("OnEnter", CtxRowEnter)
     row:SetScript("OnLeave", CtxRowLeave)
-    row:SetScript("OnClick", CtxRowClick)
+    row:SetScript("OnClick", function(self)
+        local item = self._item
+        if item and (item.checked == nil or not CtxRoot(self._panel)._pickOnDown) then
+            CtxRowClick(self)
+        end
+    end)
     row:SetScript("OnMouseDown", CtxRowDown)
     panel._items[i] = row
     return row
@@ -972,6 +989,23 @@ local function CtxIcon(row)
     return icon
 end
 
+function EllesmereUI.CreateFlatCheckboxArt(parent)
+    local box = CreateFrame("Frame", nil, parent)
+    box:SetSize(14, 14)
+    local fill = box:CreateTexture(nil, "BACKGROUND")
+    fill:SetAllPoints()
+    fill:SetColorTexture(0.02, 0.02, 0.02, 1)
+    EllesmereUI.PP.CreateBorder(box, 0.25, 0.25, 0.25, 1, 1)
+    local tick = box:CreateTexture(nil, "OVERLAY")
+    tick:SetPoint("TOPLEFT", 3, -3)
+    tick:SetPoint("BOTTOMRIGHT", -3, 3)
+    tick:SetColorTexture(ELLESMERE_GREEN.r, ELLESMERE_GREEN.g, ELLESMERE_GREEN.b, 1)
+    local wash = box:CreateTexture(nil, "ARTWORK")
+    wash:SetAllPoints()
+    wash:SetColorTexture(1, 1, 1, 0.1)
+    return box, tick, wash
+end
+
 -- the small line under a label, made on first need
 local function CtxDesc(row)
     local d = row._desc
@@ -1024,7 +1058,7 @@ local function CtxLayout(panel, items, minW, fontKey)
                 if w > widest then widest = w end
                 mfs:SetFont(fontPath, size, outline)
             end
-            if item.icon then iconW = 22 end
+            if item.icon or item.checked ~= nil then iconW = 22 end
         end
     end
     mfs:SetText("")
@@ -1053,11 +1087,13 @@ local function CtxLayout(panel, items, minW, fontKey)
         if row._arrow then row._arrow:Hide() end
         if row._box then row._box:Hide() end
         if row._icon then row._icon:Hide() end
+        if row._checkbox then row._checkbox:Hide() end
         if row._rm then row._rm:Hide() end
         if row._desc then row._desc:Hide() end
         local desc = type(item) == "table" and item.desc
-        -- The label starts past the item's icon.
-        lbl:SetPoint("LEFT", row, "LEFT", look.left + ((type(item) == "table" and item.icon) and 22 or 0), desc and 6 or 0)
+        local checkbox = type(item) == "table" and item.checked ~= nil
+        local hasIcon = checkbox or (type(item) == "table" and item.icon)
+        lbl:SetPoint("LEFT", row, "LEFT", look.left + (hasIcon and 22 or 0), desc and 6 or 0)
         lbl:SetPoint("RIGHT", row, "RIGHT", look.right, desc and 6 or 0)
         local h = desc and look.rowH + 10 or look.rowH
         if item == "---" then
@@ -1078,7 +1114,15 @@ local function CtxLayout(panel, items, minW, fontKey)
                 d:SetTextColor(1, 1, 1, (item.isDisabled and item.isDisabled()) and 0.25 or 0.5)
                 d:Show()
             end
-            if item.icon then
+            if checkbox then
+                if not row._checkbox then
+                    row._checkbox, row._check, row._checkWash = EllesmereUI.CreateFlatCheckboxArt(row)
+                end
+                row._checkbox:SetPoint("LEFT", row, "LEFT", look.left, 0)
+                row._check:SetShown(item.checked)
+                row._checkWash:SetShown(item.checked)
+                row._checkbox:Show()
+            elseif item.icon then
                 local ic = CtxIcon(row)
                 ic:SetPoint("LEFT", row, "LEFT", look.left, 0)
                 ic:SetTexture(item.icon)
@@ -1435,9 +1479,9 @@ end
 --  Threat % text paint (WoW Forever only; nil on retail, where no caller runs).
 --      EllesmereUI.PaintThreatPct(fs, pct, status, isTanking, colorByThreat)
 --  Pass UnitDetailedThreatSituation's first three returns. The percent can be
---  secret and goes straight to SetFormattedText. Colour: white when
---  colorByThreat is off; the status colour while status is readable; else the
---  isTanking fold between the has-aggro and low-threat colours; else white.
+--  secret and goes straight to SetFormattedText. Color: white when
+--  colorByThreat is off; the status color while status is readable; else the
+--  isTanking fold between the has-aggro and low-threat colors; else white.
 --  Only the plain white mode is remembered per font string (never a value).
 --      EllesmereUI.PaintThreatGap(fs, text, ahead, colorOn, aheadC, behindC)
 --  The Threat Gap text: the formatted gap in aheadC or behindC by who leads,

@@ -7,11 +7,18 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 -------------------------------------------------------------------------------
 local ADDON_NAME, ns = ...
 local skinned = false
+local RefreshSlotStyles
 local GetItemInfo = C_Item.GetItemInfo
 local GetItemInfoInstant = C_Item.GetItemInfoInstant
 
 -- External weak-keyed lookup table for frame state (prevents tainting Blizzard frames)
 local FFD, GetFFD = EllesmereUI.NewFrameData()
+
+-- The Character Sheet card's Blizz Default: Blizzard's own inspect window,
+-- only the slot text and the item level / M+ score lines added.
+local function StockLook()
+    return ns.CharSheetStock()
+end
 
 -- Equipment slot lists
 local EUI_ALL_SLOTS = {
@@ -104,7 +111,7 @@ local function ForeverSlotLabels(slot, slotName, slotID, unit, itemLink, overlay
     local side = FV_WEAPON[slotName] or (isRightColumn and "L" or "R")
     local weapon = FV_WEAPON[slotName] ~= nil
 
-    -- Item level, in the item's colour; inside an icon it is always outlined.
+    -- Item level, in the item's color; inside an icon it is always outlined.
     local ilvl
     local level = db.inspectShowItemLevel ~= false and C_Item.GetDetailedItemLevelInfo(itemLink)
     local iconPoint, iconY = ns.ForeverIlvlIcon(db.inspectItemLevelPos or "beside")
@@ -124,8 +131,8 @@ local function ForeverSlotLabels(slot, slotName, slotID, unit, itemLink, overlay
     end
     local head = not iconPoint and ilvl or nil  -- the item level when it heads the first line
 
-    -- Stats (or armor) and a weapon's damage per second, in the item's colour
-    -- unless the upgrade track has a colour of its own.
+    -- Stats (or armor) and a weapon's damage per second, in the item's color
+    -- unless the upgrade track has a color of its own.
     local showStats = db.inspectShowItemStats == true
     local sc = db.charSheetUpgradeTrackUseColor and db.charSheetUpgradeTrackColor or c
     local size = db.charSheetUpgradeTrackSize or 11
@@ -137,7 +144,7 @@ local function ForeverSlotLabels(slot, slotName, slotID, unit, itemLink, overlay
         path, size, flags, db.charSheetUpgradeTrackShadow, sc) or nil
     d.dpsText = dps
 
-    -- Enchant name: plain, or outlined and tinted from the item's colour
+    -- Enchant name: plain, or outlined and tinted from the item's color
     -- under Colored Text; capped at 45% of the gap between the two columns.
     local ench, pending = nil, false
     if db.inspectShowEnchants ~= false then
@@ -173,7 +180,8 @@ local function ForeverSlotLabels(slot, slotName, slotID, unit, itemLink, overlay
 
     if side == "T" then
         -- Upward from the slot, centred: the enchant, the damage, the first line.
-        local y = 3
+        -- Blizz Default: from past the bronze slot frame (9px), as the character sheet does.
+        local y = StockLook() and 11 or 3
         if ench then
             ench:SetPoint("BOTTOM", slot, "TOP", 0, y)
             ench:SetJustifyH("CENTER")
@@ -193,8 +201,10 @@ local function ForeverSlotLabels(slot, slotName, slotID, unit, itemLink, overlay
         return pending
     end
 
-    local point, rel, x = "LEFT", "RIGHT", FV_EX
-    if side == "L" then point, rel, x = "RIGHT", "LEFT", -FV_EX end
+    -- Blizz Default: past Blizzard's bronze slot frames (9px), as on the character sheet.
+    local ex = StockLook() and 13 or FV_EX
+    local point, rel, x = "LEFT", "RIGHT", ex
+    if side == "L" then point, rel, x = "RIGHT", "LEFT", -ex end
     -- The outer weapon slots' lines stop short of the window's edge.
     if weapon then
         local hi, lo
@@ -204,7 +214,7 @@ local function ForeverSlotLabels(slot, slotName, slotID, unit, itemLink, overlay
             hi, lo = InspectFrame:GetRight(), slot:GetRight()
         end
         if hi and lo and not (issecretvalue and (issecretvalue(hi) or issecretvalue(lo))) then
-            local room = hi - lo - FV_EX - 6
+            local room = hi - lo - ex - 6
             if room > 0 then
                 if stats then
                     stats:SetWidth(math.max(1, room - (head and head:GetStringWidth() + FV_GAP or 0)))
@@ -215,7 +225,9 @@ local function ForeverSlotLabels(slot, slotName, slotID, unit, itemLink, overlay
             end
         end
     end
-    local y = weapon and FV_WY or 10
+    -- Blizz Default: an outer weapon's first line on the slot's centre, clear of
+    -- the bronze frame of the column's bottom slot, as on the character sheet.
+    local y = weapon and (StockLook() and 0 or FV_WY) or 10
     if head then
         head:SetPoint(point, slot, rel, x, y)
         if stats then stats:SetPoint(point, head, rel, x < 0 and -FV_GAP or FV_GAP, 0) end
@@ -266,10 +278,17 @@ local function EUI_UpdateSlotStyle(slotName, slotID, textOverlayFrame, isRightCo
     local inspectUnit = InspectFrame and InspectFrame.unit
     if not inspectUnit then return end
 
-    local fontPath = EllesmereUI.GetFontPath("blizzardSkin") or STANDARD_TEXT_FONT
     local itemLink = GetInventoryItemLink(inspectUnit, slotID)
+    if issecretvalue and issecretvalue(itemLink) then itemLink = nil end
     GetFFD(slot).itemLink = itemLink
 
+    if ns.ForeverStatText then
+        ns.ForeverRefreshInspectSlot(slot)
+        if not itemLink or skipLabels then return false end
+        return ForeverSlotLabels(slot, slotName, slotID, inspectUnit, itemLink, textOverlayFrame, isRightColumn)
+    end
+
+    local fontPath = EllesmereUI.GetFontPath("blizzardSkin") or STANDARD_TEXT_FONT
     local borderR, borderG, borderB = 0.4, 0.4, 0.4
     if itemLink then
         local rarity = C_Item.GetItemQualityByID(itemLink)
@@ -283,11 +302,10 @@ local function EUI_UpdateSlotStyle(slotName, slotID, textOverlayFrame, isRightCo
     end
     GetFFD(slot).border = true
 
-    -- WoW Forever lays its slot text out as that client's character sheet does.
-    if ns.ForeverStatText then
-        if not itemLink or skipLabels then return false end
-        return ForeverSlotLabels(slot, slotName, slotID, inspectUnit, itemLink, textOverlayFrame, isRightColumn)
-    end
+    -- Label offsets off the slot edge: further out under Blizz Default, past
+    -- Blizzard's bronze slot frames (the character sheet's values).
+    local LX, EX = 15, 5
+    if StockLook() then LX, EX = 22, 12 end
 
     -- Item level label (font size matches CharacterSheet)
     if itemLink and not GetFFD(slot).iLvlText and not skipLabels then
@@ -306,13 +324,13 @@ local function EUI_UpdateSlotStyle(slotName, slotID, textOverlayFrame, isRightCo
             if above then
                 ilvlText:SetPoint("BOTTOM", slot, "TOP", 0, 3)
             elseif slotName == "InspectMainHandSlot" then
-                ilvlText:SetPoint("CENTER", slot, "LEFT", -15, 10)
+                ilvlText:SetPoint("CENTER", slot, "LEFT", -LX, 10)
             elseif slotName == "InspectSecondaryHandSlot" then
-                ilvlText:SetPoint("CENTER", slot, "RIGHT", 15, 10)
+                ilvlText:SetPoint("CENTER", slot, "RIGHT", LX, 10)
             elseif isRightColumn then
-                ilvlText:SetPoint("CENTER", slot, "LEFT", -15, 10)
+                ilvlText:SetPoint("CENTER", slot, "LEFT", -LX, 10)
             else
-                ilvlText:SetPoint("CENTER", slot, "RIGHT", 15, 10)
+                ilvlText:SetPoint("CENTER", slot, "RIGHT", LX, 10)
             end
 
             ilvlText:SetText(ilvl)
@@ -387,16 +405,16 @@ local function EUI_UpdateSlotStyle(slotName, slotID, textOverlayFrame, isRightCo
                 enchantLabel:SetPoint("BOTTOM", lvlText or slot, "TOP", 0, lvlText and 1 or 3)
                 enchantLabel:SetJustifyH("CENTER")
             elseif slotName == "InspectMainHandSlot" then
-                enchantLabel:SetPoint("RIGHT", slot, "LEFT", -5, -5)
+                enchantLabel:SetPoint("RIGHT", slot, "LEFT", -EX, -5)
                 enchantLabel:SetJustifyH("RIGHT")
             elseif slotName == "InspectSecondaryHandSlot" then
-                enchantLabel:SetPoint("LEFT", slot, "RIGHT", 5, -5)
+                enchantLabel:SetPoint("LEFT", slot, "RIGHT", EX, -5)
                 enchantLabel:SetJustifyH("LEFT")
             elseif isRightColumn then
-                enchantLabel:SetPoint("RIGHT", slot, "LEFT", -5, -5)
+                enchantLabel:SetPoint("RIGHT", slot, "LEFT", -EX, -5)
                 enchantLabel:SetJustifyH("RIGHT")
             else
-                enchantLabel:SetPoint("LEFT", slot, "RIGHT", 5, -5)
+                enchantLabel:SetPoint("LEFT", slot, "RIGHT", EX, -5)
                 enchantLabel:SetJustifyH("LEFT")
             end
 
@@ -411,13 +429,13 @@ local function EUI_UpdateSlotStyle(slotName, slotID, textOverlayFrame, isRightCo
             if above then
                 hoverFrame:SetPoint("CENTER", enchantLabel, "CENTER", 0, 0)
             elseif slotName == "InspectMainHandSlot" then
-                hoverFrame:SetPoint("RIGHT", slot, "LEFT", -5, -5)
+                hoverFrame:SetPoint("RIGHT", slot, "LEFT", -EX, -5)
             elseif slotName == "InspectSecondaryHandSlot" then
-                hoverFrame:SetPoint("LEFT", slot, "RIGHT", 5, -5)
+                hoverFrame:SetPoint("LEFT", slot, "RIGHT", EX, -5)
             elseif isRightColumn then
-                hoverFrame:SetPoint("RIGHT", slot, "LEFT", -5, -5)
+                hoverFrame:SetPoint("RIGHT", slot, "LEFT", -EX, -5)
             else
-                hoverFrame:SetPoint("LEFT", slot, "RIGHT", 5, -5)
+                hoverFrame:SetPoint("LEFT", slot, "RIGHT", EX, -5)
             end
             hoverFrame:EnableMouse(true)
 
@@ -508,7 +526,9 @@ local function ApplyTabVisibility(showLabels)
     -- Hide/show avg ilvl + M+ score
     local frame = InspectFrame
     if frame then
-        if GetFFD(frame).avgIlvlText then GetFFD(frame).avgIlvlText:SetShown(showLabels) end
+        if GetFFD(frame).avgIlvlText then
+            GetFFD(frame).avgIlvlText:SetShown(showLabels and ns.InspectShowAvgIlvl())
+        end
         if GetFFD(frame).mPlusScoreText then GetFFD(frame).mPlusScoreText:SetShown(showLabels) end
     end
 end
@@ -524,12 +544,210 @@ local function CalculateAverageItemLevel()
     -- Use the proper WoW API for getting inspect item level
     if C_PaperDollInfo and C_PaperDollInfo.GetInspectItemLevel then
         local ilvl = C_PaperDollInfo.GetInspectItemLevel(unit)
-        if ilvl and ilvl > 0 then
+        if not (issecretvalue and issecretvalue(ilvl)) and ilvl and ilvl > 0 then
             return ilvl
         end
     end
 
     return 0
+end
+
+-- Average item level + M+ score, centered below the title/level text.
+-- Anchored to frame TOP so they sit below the character info header.
+local function UpdateInspectHeader(frame)
+    local fontPath = EllesmereUI.GetFontPath("blizzardSkin") or STANDARD_TEXT_FONT
+
+    -- Text overlay frame above model bg and fade
+    if not GetFFD(frame).textOverlay then
+        local txo = CreateFrame("Frame", nil, frame)
+        txo:SetAllPoints(frame)
+        txo:SetFrameLevel((_G.InspectModelFrame and _G.InspectModelFrame:GetFrameLevel() or frame:GetFrameLevel()) + 5)
+        txo:EnableMouse(false)
+        GetFFD(frame).textOverlay = txo
+    end
+    local txo = GetFFD(frame).textOverlay
+    txo:Show()
+
+    if not GetFFD(frame).avgIlvlText then
+        local ilvlFS = txo:CreateFontString(nil, "OVERLAY")
+        ilvlFS:SetFont(fontPath, 16, "")
+        ilvlFS:SetTextColor(0.6, 0.2, 1, 1)
+        ilvlFS:SetJustifyH("CENTER")
+        -- Under Blizzard's level line wherever the client draws it (WoW
+        -- Forever puts it lower and larger than retail).
+        local levelText = _G.InspectLevelText
+        -- Blizz Default: under Blizzard's View in Dressing Room button, which sits below that line.
+        local viewBtn = StockLook() and _G.InspectPaperDollFrame and _G.InspectPaperDollFrame.ViewButton
+        if viewBtn and viewBtn:IsShown() then
+            ilvlFS:SetPoint("TOP", viewBtn, "BOTTOM", 0, -3)
+        elseif levelText then
+            ilvlFS:SetPoint("TOP", levelText, "BOTTOM", 0, -3)
+        else
+            ilvlFS:SetPoint("TOP", frame, "TOP", 0, -43)
+        end
+        GetFFD(frame).avgIlvlText = ilvlFS
+    end
+
+    if not GetFFD(frame).mPlusScoreText then
+        local mpFS = txo:CreateFontString(nil, "OVERLAY")
+        mpFS:SetFont(fontPath, 12, "")
+        mpFS:SetTextColor(0.8, 0.8, 0.8, 1)
+        mpFS:SetJustifyH("CENTER")
+        GetFFD(frame).mPlusScoreText = mpFS
+    end
+
+    -- Show Average Item Level off: the M+ line moves up into its slot.
+    local avgOn = ns.InspectShowAvgIlvl()
+    local mpFS = GetFFD(frame).mPlusScoreText
+    mpFS:ClearAllPoints()
+    if avgOn then
+        mpFS:SetPoint("TOP", GetFFD(frame).avgIlvlText, "BOTTOM", 0, -2)
+    else
+        mpFS:SetPoint("TOP", GetFFD(frame).avgIlvlText, "TOP", 0, 0)
+    end
+
+    local avg = avgOn and CalculateAverageItemLevel()
+    if avg and avg > 0 then
+        GetFFD(frame).avgIlvlText:SetFormattedText("%.2f", avg)
+        GetFFD(frame).avgIlvlText:Show()
+    else
+        -- Cleared too: ApplyTabVisibility re-shows the line on Tab 1
+        GetFFD(frame).avgIlvlText:SetText("")
+        GetFFD(frame).avgIlvlText:Hide()
+    end
+
+    local inspectUnit = frame.unit
+    local mpScore = 0
+    if inspectUnit and C_PlayerInfo and C_PlayerInfo.GetPlayerMythicPlusRatingSummary then
+        local summary = C_PlayerInfo.GetPlayerMythicPlusRatingSummary(inspectUnit)
+        if summary and not (issecretvalue and issecretvalue(summary.currentSeasonScore)) and summary.currentSeasonScore then
+            mpScore = summary.currentSeasonScore
+        end
+    end
+    if mpScore > 0 then
+        local hex = ns.GetMPScoreHex(mpScore)
+        GetFFD(frame).mPlusScoreText:SetText(EllesmereUI.L("M+ Score:") .. string.format(" |cff%s%d|r", hex, math.floor(mpScore)))
+        GetFFD(frame).mPlusScoreText:Show()
+    else
+        GetFFD(frame).mPlusScoreText:SetText("")
+        GetFFD(frame).mPlusScoreText:Hide()
+    end
+end
+
+local function BuildInspectOverlays(frame)
+    -- Above Blizzard's model, below the slot buttons; hides with the tab.
+    local textOverlayFrame = GetFFD(frame).textOverlayFrame
+    if not textOverlayFrame then
+        local host = _G.InspectPaperDollFrame or frame
+        local model = _G.InspectModelFrame
+        textOverlayFrame = CreateFrame("Frame", "EUI_InspectSheet_TextOverlay", host)
+        textOverlayFrame:SetAllPoints(frame)
+        textOverlayFrame:SetFrameLevel((model and model:GetFrameLevel() or host:GetFrameLevel()) + 10)
+        textOverlayFrame:EnableMouse(false)
+        GetFFD(frame).textOverlayFrame = textOverlayFrame
+    end
+    textOverlayFrame:Show()
+
+    -- WoW Forever: the item levels' own layer, above the slot buttons.
+    local items = InspectPaperDollItemsFrame
+    if ns.ForeverStatText and items and not GetFFD(frame).ilvlOverlay then
+        local layer = CreateFrame("Frame", nil, items)
+        layer:SetAllPoints(items)
+        layer:SetFrameLevel((_G.InspectHeadSlot and _G.InspectHeadSlot:GetFrameLevel() or 100) + 5)
+        GetFFD(frame).ilvlOverlay = layer
+    end
+    return textOverlayFrame
+end
+
+-- Blizz Default keeps Blizzard's window, slots and tabs.
+local function SkinStockInspectSheet(frame)
+    local textOverlayFrame = BuildInspectOverlays(frame)
+    for slotName, gridPos in pairs(slotGridMap) do
+        local slot = _G[slotName]
+        if slot then EUI_UpdateSlotStyle(slotName, slot:GetID(), textOverlayFrame, gridPos.col == 1) end
+    end
+
+    UpdateInspectHeader(frame)
+
+    if not GetFFD(frame)._tabHooked then
+        GetFFD(frame)._tabHooked = true
+        local function OnTab() ApplyTabVisibility((frame.selectedTab or 1) == 1) end
+        frame:HookScript("OnShow", OnTab)
+        if _G.InspectSwitchTabs then hooksecurefunc("InspectSwitchTabs", OnTab) end
+    end
+end
+
+local function SkinForeverInspectSheet(frame)
+    if not frame:IsShown() or not frame.unit then return end
+    local d = GetFFD(frame)
+    if not d.foreverSkinned then
+        if InCombatLockdown() then
+            ns.CombatQueue.Defer("ForeverInspectBuild", EllesmereUI.ApplyThemedInspectSheet)
+            skinned = false
+            return
+        end
+        local WSkin = ns.WSkin
+        local doll, items, model = InspectPaperDollFrame, InspectPaperDollItemsFrame, InspectModelFrame
+        if not (doll and items and model) then return end
+        d.foreverSkinned = true
+
+        ns.ForeverLayoutInspect(frame, model)
+        WSkin.Shell("charsheet", frame)
+        WSkin.CommonChrome(frame, "InspectFrame", true)
+        WSkin.RemovePortrait(frame)
+        WSkin.Inset(InspectFrameInset)
+        WSkin.FadeRegions(model)
+        ns.ForeverHideSceneArt(model)
+        local controls = model.controlFrame
+        if controls and not controls:IsProtected() then
+            EllesmereUI.HideFrame(controls)
+            controls:HookScript("OnShow", EllesmereUI.HideFrame)
+        end
+
+        local topBar = WSkin.GetFFD(frame).topBar
+        local close = frame.CloseButton
+        ns.ForeverSkinClose(close, topBar)
+        local modelBg = ns.ForeverModelBackdrop(frame, topBar, doll, frame)
+        local dividers = ns.ForeverBuildDividers(frame, topBar, modelBg, nil, true)
+        WSkin.SetWindowBorderDetails(frame, modelBg, dividers, true)
+
+        local titleSize = ns.ForeverTitleSize()
+        local title = frame:GetTitleText()
+        WSkin.Font(title, 1, 1, 1, titleSize)
+        local function ColorTitle()
+            if not frame.unit then return end
+            local _, class = UnitClass(frame.unit)
+            local color = not (issecretvalue and issecretvalue(class)) and EllesmereUI.GetRawClassColor(class)
+            if color then title:SetTextColor(color.r, color.g, color.b) else title:SetTextColor(1, 1, 1) end
+        end
+        hooksecurefunc(frame, "SetTitle", ColorTitle)
+        ColorTitle()
+
+        local level = InspectLevelText
+        WSkin.Font(level, nil, nil, nil, titleSize - 2)
+        local levelWrapper = doll.LevelTextWrapper
+        if levelWrapper and not levelWrapper:IsProtected() then
+            levelWrapper:ClearAllPoints()
+            levelWrapper:SetPoint("CENTER", topBar, "BOTTOM", 0, ns.ForeverLevelRowY())
+        end
+        local function ColorLevel() ns.ForeverColorLevelLabel(level) end
+        hooksecurefunc(doll, "SetLevel", ColorLevel)
+        ColorLevel()
+
+        for slotName in pairs(slotGridMap) do
+            local slot = _G[slotName]
+            if slot then ns.ForeverSkinSlot(slot, slotName, frame.unit) end
+        end
+        BuildInspectOverlays(frame)
+        local eye = ns.ForeverBuildItemTextEye(items, topBar, d.textOverlayFrame, d.ilvlOverlay)
+        ns.ForeverSkinHeaderHover(frame, topBar, { eye }, close)
+        hooksecurefunc("InspectSwitchTabs", function()
+            ApplyTabVisibility(items:IsVisible())
+        end)
+    end
+
+    UpdateInspectHeader(frame)
+    RefreshSlotStyles()
 end
 
 local function SkinInspectSheet()
@@ -538,6 +756,8 @@ local function SkinInspectSheet()
 
     local frame = InspectFrame
     if not frame then return end
+    if StockLook() then return SkinStockInspectSheet(frame) end
+    if ns.ForeverSkinSlot then return SkinForeverInspectSheet(frame) end
 
 
     local FRAME_BG_R, FRAME_BG_G, FRAME_BG_B = 0.03, 0.045, 0.05
@@ -851,15 +1071,7 @@ local function SkinInspectSheet()
     -- Show actual slot buttons and style them
     for _, slotName in ipairs(EUI_ALL_SLOTS) do
         local slot = _G[slotName]
-        -- WoW Forever: the slot dress of that client's character sheet (the
-        -- bronze frame off, a grey square and a 2px border coloured by the
-        -- item in EUI_UpdateSlotStyle).
-        if slot and ns.ForeverSkinSlot then
-            slot:Show()
-            ns.ForeverSkinSlot(slot, slotName)
-            local parent = slot:GetParent()
-            if parent then parent:Show() end
-        elseif slot then
+        if slot then
             slot:Show()
 
             -- Hide ALL unnamed Texturen in den Slots (die Dekoration)
@@ -889,7 +1101,7 @@ local function SkinInspectSheet()
             -- Crop icon
             if slot.icon then
                 local z = (EllesmereUIDB and EllesmereUIDB.charSheetIconZoom) or 0.07
-                slot.icon:SetTexCoord(z, 1 - z, z, 1 - z)
+                ns.WSkin.SetIconCrop(slot.icon, z)
             end
 
             local normalTexture = _G[slotName .. "NormalTexture"]
@@ -1028,74 +1240,7 @@ local function SkinInspectSheet()
         end
     end
 
-    -- Average item level + M+ score, centered below the title/level text.
-    -- Anchored to frame TOP so they sit below the character info header.
-    do
-        local fontPath = EllesmereUI.GetFontPath("blizzardSkin") or STANDARD_TEXT_FONT
-
-        -- Text overlay frame above model bg and fade
-        if not GetFFD(frame).textOverlay then
-            local txo = CreateFrame("Frame", nil, frame)
-            txo:SetAllPoints(frame)
-            txo:SetFrameLevel((_G.InspectModelFrame and _G.InspectModelFrame:GetFrameLevel() or frame:GetFrameLevel()) + 5)
-            txo:EnableMouse(false)
-            GetFFD(frame).textOverlay = txo
-        end
-        local txo = GetFFD(frame).textOverlay
-        txo:Show()
-
-        if not GetFFD(frame).avgIlvlText then
-            local ilvlFS = txo:CreateFontString(nil, "OVERLAY")
-            ilvlFS:SetFont(fontPath, 16, "")
-            ilvlFS:SetTextColor(0.6, 0.2, 1, 1)
-            ilvlFS:SetJustifyH("CENTER")
-            -- Under Blizzard's level line wherever the client draws it (WoW
-            -- Forever puts it lower and larger than retail).
-            local levelText = _G.InspectLevelText
-            if levelText then
-                ilvlFS:SetPoint("TOP", levelText, "BOTTOM", 0, -3)
-            else
-                ilvlFS:SetPoint("TOP", frame, "TOP", 0, -43)
-            end
-            GetFFD(frame).avgIlvlText = ilvlFS
-        end
-
-        if not GetFFD(frame).mPlusScoreText then
-            local mpFS = txo:CreateFontString(nil, "OVERLAY")
-            mpFS:SetFont(fontPath, 12, "")
-            mpFS:SetTextColor(0.8, 0.8, 0.8, 1)
-            mpFS:SetJustifyH("CENTER")
-            mpFS:SetPoint("TOP", GetFFD(frame).avgIlvlText, "BOTTOM", 0, -2)
-            GetFFD(frame).mPlusScoreText = mpFS
-        end
-
-        local avg = CalculateAverageItemLevel()
-        if avg and avg > 0 then
-            GetFFD(frame).avgIlvlText:SetFormattedText("%.2f", avg)
-            GetFFD(frame).avgIlvlText:Show()
-        else
-            -- Cleared too: ApplyTabVisibility re-shows the line on Tab 1
-            GetFFD(frame).avgIlvlText:SetText("")
-            GetFFD(frame).avgIlvlText:Hide()
-        end
-
-        local inspectUnit = frame.unit
-        local mpScore = 0
-        if inspectUnit and C_PlayerInfo and C_PlayerInfo.GetPlayerMythicPlusRatingSummary then
-            local summary = C_PlayerInfo.GetPlayerMythicPlusRatingSummary(inspectUnit)
-            if summary and summary.currentSeasonScore then
-                mpScore = summary.currentSeasonScore
-            end
-        end
-        if mpScore > 0 then
-            local hex = ns.GetMPScoreHex(mpScore)
-            GetFFD(frame).mPlusScoreText:SetFormattedText("M+ Score: |cff%s%d|r", hex, math.floor(mpScore))
-            GetFFD(frame).mPlusScoreText:Show()
-        else
-            GetFFD(frame).mPlusScoreText:SetText("")
-            GetFFD(frame).mPlusScoreText:Hide()
-        end
-    end
+    UpdateInspectHeader(frame)
 
     -- Style Tabs (InspectFrameTab1, 2, 3)
     local fontPath = EllesmereUI.GetFontPath("blizzardSkin") or STANDARD_TEXT_FONT
@@ -1403,6 +1548,10 @@ end
 local function RefreshDock()
     local insp, cf = InspectFrame, _G.CharacterFrame
     if not insp or not cf then return end
+    -- Blizz Default: Blizzard's own panel layout docks its windows, unless the
+    -- Shifter holds a spot for one of them (it puts that one back after every
+    -- Blizzard move, so Blizzard's layout no longer keeps the two apart).
+    if StockLook() and not (ShifterPinned("CharacterFrame") or ShifterPinned("InspectFrame")) then return end
     if EllesmereUIDB and (EllesmereUIDB.themedInspectSheet == false or EllesmereUI.BlizzWindowSkinsKilled()) then return end
 
     if not (insp:IsShown() and cf:IsShown()) then
@@ -1445,7 +1594,7 @@ end
 -- Persistently hide NineSlice borders
 local function EnsureInspectNineSliceHidden()
     if EllesmereUIDB and (EllesmereUIDB.themedInspectSheet == false or EllesmereUI.BlizzWindowSkinsKilled()) then return end
-    if not InspectFrame then return end
+    if not InspectFrame or StockLook() or ns.ForeverSkinSlot then return end
 
     local frame = InspectFrame
 
@@ -1506,6 +1655,11 @@ if EllesmereUI then
         hooksecurefunc(InspectFrame, "SetPoint", function()
             if not _ignoreSP then RefreshDock() end
         end)
+        if EllesmereUI.IS_FOREVER then
+            InspectFrame:HookScript("OnSizeChanged", function(self)
+                if GetFFD(self).foreverSkinned and not _ignoreSP then RefreshDock() end
+            end)
+        end
 
         -- CharacterFrame is core UI, already loaded here (unlike InspectFrame).
         -- OnShow/OnHide re-pair; the SetPoint hook catches Blizzard's own panel
@@ -1547,7 +1701,6 @@ if EllesmereUI then
     -- INSPECT_READY starts a new wait), one pass per burst.
     local WAIT_SECS = 5
     local waitStart, retryTimer
-    local RefreshSlotStyles  -- forward
     local dataWatch = CreateFrame("Frame")
     local function StopWait()
         dataWatch:UnregisterAllEvents()
@@ -1602,7 +1755,7 @@ if EllesmereUI then
         -- Update label visibility after all slots have been styled
         local frame = InspectFrame
         if frame then
-            ApplyTabVisibility(InspectPaperDollItemsFrame and InspectPaperDollItemsFrame:IsShown())
+            ApplyTabVisibility((frame.selectedTab or 1) == 1)
         end
     end
 
@@ -1623,10 +1776,10 @@ if EllesmereUI then
         skinned = false
         ApplyThemedInspectSheet()
         EnsureInspectNineSliceHidden()
-        RefreshSlotStyles()
+        if not ns.ForeverSkinSlot or StockLook() then RefreshSlotStyles() end
         local frame = InspectFrame
         if frame then
-            ApplyTabVisibility(InspectPaperDollItemsFrame and InspectPaperDollItemsFrame:IsShown())
+            ApplyTabVisibility((frame.selectedTab or 1) == 1)
             -- Apply visibility settings after styling
             if EllesmereUI._refreshInspectItemLevelVisibility then
                 EllesmereUI._refreshInspectItemLevelVisibility()
@@ -1636,9 +1789,6 @@ if EllesmereUI then
             end
             if EllesmereUI._refreshInspectEnchantsVisibility then
                 EllesmereUI._refreshInspectEnchantsVisibility()
-            end
-            if EllesmereUI._refreshInspectAverageItemLevelVisibility then
-                EllesmereUI._refreshInspectAverageItemLevelVisibility()
             end
         end
     end)
@@ -1668,6 +1818,19 @@ do
             end
         end
     end)
+end
+
+-- The Show Average Item Level toggle: the header pass again, which reads it
+-- (the themed pass of each INSPECT_READY runs that pass itself).
+function EllesmereUI._refreshInspectAverageItemLevelVisibility()
+    local frame = InspectFrame
+    if not (frame and frame:IsShown() and GetFFD(frame).avgIlvlText) then return end
+    UpdateInspectHeader(frame)
+    -- The header pass shows its lines; off the Character tab they stay hidden.
+    if (frame.selectedTab or 1) ~= 1 then
+        GetFFD(frame).avgIlvlText:Hide()
+        GetFFD(frame).mPlusScoreText:Hide()
+    end
 end
 
 -- Function to refresh item level visibility when toggle changes
