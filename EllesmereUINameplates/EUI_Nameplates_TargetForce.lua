@@ -30,6 +30,10 @@ if not ns then return end
 --  hidden. No OnUpdate, no wall-clock timers; two next-frame defers (world
 --  entry, hand-back sweep).
 --
+--  Combat: SetCVar is protected, so the held set freezes until combat ends
+--  (a target picked in combat whose category is off gets no plate until
+--  then); a secret GUID (pet vs guardian unknown) forces both lists.
+--
 --  Instances: friendly nameplate frames are forbidden to addons there, so a
 --  forced friendly category could never be hidden again. Friendly categories
 --  are therefore not forced inside instances; enemy categories always are.
@@ -84,6 +88,7 @@ end
 -- never forced: the player's own plate, widget-only plates.
 local DEPS_ENEMY, DEPS_ENEMY_MINUS, DEPS_ENEMY_PET, DEPS_ENEMY_GUARDIAN
 local DEPS_FRIEND_PLAYER, DEPS_FRIEND_NPC, DEPS_FRIEND_PET, DEPS_FRIEND_GUARDIAN
+local DEPS_ENEMY_CTL, DEPS_FRIEND_CTL
 local function EnsureDeps()
     if DEPS_ENEMY then return end
     DEPS_ENEMY          = { "enemies" }
@@ -96,17 +101,33 @@ local function EnsureDeps()
     DEPS_FRIEND_NPC      = { "friendNPC" }
     DEPS_FRIEND_PET      = { "friendMinions", "friendPets" }
     DEPS_FRIEND_GUARDIAN = { "friendMinions", "friendGuardians", "friendTotems" }
+    -- Pet or guardian unknown (secret GUID): the union, so the target's plate
+    -- spawns either way.
+    DEPS_ENEMY_CTL       = { "enemies", "enemyMinions", "enemyPets", "enemyGuardians", "enemyTotems" }
+    DEPS_FRIEND_CTL      = { "friendMinions", "friendPets", "friendGuardians", "friendTotems" }
     if LiveCVar("friendPlayers") == "nameplateShowFriends" then
         -- Legacy hierarchy: nameplateShowFriends masters every friendly plate.
         DEPS_FRIEND_NPC[#DEPS_FRIEND_NPC + 1] = "friendPlayers"
         DEPS_FRIEND_PET[#DEPS_FRIEND_PET + 1] = "friendPlayers"
         DEPS_FRIEND_GUARDIAN[#DEPS_FRIEND_GUARDIAN + 1] = "friendPlayers"
+        DEPS_FRIEND_CTL[#DEPS_FRIEND_CTL + 1] = "friendPlayers"
     end
 end
 
+-- true = pet, false = guardian/totem, nil = unknown: the client hands addons
+-- a secret GUID for some units (instances, combat), and a secret string
+-- cannot be read at all.
 local function IsPetGUID(unit)
     local guid = UnitGUID(unit)
-    return guid ~= nil and string.sub(guid, 1, 4) == "Pet-"
+    if guid == nil then return false end
+    if issecretvalue and issecretvalue(guid) then return nil end
+    return string.sub(guid, 1, 4) == "Pet-"
+end
+
+local function CtlDeps(unit, pet, guardian, either)
+    local isPet = IsPetGUID(unit)
+    if isPet == nil then return either end
+    return isPet and pet or guardian
 end
 
 local function Deps(unit)
@@ -119,14 +140,14 @@ local function Deps(unit)
     if UnitCanAttack("player", unit) then
         if isPlayer then return DEPS_ENEMY end
         if UnitPlayerControlled(unit) then
-            return IsPetGUID(unit) and DEPS_ENEMY_PET or DEPS_ENEMY_GUARDIAN
+            return CtlDeps(unit, DEPS_ENEMY_PET, DEPS_ENEMY_GUARDIAN, DEPS_ENEMY_CTL)
         end
         if UnitClassification(unit) == "minus" then return DEPS_ENEMY_MINUS end
         return DEPS_ENEMY
     end
     if isPlayer then return DEPS_FRIEND_PLAYER end
     if UnitPlayerControlled(unit) then
-        return IsPetGUID(unit) and DEPS_FRIEND_PET or DEPS_FRIEND_GUARDIAN
+        return CtlDeps(unit, DEPS_FRIEND_PET, DEPS_FRIEND_GUARDIAN, DEPS_FRIEND_CTL)
     end
     return DEPS_FRIEND_NPC
 end
@@ -141,6 +162,7 @@ local parkedUF = {}       -- unit -> { uf, np }: Blizzard UnitFrames we parked (
 local parkFrame           -- hidden parent for parked UnitFrames; built on first park
 local ctl = CreateFrame("Frame")
 local evalPending, sweepPending = false, false
+local offPending = false  -- setting turned off in combat: TF_Refresh again at PLAYER_REGEN_ENABLED
 
 -- Every write is a hold in EllesmereUI's CVar record (EllesmereUI_Uninstall.lua):
 -- forcing a category on is HoldCVar, handing it back is ReleaseCVar with the 0 it
@@ -330,6 +352,13 @@ end
 -------------------------------------------------------------------------------
 local function Evaluate()
     if not active then return end
+    -- SetCVar is protected in combat (ADDON_ACTION_BLOCKED): the held set stays
+    -- as it is until PLAYER_REGEN_ENABLED, which re-evaluates. Hiding still
+    -- runs, so plates of a category held from before combat stay hidden.
+    if InCombatLockdown() then
+        ApplyAll()
+        return
+    end
     EnsureDeps()
     local want
     if UnitExists("target") then
@@ -404,6 +433,11 @@ ctl:SetScript("OnEvent", function(self, event, arg1)
         if event == "PLAYER_REGEN_DISABLED" and forced.enemies and ns._oocPlatesOwned then
             AdoptKey("enemies")
         end
+        if event == "PLAYER_REGEN_ENABLED" and offPending then
+            offPending = false
+            ns.TF_Refresh()
+            if not active then return end
+        end
         Evaluate()
         RequestEvaluate()
     elseif event == "PLAYER_ENTERING_WORLD" then
@@ -433,6 +467,13 @@ function ns.TF_Refresh()
         ctl:RegisterEvent("PLAYER_ENTERING_WORLD")
         Evaluate()
     elseif not on and active then
+        -- Turning off hands the held CVars back, which combat blocks: finish
+        -- the turn-off at PLAYER_REGEN_ENABLED (still registered while active).
+        if InCombatLockdown() then
+            offPending = true
+            return
+        end
+        offPending = false
         active = false
         ctl:UnregisterEvent("PLAYER_TARGET_CHANGED")
         ctl:UnregisterEvent("NAME_PLATE_UNIT_ADDED")
@@ -450,6 +491,7 @@ function ns.TF_Refresh()
         ns._tfHidden = nil
         ns._tfFriendlyNPCForced = nil
     elseif on then
+        offPending = false   -- turned back on before combat ended
         Evaluate()
     end
 end
