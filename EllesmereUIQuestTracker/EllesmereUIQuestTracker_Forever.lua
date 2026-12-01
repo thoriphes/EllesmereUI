@@ -746,6 +746,38 @@ local function ProgressOn()
         or Cfg("announceProgress")
 end
 
+-- An objective text as chat takes it. Chat refuses the |4 plural escape some
+-- locales put in objective texts (frFR "1/1 |4personnage tue:personnages tues;"),
+-- so each one is resolved against the number just before it, as the game draws
+-- it: one:other, or Russian's one:few:many; with no number before it, the last
+-- form. Nil while any other escape is left (chat would refuse the line).
+local ChatText
+do
+    local function Form(n, forms)
+        local one, few, many = forms:match("^([^:]*):([^:]*):([^:]*)$")
+        if one then
+            if not n then return many end
+            local d, h = n % 10, n % 100
+            if d == 1 and h ~= 11 then return one end
+            if d >= 2 and d <= 4 and (h < 12 or h > 14) then return few end
+            return many
+        end
+        local other
+        one, other = forms:match("^([^:]*):(.*)$")
+        if not one then return forms end
+        if n == 1 then return one end
+        return other
+    end
+    local function ByNumber(n, between, forms) return n .. between .. Form(tonumber(n), forms) end
+    local function Bare(forms) return Form(nil, forms) end
+    function ChatText(text)
+        text = text:gsub("(%d+)([^|%d]*)|4([^;]*);", ByNumber)
+        text = text:gsub("|4([^;]*);", Bare)
+        if text:find("|", 1, true) then return nil end
+        return text
+    end
+end
+
 -- A finished objective, with a quest link. Party or instance group only; never
 -- raids, never in chat lockdown.
 local function Announce(questID, text)
@@ -756,6 +788,8 @@ local function Announce(questID, text)
     elseif IsInGroup(LE_PARTY_CATEGORY_HOME) then chatType = "PARTY"
     else return end
     if C_ChatInfo.InChatMessagingLockdown and C_ChatInfo.InChatMessagingLockdown() then return end
+    text = ChatText(text)
+    if not text then return end
     local quest = GetQuestLink(questID) or C_QuestLog.GetTitleForQuestID(questID) or ""
     C_ChatInfo.SendChatMessage("[EUI] " .. quest .. ": " .. text, chatType)
 end

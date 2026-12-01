@@ -2077,6 +2077,7 @@ initFrame:SetScript("OnEvent", function(self)
         if msg == "reset" then
             -- The reload first (RequestReload); the reset lands before it.
             EllesmereUI.RequestReload()
+            EllesmereUI.ProfileBackup_Take("reset", "EllesmereUIRaidFrames", "profile")
             db:ResetProfile()
             return
         end

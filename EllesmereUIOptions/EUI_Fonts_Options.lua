@@ -641,7 +641,7 @@ local function TileChat(parent, y, W, tile)
         })
     end
     _, h = W:DualRow(parent, y, ModuleOutlineCfg(tile.folder, tile.display),
-        { type = "dropdown", text = "Chat Font",
+        { type = "dropdown", text = "Chat Font", undoReload = true,
           values = fontValues, order = fontOrder,
           getValue = function()
               local p = db()
@@ -653,7 +653,7 @@ local function TileChat(parent, y, W, tile)
               ChatReload("Font changed. A UI reload is needed to apply the new font.")
           end });  y = y - h
     _, h = W:DualRow(parent, y,
-        { type = "dropdown", text = "Chat Outline Mode",
+        { type = "dropdown", text = "Chat Outline Mode", undoReload = true,
           values = { ["__global"] = { text = "EUI Global Default" },
                      ["none"]     = { text = "Drop Shadow" },
                      ["outline"]  = { text = "Outline" },
@@ -1025,7 +1025,7 @@ local function TileQuestTracker(parent, y, W, tile)
     end
     local fontValues, fontOrder = EllesmereUI.BuildFontDropdownData()
     _, h = W:DualRow(parent, y, ModuleOutlineCfg(tile.folder, tile.display),
-        { type = "dropdown", text = "Quest Tracker Font",
+        { type = "dropdown", text = "Quest Tracker Font", undoReload = true,
           tooltip = "Overrides the module font above.",
           values = fontValues, order = fontOrder,
           getValue = function()
@@ -1120,20 +1120,24 @@ local function TileFontOnly(parent, y, W, tile)
     return y - h
 end
 
+-- Combat Text Size: Blizzard's floating combat text scale CVar, the row of
+-- GLOBAL FONT and of the Combat Text card.
+local function CombatTextSizeCfg()
+    return { type = "slider", text = "Combat Text Size", min = 0.5, max = 2.5, step = 0.1,
+        getValue = function() return tonumber(GetCVar("WorldTextScale_v2")) or 1 end,
+        setValue = function(v)
+            if InCombatLockdown() then return end
+            v = math.floor(v * 10 + 0.5) / 10
+            EllesmereUI.SetCVar("WorldTextScale_v2", v)
+        end }
+end
+
 -- Combat and world text: engine globals that only apply at login, plus the
 -- floating combat text scale CVar. The font pickers stay on their original
 -- pages (curated list + logout flow); this card mirrors the size and links
 -- to the rest.
 local function TileCombatText(parent, y, W, tile)
-    local _, h = W:DualRow(parent, y,
-        { type = "slider", text = "Combat Text Size", min = 0.5, max = 2.5, step = 0.1,
-          getValue = function() return tonumber(GetCVar("WorldTextScale_v2")) or 1 end,
-          setValue = function(v)
-              if InCombatLockdown() then return end
-              v = math.floor(v * 10 + 0.5) / 10
-              EllesmereUI.SetCVar("WorldTextScale_v2", v)
-          end },
-        BLANK());  y = y - h
+    local _, h = W:DualRow(parent, y, CombatTextSizeCfg(), BLANK());  y = y - h
     y = LinkRow(parent, y, "Combat Text Font (logout required)",
         GLOBAL_KEY, "General", "COMBAT", "Combat Text Font")
     return y
@@ -1428,8 +1432,8 @@ local function BuildTextPreview(host)
     pvText.tipTitle = TextLine(g, top, 1, 1, 1)
     pvText.tipLine = TextLine(g, top - 18, 1, 1, 1, 0.82)
     pvText.tip = g
-    g = TextGroup(host, EllesmereUI.Lf("%1$s (own font)", EllesmereUI.L("Chat")))
-    g.label:SetTextColor(0.91, 0.69, 0.29, 0.9)
+    -- Only the tag in the (custom) color (PK.TaggedText).
+    g = TextGroup(host, PK.TaggedText(PK.CUSTOM_CODE, "%1$s (own font)", EllesmereUI.L("Chat")))
     pvText.chat1 = TextLine(g, top, 0.667, 0.827, 0.447)
     pvText.chat2 = TextLine(g, top - 18, 0.247, 0.78, 0.922)
     pvText.chatGrp = g
@@ -1657,7 +1661,7 @@ function _G._EUI_BuildFontsPage(pageName, parent, yOffset, beforeModuleFonts)
     -- Text and Disable Slug Outline.
     local globalFontRow
     globalFontRow, h = W:DualRow(parent, y,
-        { type="dropdown", text="Global Font",
+        { type="dropdown", text="Global Font", undoDeep=EllesmereUI.GetFontsDB,
           values=fontDropValues, order=fontDropOrder,
           getValue=function()
               local g = EllesmereUI.GetFontsDB().global or "Expressway"
@@ -1675,7 +1679,7 @@ function _G._EUI_BuildFontsPage(pageName, parent, yOffset, beforeModuleFonts)
               if rl then for i2 = 1, #rl do rl[i2]() end end
               FontReload()
           end },
-        { type="dropdown", text="Name Font",
+        { type="dropdown", text="Name Font", undoDeep=EllesmereUI.GetFontsDB,
           -- Colored inline rather than via tooltipOpts.color, which would tint the explanation red along with the warning.
           tooltip="Separate from Global Font. |cffff4d4dRequires a re-log or restart of WoW.|r",
           values=nameFontValues, order=nameFontOrder,
@@ -1716,7 +1720,9 @@ function _G._EUI_BuildFontsPage(pageName, parent, yOffset, beforeModuleFonts)
                   EllesmereUI.GetFontsDB().applyToAllGameText = v and true or false
                   FontReload()
               end },
+            -- Undo over the Fonts store: its reload prompt keeps the step.
             { type="reordercheck", label="Outline Icon Text", ddWidth=190,
+              undoDeep=EllesmereUI.GetFontsDB, undoAfter=function() FontReload() end,
               hint=EllesmereUI.L("Unchecked follows Outline Mode"),
               items={
                   { key = "actionBars", label = "Action Bars Icons",         fixed = true },
@@ -1766,7 +1772,7 @@ function _G._EUI_BuildFontsPage(pageName, parent, yOffset, beforeModuleFonts)
     do
         local gtsPending
         _, h = W:DualRow(parent, y,
-            { type="dropdown", text="Outline Mode",
+            { type="dropdown", text="Outline Mode", undoDeep=EllesmereUI.GetFontsDB,
               values=outlineModeValues, order=outlineModeOrder,
               getValue=function()
                   local v = EllesmereUI.GetFontsDB().outlineMode or "none"
@@ -1779,7 +1785,7 @@ function _G._EUI_BuildFontsPage(pageName, parent, yOffset, beforeModuleFonts)
                   if rl then for i2 = 1, #rl do rl[i2]() end end
                   FontReload()
               end },
-            { type="slider", text="Game Text Scale", min=75, max=125, step=5,
+            { type="slider", text="Game Text Scale", undoReload=true, min=75, max=125, step=5,
               tooltip="Requires a UI reload.",
               getValue=function() return EllesmereUI.GetFontsDB().gameTextScale or 100 end,
               setValue=function(v)
@@ -1798,6 +1804,11 @@ function _G._EUI_BuildFontsPage(pageName, parent, yOffset, beforeModuleFonts)
                   end
               end });  y = y - h
     end
+
+    -- Combat Text Font | Combat Text Size (owner 2026-11-30): Blizzard's
+    -- floating combat text, the dropdown Global Settings > General > COMBAT
+    -- shows and the scale its Combat Text cog sets.
+    _, h = W:DualRow(parent, y, EllesmereUI._CombatTextFontCfg(), CombatTextSizeCfg());  y = y - h
 
     _, h = W:Spacer(parent, y, 20);  y = y - h
 

@@ -429,7 +429,7 @@ initFrame:SetScript("OnEvent", function(self)
                     return r, g, b, a
                 elseif mode == "class" then
                     local _, class = UnitClass("player")
-                    local c = EllesmereUI.GetClassColor(class)
+                    local c = EllesmereUI.GetRawClassColor(class) or { r = 1, g = 1, b = 1 }
                     return c.r, c.g, c.b, a
                 end
                 local c = Cfg("panelBorderColor") or { r=1, g=1, b=1 }
@@ -492,7 +492,7 @@ initFrame:SetScript("OnEvent", function(self)
                               set = function() PanelBorderSetMode("class") end,
                               color = function()
                                   local _, class = UnitClass("player")
-                                  local c = EllesmereUI.GetClassColor(class)
+                                  local c = EllesmereUI.GetRawClassColor(class) or { r = 1, g = 1, b = 1 }
                                   return c.r, c.g, c.b
                               end },
                         },
@@ -525,7 +525,7 @@ initFrame:SetScript("OnEvent", function(self)
                     rgn, borderRow:GetFrameLevel() + 3,
                     function()
                         local _, class = UnitClass("player")
-                        local c = EllesmereUI.GetClassColor(class)
+                        local c = EllesmereUI.GetRawClassColor(class) or { r = 1, g = 1, b = 1 }
                         return c.r, c.g, c.b
                     end,
                     function() end, false, EllesmereUI.INLINE_SWATCH_SIZE)
@@ -601,7 +601,7 @@ initFrame:SetScript("OnEvent", function(self)
         -- (EllesmereUI.ForeverBorderKind). Odd last slot of the section.
         if FV then
             _, h = W:DualRow(parent, y,
-                { type="dropdown", text="Border Style",
+                { type="dropdown", text="Border Style", undoDeep=true,
                   tooltip="Applies after a UI reload.",
                   values = { slim = "Slim", textured = "Slim Textured", heavy = "Heavy Bronze" },
                   order  = { "slim", "textured", "heavy" },
@@ -697,7 +697,7 @@ initFrame:SetScript("OnEvent", function(self)
                 nil, nil, nil, nil, nil,
                 -- notifyWrites: a tick inside a Spec or Conditional Override
                 -- session is captured as it happens, under this row's name
-                { noAllLabel = true, notifyWrites = true,
+                { undo = true, noAllLabel = true, notifyWrites = true,
                   disabled = function() return Cfg("idleFadeEnabled") == false end,
                   disabledTooltip = "Enable Idle Fade" })
             EllesmereUI.PanelPP.Point(wakeDD, "RIGHT", rgn, "RIGHT", -20, 0)
@@ -881,7 +881,7 @@ initFrame:SetScript("OnEvent", function(self)
                     Set(k, v)
                     if ECHAT.ApplySidebarIcons then ECHAT.ApplySidebarIcons() end
                 end,
-                {
+                { undoDeep = true, undoAfter = function() if ECHAT.ApplySidebarIcons then ECHAT.ApplySidebarIcons() end end,
                     hint2 = "Reload required - close dropdown to reload",
                     setOrder = function(orderedKeys)
                         local map = {}
@@ -1953,7 +1953,7 @@ initFrame:SetScript("OnEvent", function(self)
                 nil, nil, nil, nil, nil,
                 -- notifyWrites: a tick inside a Spec or Conditional Override
                 -- session is captured as it happens, under this row's name
-                { noAllLabel = true, notifyWrites = true })
+                { undo = true, noAllLabel = true, notifyWrites = true })
             EllesmereUI.PanelPP.Point(ccnDD, "RIGHT", rgn, "RIGHT", -20, 0)
             rgn._control = ccnDD
             rgn._lastInline = nil
