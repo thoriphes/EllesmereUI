@@ -228,7 +228,7 @@ function EllesmereUI.BuildKeybindButton(parent, opts)
     local function Commit(chord)
         Stop()
         local gen = PoolGen(btn)
-        opts.set(chord)
+        EllesmereUI._UndoWrite(btn, opts.get, opts.set, "keybind", FormatKey, opts.set, chord)
         -- A setter that rebuilt the page dressed this button again (page
         -- reuse): that dress painted itself, so this one paints nothing more.
         if PoolGen(btn) ~= gen then return end
@@ -662,10 +662,10 @@ function WidgetFactory:DualRow(parent, yOffset, leftCfg, rightCfg)
                 PP.Point(swatch, "RIGHT", region, "RIGHT", anchorX, 0)
                 anchorX = anchorX - SWATCH_SZ - SWATCH_GAP
                 leftmostSwatch = swatch
-                -- Optional click override (e.g. class color toggle)
+                -- Optional click override (e.g. class color toggle), as an undo step
                 if sc.onClick then
                     swatch._eabOrigClick = swatch:GetScript("OnClick")
-                    swatch:SetScript("OnClick", sc.onClick)
+                    swatch:SetScript("OnClick", EllesmereUI._UndoSwatchClick(region, swatches, i))
                 end
                 local refreshAlpha = sc.refreshAlpha
                 if gsc and sc ~= gsc then refreshAlpha = EllesmereUI.GradientSibling(region, swatch, sc, gsc) end
@@ -777,6 +777,12 @@ function WidgetFactory:DualRow(parent, yOffset, leftCfg, rightCfg)
                 box:SetText((cfg.getValue and cfg.getValue()) or "")
             end
             local committing = false
+            -- Undo: the page the typing started on. A commit the page or
+            -- module switch forces (the box hides with focus) is no step:
+            -- it would carry the page it lands on (a barrier instead).
+            box:SetScript("OnEditFocusGained", function()
+                EllesmereUI._UndoStamp(box)
+            end)
             -- A setter that rebuilds the page can dress this box again for
             -- another row (page reuse): that dress painted itself, so the
             -- commit's own repaint is skipped (here and after Escape, whose
@@ -786,7 +792,9 @@ function WidgetFactory:DualRow(parent, yOffset, leftCfg, rightCfg)
                 committing = true
                 local gen = PoolGen(box)
                 box:ClearFocus()
+                local u = EllesmereUI._UndoInputBegin(box, box, cfg.getValue, cfg.setValue, "text")
                 if cfg.setValue then cfg.setValue(box:GetText()) end
+                if u then EllesmereUI._UndoInputEnd(u) end
                 if PoolGen(box) == gen then RefreshInput() end
                 committing = false
             end
@@ -1116,7 +1124,9 @@ function WidgetFactory:TripleRow(parent, yOffset, leftCfg, midCfg, rightCfg, spl
             btn:SetScript("OnClick", function()
                 local gen = PoolGen(btn)
                 local v = not cfg.getValue()
+                local u = EllesmereUI._UndoBegin(btn, cfg.getValue, cfg.setValue, "toggle")
                 cfg.setValue(v)
+                if u then EllesmereUI._UndoEnd(u) end
                 EllesmereUI._settingsChanged = true
                 -- A setter that rebuilt the page dressed this checkbox again
                 -- (page reuse): that dress painted itself.

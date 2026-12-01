@@ -2151,6 +2151,144 @@ function AK.AddItemEnchantmentsToContainer(container, e)
     AK.SetContainerItemEnchantmentSort(container, e.sortMethod, e.sortDirection)
 end
 
+-- WoW Forever: an aura replaced by a new copy (range swap, another caster's
+-- rank) can skip its removal and leave a stale cell; re-parse only then
+-- (PR #3710). One player UNIT_AURA watch while a container is bound to the
+-- player: a name -> instance IDs map, and an added aura's older copies under
+-- its name probed; one the game no longer returns is the stale cell.
+local FvWatchPlayer
+do
+    local containers, watch, listening, stale
+    local byName, nameOf -- set by Seed: name -> { [instanceID] = true }, instanceID -> name
+    local FILTERS = { "HELPFUL", "HARMFUL" }
+
+    local function Reparse()
+        for c in pairs(containers) do c:UpdateAllAuras() end
+    end
+
+    local function Remember(iid, name)
+        nameOf[iid] = name
+        local set = byName[name]
+        if not set then set = {}; byName[name] = set end
+        set[iid] = true
+    end
+
+    local function Forget(iid)
+        local name = nameOf[iid]
+        if name == nil then return end
+        nameOf[iid] = nil
+        local set = byName[name]
+        if set then
+            set[iid] = nil
+            if next(set) == nil then byName[name] = nil end
+        end
+    end
+
+    -- One scan of the player's auras; false while auras are restricted. An aura
+    -- (or its ID or name) that reads secret outside a restriction is left out:
+    -- the docs allow spells that are always secret, and one must neither raise
+    -- here nor stop the watch.
+    local function Seed()
+        if byName then wipe(byName); wipe(nameOf) else byName, nameOf = {}, {} end
+        if AK.AurasRestricted() then return false end
+        for f = 1, #FILTERS do
+            for i = 1, 255 do
+                local a = C_UnitAuras.GetAuraDataByIndex("player", i, FILTERS[f])
+                if not a then break end
+                if not issecretvalue(a) then
+                    local iid, name = a.auraInstanceID, a.name
+                    if not (issecretvalue(iid) or issecretvalue(name)) then Remember(iid, name) end
+                end
+            end
+        end
+        return true
+    end
+
+    -- A payload read while auras are restricted (or secret whole) marks the map
+    -- stale; the first event that reads again, or the aura kit's lift, reseeds
+    -- and re-parses once (a restriction can outlast the lift's edges). A single
+    -- entry that reads secret is skipped.
+    local function OnAura(info)
+        if stale then
+            if AK.AurasRestricted() or not Seed() then return end
+            stale = nil
+            Reparse()
+            return
+        end
+        if not info or issecretvalue(info) or AK.AurasRestricted() then stale = true return end
+        local full = info.isFullUpdate
+        if issecretvalue(full) then stale = true return end
+        if full then
+            if not Seed() then stale = true end
+            return
+        end
+        local removed = info.removedAuraInstanceIDs
+        if removed then
+            if issecretvalue(removed) then stale = true return end
+            for i = 1, #removed do
+                local iid = removed[i]
+                if not issecretvalue(iid) then Forget(iid) end
+            end
+        end
+        local added = info.addedAuras
+        if not added then return end
+        if issecretvalue(added) then stale = true return end
+        local ghost = false
+        for i = 1, #added do
+            local a = added[i]
+            if not issecretvalue(a) then
+                local iid, name = a.auraInstanceID, a.name
+                if not (issecretvalue(iid) or issecretvalue(name)) then
+                    local set = byName[name]
+                    if set then
+                        for old in pairs(set) do
+                            if old ~= iid and not C_UnitAuras.GetAuraDataByAuraInstanceID("player", old) then
+                                ghost = true
+                                Forget(old)
+                            end
+                        end
+                    end
+                    Remember(iid, name)
+                end
+            end
+        end
+        if ghost then Reparse() end
+    end
+
+    -- A container bound to the player joins the set; one bound elsewhere or
+    -- released (AK.ReleaseContainer: no unit) leaves it, and the last one to
+    -- leave takes the watch off the event (the next one seeds it again).
+    FvWatchPlayer = function(container, unitToken)
+        if EllesmereUI.IS_FOREVER ~= true then return end
+        if unitToken ~= "player" then
+            if listening and containers[container] then
+                containers[container] = nil
+                if not next(containers) then
+                    watch:UnregisterEvent("UNIT_AURA")
+                    listening, stale = false, nil
+                end
+            end
+            return
+        end
+        if not watch then
+            containers = setmetatable({}, { __mode = "k" })
+            watch = CreateFrame("Frame")
+            watch:SetScript("OnEvent", function(_, _, _, info) OnAura(info) end)
+            AK.OnRestrictionLift(function()
+                if not stale or not Seed() then return end
+                stale = nil
+                Reparse()
+            end)
+        end
+        if not listening then
+            watch:RegisterUnitEvent("UNIT_AURA", "player")
+            listening = true
+            stale = not Seed() or nil
+        end
+        containers[container] = true
+    end
+end
+
 -- Binds the unit, then requests a full refresh. Builders call it once their
 -- content is declared, but the order is free: every group or slot
 -- declaration, every unit change and the container's own show re-run the
@@ -2160,6 +2298,7 @@ end
 function AK.FinishContainer(container, unitToken)
     container:SetUnit(unitToken)
     container:UpdateAllAuras()
+    FvWatchPlayer(container, unitToken)
 end
 
 function AK.CreateContainer(parent, unitToken, spec)
@@ -2374,6 +2513,7 @@ end
 -- (filter-class changes), so their zombies are accepted for now.
 function AK.ReleaseContainer(container)
     if not container then return end
+    FvWatchPlayer(container)
     local data = containerData[container]
     local function Untrack(button)
         local d = type(button) == "table" and bd[button]
