@@ -1352,6 +1352,7 @@ initFrame:SetScript("OnEvent", function(self)
     EllesmereUI._consumePendingUnitSelect = function()
         local pending = EllesmereUI._pendingUnitSelect
         if pending then
+            if pending ~= optState.selectedUnit then EllesmereUI._UndoWipe() end
             optState.selectedUnit = pending
             EllesmereUI._pendingUnitSelect = nil
         end
@@ -2845,6 +2846,8 @@ initFrame:SetScript("OnEvent", function(self)
                     -- rebuild since the header relayout can clobber the live value.
                     -- Settings sit below the fixed header, so the same offset lands on the same section for any unit.
                     local savedScroll = EllesmereUI.GetContentScroll and EllesmereUI.GetContentScroll() or 0
+                    -- Rows edit the selected unit: undo steps of another unit end here.
+                    if v ~= optState.selectedUnit then EllesmereUI._UndoWipe() end
                     optState.selectedUnit = v
                     -- One pass builds the page and its header together (buildPage
                     -- sets the header for the new unit).
@@ -3061,6 +3064,7 @@ initFrame:SetScript("OnEvent", function(self)
     EllesmereUI._consumePendingMiniSelect = function()
         local pending = EllesmereUI._pendingMiniSelect
         if pending then
+            if pending ~= selectedMiniUnit then EllesmereUI._UndoWipe() end
             selectedMiniUnit = pending
             EllesmereUI._pendingMiniSelect = nil
         end
@@ -3099,6 +3103,7 @@ initFrame:SetScript("OnEvent", function(self)
                 miniUnitLabels, miniUnitOrder,
                 function() return selectedMiniUnit end,
                 function(v)
+                    if v ~= selectedMiniUnit then EllesmereUI._UndoWipe() end
                     selectedMiniUnit = v
                     -- One pass builds the page and its header together.
                     EllesmereUI:RefreshPage(true)
@@ -3560,6 +3565,7 @@ initFrame:SetScript("OnEvent", function(self)
         if msg == "reset" then
             -- The reload first (RequestReload); the reset lands before it.
             EllesmereUI.RequestReload()
+            EllesmereUI.ProfileBackup_Take("reset", "EllesmereUIUnitFrames", "profile")
             db:ResetProfile()
             return
         end

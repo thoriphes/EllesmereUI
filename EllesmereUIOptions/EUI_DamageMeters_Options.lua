@@ -513,7 +513,7 @@ initFrame:SetScript("OnEvent", function(self)
         -- and a kind this client has no art for draws Slim
         -- (EllesmereUI.ForeverBorderKind).
         local fvBorderCfg = EllesmereUI.BlizzStyle.Forever("damagemeters") and
-            { type="dropdown", text="Border Style",
+            { type="dropdown", text="Border Style", undoDeep=true,
               tooltip="Applies after a UI reload.",
               values = { slim = "Slim", textured = "Slim Textured", heavy = "Heavy Bronze" },
               order  = { "slim", "textured", "heavy" },
@@ -1006,7 +1006,7 @@ initFrame:SetScript("OnEvent", function(self)
             end
             local rows = {
                 { type = "slider", label = "Zoom", min = 0, max = 0.20, step = 0.01,
-                  get = function() local key = ZoomKey(); return Cfg(key) or (key == "classIconZoom" and 0.06 or 0) end,
+                  get = function() local key = ZoomKey(); return Cfg(key) or (key == "classIconZoom" and 0.07 or 0) end,
                   set = function(v) Set(ZoomKey(), v); Refresh() end },
             }
             if EllesmereUI.GetBorderCompanion(Cfg("borderTexture"), "sepV") then
@@ -1984,7 +1984,7 @@ initFrame:SetScript("OnEvent", function(self)
                 rgn, 210, rgn:GetFrameLevel() + 2,
                 SH_ICON_VIS_ITEMS,
                 function(k) return SHDB()[k] or false end,
-                function(k, v) SHDB()[k] = v; RefreshSH() end)
+                function(k, v) SHDB()[k] = v; RefreshSH() end, nil, nil, nil, nil, nil, { undo = true })
             EllesmereUI.PanelPP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
             rgn._control = cbDD
             rgn._lastInline = nil
@@ -2097,7 +2097,7 @@ initFrame:SetScript("OnEvent", function(self)
                 rgn, 210, rgn:GetFrameLevel() + 2,
                 SH_BAR_VIS_ITEMS,
                 function(k) return SHDB()[k] or false end,
-                function(k, v) SHDB()[k] = v; RefreshSH() end)
+                function(k, v) SHDB()[k] = v; RefreshSH() end, nil, nil, nil, nil, nil, { undo = true })
             EllesmereUI.PanelPP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
             rgn._control = cbDD
             rgn._lastInline = nil
