@@ -17,7 +17,7 @@ EllesmereUI._ModuleNS["EllesmereUICooldownManager"] = ns  -- LOD options files r
 -- events/scripts. No release -- throwaways use CreateFrame directly.
 do
     local pool = {}
-    local n = 52 -- keep above every shell this module takes, with spare (49 call sites)
+    local n = 53 -- keep above every shell this module takes, with spare (50 call sites)
     for i = 1, n do pool[i] = CreateFrame("Frame") end
     ns.TakeShell = function()
         if n > 0 then
@@ -191,7 +191,6 @@ end
 -- Keybind cache: built once out-of-combat, looked up per tick
 local _cdmKeybindCache       = {}   -- [spellID] -> formatted key string
 local _cdmKeybindRank        = {}   -- [key] -> priority rank of the stored bind (lower wins)
-local _bonusScanSeen         = {}   -- [bonus bar offset] -> true once scanned this session
 
 -- Combat state tracked via events (InCombatLockdown() can lag behind PLAYER_REGEN_DISABLED)
 local _inCombat = false
@@ -766,7 +765,7 @@ local DEFAULTS = {
 -- the files behind it return at their first lines (same for the Hooks and
 -- Buff Bars tables).
 EllesmereUI.NewInternals(ns, "_internals", {
-    _bonusScanSeen = _bonusScanSeen, _cdmKeybindCache = _cdmKeybindCache,
+    _cdmKeybindCache = _cdmKeybindCache,
     _cdmKeybindRank = _cdmKeybindRank, _cdmMouseState = _cdmMouseState,
     _cdmViewerNames = _cdmViewerNames, _ecmeFC = _ecmeFC, _getFD = _getFD,
     _maxChargeCount = _maxChargeCount, _multiChargeSpells = _multiChargeSpells,

@@ -595,7 +595,9 @@ end
 -- the label's and the icon's color in place of white at 0.6 (the warning red
 -- for a banner that warns); opts.maxLines (2), the lines the label may wrap
 -- to, the banner 14 taller per line past two; opts.size, the label's font size
--- in place of 12.
+-- in place of 12; opts.onClick, the whole banner is the click (a pointer to
+-- another page, its link words in the accent inside the text): the label and
+-- icon at full strength while hovered.
 -- text may be a function returning the (translated) line,
 -- read at build and again on every page refresh: a line that names live state
 -- (the Appearance look tabs' active theme). The search prebuild never calls it.
@@ -627,6 +629,7 @@ function EllesmereUI.BuildNoteRow(parent, y, text, opts)
     end
     lbl:SetAlpha(banner and 0.6 or 0.45)
     local textLeft = 20
+    local ico
     if banner then
         local col = opts.color
         if col then
@@ -634,7 +637,7 @@ function EllesmereUI.BuildNoteRow(parent, y, text, opts)
             lbl:SetAlpha(col.a or 0.6)
         end
         if opts.icon then
-            local ico = row:CreateTexture(nil, "ARTWORK")
+            ico = row:CreateTexture(nil, "ARTWORK")
             PP.Size(ico, 16, 16)
             PP.Point(ico, "LEFT", row, "LEFT", 20, 0)
             PP.DisablePixelSnap(ico)
@@ -660,6 +663,22 @@ function EllesmereUI.BuildNoteRow(parent, y, text, opts)
         lbl:SetJustifyH("LEFT")
         lbl:SetWordWrap(true)
         lbl:SetMaxLines(maxLines)
+        local onClick = opts.onClick
+        if onClick then
+            local rest, col = lbl:GetAlpha(), opts.color
+            local function Hot(on)
+                local a = on and 1 or rest
+                lbl:SetAlpha(a)
+                -- the icon's strength is its vertex alpha (set above)
+                if ico then ico:SetVertexColor(col and col.r or 1, col and col.g or 1, col and col.b or 1, a) end
+            end
+            row:EnableMouse(true)
+            row:SetScript("OnEnter", function() Hot(true) end)
+            row:SetScript("OnLeave", function() Hot(false) end)
+            row:SetScript("OnMouseUp", function(self, mouseButton)
+                if mouseButton == "LeftButton" and self:IsMouseOver() then onClick(self) end
+            end)
+        end
     end
     Paint()
     return y - ROW_H
@@ -669,7 +688,10 @@ end
 -- it), resting at 0.7 of the accent and full while hovered, and it follows a
 -- live accent change. opts: size (12), color ({ r, g, b } in place of the
 -- accent: the error red { 1, 0.3, 0.3 } for a delete), tip (a hover tooltip),
--- onEnter / onLeave (run after its own). The caller places it; link.fs is its
+-- onEnter / onLeave (run after its own), restAlpha (0.7: the text's alpha at
+-- rest), hotColor ({ r, g, b } while hovered, in place of the color at full),
+-- dashed (a dashed underline in the color, lighter while hovered: a link inside
+-- a line of text of the same color). The caller places it; link.fs is its
 -- text. Returns nil during the search prebuild.
 function EllesmereUI.BuildAccentLink(parent, text, onClick, opts)
     if EllesmereUI._prebuilding then return end
@@ -683,10 +705,29 @@ function EllesmereUI.BuildAccentLink(parent, text, onClick, opts)
     link:SetSize(math.ceil(fs:GetStringWidth()) + 2, (opts.size or 12) + 4)
     link:SetHitRectInsets(-3, -3, -4, -4)
     link.fs = fs
+    local dashes
+    if opts.dashed then
+        local PP = EllesmereUI.PanelPP
+        local DASH, GAP = 3, 2
+        local lineW = math.floor(fs:GetStringWidth())
+        dashes = {}
+        for dx = 0, lineW - DASH, DASH + GAP do
+            local dash = link:CreateTexture(nil, "ARTWORK")
+            PP.Size(dash, DASH, 1)
+            PP.Point(dash, "TOPLEFT", fs, "BOTTOMLEFT", dx, -1)
+            dashes[#dashes + 1] = dash
+        end
+    end
     local hot = false
     local function Paint()
-        local a = hot and 1 or 0.7
-        if col then fs:SetTextColor(col[1], col[2], col[3], a) else fs:SetTextColor(EG.r, EG.g, EG.b, a) end
+        local a = hot and 1 or (opts.restAlpha or 0.7)
+        local r, g, b
+        if col then r, g, b = col[1], col[2], col[3] else r, g, b = EG.r, EG.g, EG.b end
+        local hc = hot and opts.hotColor
+        if hc then fs:SetTextColor(hc[1], hc[2], hc[3], 1) else fs:SetTextColor(r, g, b, a) end
+        if dashes then
+            for i = 1, #dashes do dashes[i]:SetColorTexture(r, g, b, hot and 0.6 or 1) end
+        end
     end
     Paint()
     link:SetScript("OnEnter", function(self)

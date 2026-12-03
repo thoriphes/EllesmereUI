@@ -4,7 +4,7 @@
 ## Group: EllesmereUI
 ## Notes: A CDM replacement focused on performance, customizations and alerts.
 ## Author: Ellesmere
-## Version: 10.0.1
+## Version: 10.0.7
 ## Dependencies: EllesmereUI
 ## SavedVariables: EllesmereUICooldownManagerDB
 ## IconTexture: Interface\AddOns\EllesmereUI\media\eg-logo.tga
@@ -60,6 +60,7 @@ EllesmereUICdmStanceBar.lua
 EUI_CDM_AuraIcons.lua
 EUI_CDM_ForeverSwingSweep.lua
 EUI_CDM_ForeverLinkedAura.lua
+EUI_CDM_ForeverFrigidPower.lua
 EUI_CDM_CdBuffStacks.lua
 
 # Options
