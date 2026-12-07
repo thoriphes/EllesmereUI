@@ -5781,7 +5781,7 @@ local function PaintForeverWeaponSkillRows(detail, topDivider)
         if not row:IsForbidden() and not row:IsProtected() then
             local label = row.Label
             local text = label:GetText()
-            if text and text ~= "" then
+            if text and not issecretvalue(text) and text ~= "" then
                 local d = GetFFD(row)
                 WSkin.Font(label, 1, 1, 1)
                 -- Use Blizzard's highlight order so the localized phrases stay intact.
@@ -5799,7 +5799,9 @@ local function PaintForeverWeaponSkillRows(detail, topDivider)
                     return fallback
                 end)
                 if text ~= d.skillPaintedText then label:SetText(d.skillPaintedText) end
-                row:SetHeight(math.max(1, label:GetStringHeight()))
+                -- A pooled label that held secret text keeps a secret height.
+                local height = label:GetStringHeight()
+                if not issecretvalue(height) then row:SetHeight(math.max(1, height)) end
             end
         end
     end
@@ -9249,13 +9251,14 @@ local function SkinMerchantIconButton(btn, itemIcon)
             icon:ClearAllPoints()
             icon:SetPoint("TOPLEFT", 1, -1)
             icon:SetPoint("BOTTOMRIGHT", -1, 1)
+            if not itemIcon and icon.GetTexCoord and icon.SetTexCoord then
+                -- Zoom within the icon's own atlas cell. The art carries its own
+                -- border, which shows plainly once Blizzard grays the button out.
+                local left, top, _, bottom, right = icon:GetTexCoord()
+                local dx, dy = (right - left) * 0.09, (bottom - top) * 0.09
+                icon:SetTexCoord(left + dx, right - dx, top + dy, bottom - dy)
+            end
             if EllesmereUI.IS_FOREVER then
-                if not itemIcon then
-                    -- Zoom within the icon's own atlas cell.
-                    local left, top, _, bottom, right = icon:GetTexCoord()
-                    local dx, dy = (right - left) * 0.09, (bottom - top) * 0.09
-                    icon:SetTexCoord(left + dx, right - dx, top + dy, bottom - dy)
-                end
                 WSkin.AddBorder(btn, nil, nil, nil, nil, "OVERLAY", 7)
                 WSkin.RegisterWindowIconBorder(btn, (EllesmereUI.PanelPP or EllesmereUI.PP).GetBorders(btn))
             end
@@ -13186,6 +13189,7 @@ local function StyleGameMenuButtons()
     local pd = EllesmereUI._GetFFD(f)
     StyleGameMenuButton(pd.euiBtn, true)
     StyleGameMenuButton(pd.unlockBtn, true)
+    StyleGameMenuButton(pd.reloadBtn, true)
 end
 
 local function Skin_GameMenu()
@@ -13214,6 +13218,8 @@ local function Skin_GameMenu()
             title:SetJustifyH("CENTER")
         end
     end
+    -- The Reload UI button is built on first use, after this pass.
+    EllesmereUI._StyleGameMenuButton = function(btn) StyleGameMenuButton(btn, true) end
     StyleGameMenuButtons()
     hooksecurefunc(f, "InitButtons", StyleGameMenuButtons)
 end

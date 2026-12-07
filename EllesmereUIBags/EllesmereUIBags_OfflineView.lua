@@ -37,14 +37,6 @@ local function GetFont() return EUI.GetFontPath("bags") end
 local SetFont = ns.SetBagFont
 local Hex = Offline.ClassHex
 
--- how old a save is, "3 days ago" style
-local function Age(t)
-    if type(t) ~= "number" then return nil end
-    local s = math.max(time() - t, 0)
-    if s < 60 then return EllesmereUI.L("just now") end
-    return EllesmereUI.Lf("%1$s ago", SecondsToTime(s, false, false, 1))
-end
-
 -------------------------------------------------------------------------------
 --  views: one per window. v.key is the picked alt (nil = this character),
 --  v.mode is what the panel shows ("bags" | "bank" | nil).
@@ -81,6 +73,23 @@ local function TabKind(v)
     if one then key = key:sub(4) end
     local kind, i = key:match("^(%a+):?(%d*)$")
     return kind or "bank", tonumber(i), one
+end
+
+-- a character's roster key: the guid an entry from an older build (keyed by
+-- "Name-Realm") carries, once the roster has it; else the key itself
+local function RosterKey(key)
+    local c = Offline.Char(key)
+    local guid = c and c.guid
+    local chars = guid and EUI.Chars()
+    if chars and type(chars[guid]) == "table" then return guid end
+    return key
+end
+
+-- whose item assignments sort a view: the shown character's; the warband
+-- tabs, shared by all, sort as the live warband view (this character's)
+local function OfflineOwner(v)
+    if v.mode == "bank" and TabKind(v) == "warband" then return nil end
+    return RosterKey(ShownKey(v))
 end
 
 -- drop a pick that doesn't resolve anymore (option off, forgotten, source changed)
@@ -127,7 +136,7 @@ end
 local function AskForget(c)
     EUI:ShowConfirmPopup({
         title       = "Delete Saved Data",
-        message     = EllesmereUI.Lf("Delete %1$s's saved bags and bank? They are saved again the next time you log in on that character.", c.name),
+        message     = EllesmereUI.Lf("Delete %1$s's saved data from Syndicator? It is saved again the next time you log in on that character.", c.name),
         confirmText = "Delete",
         cancelText  = "Cancel",
         onConfirm   = function()
@@ -225,7 +234,8 @@ local function SyncTitle(v, title, count)
     local p = v.pick
     if p then p.btn:SetShown(on) end
     if on then
-        local c = Offline.Char(ShownKey(v))
+        -- this character's from the game: reading it from Syndicator would rebuild its lists
+        local c = v.key and Offline.Char(v.key)
         local name = (c and c.name) or UnitName("player") or ""
         local class = (c and c.class) or select(2, UnitClass("player"))
         title:SetText(v.word(Hex(class) .. name .. "|r"))
@@ -267,7 +277,7 @@ EUI_Bags:HookScript("OnHide", function()
 end)
 
 -------------------------------------------------------------------------------
---  the panel: a bar (bank/warband, saved time, gold) over a scrolling grid
+--  the panel: a bar (bank/warband, gold) over a scrolling grid
 -------------------------------------------------------------------------------
 local function TabButton(v, text, key)
     local b = CreateFrame("Button", nil, v.bar)
@@ -357,17 +367,12 @@ local function Build(v)
         if v.mode == "bank" and TabKind(v) == "warband" then
             text = EllesmereUI.L("Warband Currency")
         else
-            local c = Offline.Char(ShownKey(v))
+            local c = v.key and Offline.Char(v.key)
             text = EllesmereUI.Lf("%1$s's Currency", (c and c.name) or UnitName("player") or "")
         end
         EUI.ShowWidgetTooltip(self, text)
     end)
     moneyHit:SetScript("OnLeave", function() EUI.HideWidgetTooltip() end)
-
-    v.info = bar:CreateFontString(nil, "OVERLAY")
-    SetFont(v.info, 11)
-    v.info:SetTextColor(0.6, 0.6, 0.6)
-    v.info:SetJustifyH("RIGHT")
 
     local scroll = CreateFrame("ScrollFrame", nil, panel)
     scroll:SetPoint("TOPLEFT", 0, -BAR_H)
@@ -461,27 +466,26 @@ end
 -------------------------------------------------------------------------------
 --  content
 -------------------------------------------------------------------------------
--- the containers behind the view, when they were saved, and the saved list
--- they come from (its revision says when they changed)
+-- the containers behind the view and the list they come from (its revision
+-- says when they changed). nil when Syndicator has nothing for it yet
 local function Containers(v)
-    local list, saved
+    local list
     local kind, i = TabKind(v)
     if v.mode == "bank" and kind == "warband" then
-        local w = Offline.Warband()
-        list, saved = w.tabs, w.time
+        list = Offline.Warband().tabs
     else
         local c = Offline.Char(ShownKey(v))
         if not c then return nil end
-        if v.mode == "bags" then return c.bags, c.bagsTime, c.bags end
-        list, saved = c.bank, c.bankTime
+        list = v.mode == "bags" and c.bags or c.bank
     end
+    if #list == 0 then return nil end
     -- one tab picked in the bank window's sidebar: the view keeps one wrapper so the memo holds
-    if i and v.mode == "bank" and type(list) == "table" and list[i] then
+    if i and v.mode == "bank" and list[i] then
         local one = v.one or {}
         v.one, one[1] = one, list[i]
-        return one, saved, list
+        return one, list
     end
-    return list, saved, list
+    return list, list
 end
 
 -- category edits bump this, so the memo and a paint know the grouping moved.
@@ -494,7 +498,7 @@ local function WatchCategories()
     local CM = _G.EUI_CategoryManager
     for _, m in ipairs({ "InitCategories", "SaveState", "RenameCategory", "ReorderCategory", "GroupCategories",
         "AddToGroup", "UngroupCategory", "DisbandGroup", "RenameGroup", "AddCustomCategory", "RemoveCustomCategory",
-        "AssignItem", "UnassignItem", "ToggleJunk", "OnJunkChanged", "OnEquipmentSetsChanged",
+        "AssignItem", "UnassignItem", "ToggleJunk", "OnJunkChanged", "OnEquipmentSetsChanged", "SetCategoryPerCharacter",
         "OnVirtualAnswersChanged" }) do
         if CM and type(CM[m]) == "function" then hooksecurefunc(CM, m, BumpCat) end
     end
@@ -534,9 +538,10 @@ end
 -- list, its revision, the categories or the disabled set change, so the
 -- sidebar counts and repaints share it. a pass still waiting on item data
 -- runs again. bags: it's a bags list, so the 6th container is the reagent bag.
--- src: the saved list it came from (a one-tab view wraps one of its tabs)
+-- src: the saved list it came from (a one-tab view wraps one of its tabs).
+-- owner: the roster key whose item assignments apply
 local passes = setmetatable({}, { __mode = "k" })
-local function Classified(list, bags, src)
+local function Classified(list, bags, src, owner)
     if not catHooked then WatchCategories() end
     local rev, dis = Offline.ListRev(src or list), DisabledKey()
     local separateReagentBag = bags and BP().bagCategorizeReagents ~= true
@@ -545,7 +550,8 @@ local function Classified(list, bags, src)
     if src and src ~= list then key = list[1] end
     local pass = key and passes[key]
     if pass and pass.rev == rev and pass.cat == catGen and pass.dis == dis
-        and pass.bags == bags and pass.separateReagentBag == separateReagentBag and not pass.waiting then
+        and pass.bags == bags and pass.separateReagentBag == separateReagentBag and pass.owner == owner
+        and not pass.waiting then
         return pass.items, pass.used, pass.total
     end
     local items, used, total, wait = {}, 0, 0, false
@@ -578,7 +584,7 @@ local function Classified(list, bags, src)
                 if separateReagentBag and inReagent then
                     idx = inReagent
                 elseif cats then
-                    idx = mgr:ClassifyItem(str, id, nil, nil, q or 1) or catchAll or #cats
+                    idx = mgr:ClassifyItem(str, id, nil, nil, q or 1, nil, owner) or catchAll or #cats
                 end
                 local cat = cats and cats[idx]
                 if catchAll and cat and cat._defaultName and disabled[cat._defaultName] then idx = catchAll end
@@ -594,7 +600,7 @@ local function Classified(list, bags, src)
         end
     end
     if key then
-        passes[key] = { rev = rev, cat = catGen, dis = dis, bags = bags,
+        passes[key] = { rev = rev, cat = catGen, dis = dis, bags = bags, owner = owner,
             separateReagentBag = separateReagentBag, waiting = wait,
             items = items, used = used, total = total }
     end
@@ -602,8 +608,8 @@ local function Classified(list, bags, src)
 end
 
 -- the classified items, cut down to the search and the filter's categories
-local function Collect(list, bags, query, filter, reagent, src)
-    local all, used, total = Classified(list, bags, src)
+local function Collect(list, bags, query, filter, reagent, src, owner)
+    local all, used, total = Classified(list, bags, src, owner)
     if query == "" and not (filter or reagent) then return all, used, total end
     local items = {}
     for _, it in ipairs(all) do
@@ -619,7 +625,7 @@ end
 function ns.OfflineCounts()
     local c = Offline.Char(bagsView.key)
     local counts, total = {}, 0
-    for _, it in ipairs((Classified(c and c.bags, true))) do
+    for _, it in ipairs((Classified(c and c.bags, true, nil, RosterKey(bagsView.key)))) do
         counts[it.cat] = (counts[it.cat] or 0) + 1
         if it.reagent and it.reagent ~= it.cat then
             counts[it.reagent] = (counts[it.reagent] or 0) + 1
@@ -709,29 +715,21 @@ local function PaintGold(v, gold)
     else
         money:Hide()
     end
-    v.info:ClearAllPoints()
-    if money:IsShown() then
-        v.info:SetPoint("RIGHT", money, "LEFT", -14, 0)
-    else
-        v.info:SetPoint("RIGHT", bar, "RIGHT", dx, 0)
-    end
 end
 
--- the gold for whoever's showing (the gold ledger keeps everyone's)
+-- the gold for whoever's showing: live for this character and the warbank,
+-- Syndicator's for an alt
 local function Gold(v)
     local GL = EUI.GetGoldLedger()
     if v.mode == "bank" and TabKind(v) == "warband" then return GL.WarbandMoney() end
     local key = ShownKey(v)
     if key == Offline.CurrentKey() then return GL.Money() end
-    -- The roster keys by GUID; an entry from an older build by "Name-Realm".
     local c = Offline.Char(key)
-    local money = c and c.guid and GL.MoneyOf(c.guid) or nil
-    if money == nil then money = GL.MoneyOf(key) end
-    return money
+    return c and c.money
 end
 
 -- everything the grid draws from; the same signature twice means nothing moved.
--- gold and the saved time are painted on their own, outside it
+-- gold is painted on its own, outside it
 local function Signature(v, list, src, query)
     local p = BP()
     local sel, group = ns.GetSelection()
@@ -761,18 +759,17 @@ Paint = function(v, force)
     if not (v.panel and v.panel:IsShown()) then return end
     local query = Query()
     local filter, reagent = Filter(v)
-    local list, saved, src = Containers(v)
-    -- saved time and gold on the bar, every time (cheap; they change on every loot)
-    local age = Age(saved)
-    v.info:SetText(age and EllesmereUI.Lf("Saved %1$s", age) or "")
-    PaintGold(v, Gold(v))
+    local list, src = Containers(v)
+    -- gold on the bar, every time (cheap; it changes on every loot)
     local sig = Signature(v, list, src, query)
     if not force and sig == v.sig then
+        PaintGold(v, Gold(v))
         PaintCount(v)
         return
     end
     v.sig = sig
     PaintTabs(v)
+    PaintGold(v, Gold(v))
 
     local width = v.panel:GetWidth()
     local cols = math.max(math.floor((width - PAD * 2 - 10) / (SLOT_SIZE + SPACING)), 1)
@@ -780,7 +777,7 @@ Paint = function(v, force)
     v.child:SetWidth(math.max(width, 1))
     local titleSize = BP().bagCatTitleSize or 11
 
-    local items, used, total = Collect(list, v.mode == "bags", query, filter, reagent, src)
+    local items, used, total = Collect(list, v.mode == "bags", query, filter, reagent, src, OfflineOwner(v))
     local y, shown, nh = -6, 0, 0
     if list then
         local groups = Group(items, reagent)
@@ -880,11 +877,16 @@ local function SyncEvents()
     end
     ev:UnregisterEvent("GET_ITEM_INFO_RECEIVED")
 end
--- this character's own bags never show in a panel (they're live), so their
--- saves don't repaint anything
-Offline.OnChange(function(what)
-    if what == "bags" then return end
-    for _, v in ipairs(views) do if v.panel and v.panel:IsVisible() then Soon(v) end end
+-- a change repaints only the views showing whoever changed (nil: all of them)
+local function Shows(v, key)
+    if not key then return true end
+    if key == "warband" then return v.mode == "bank" end
+    return ShownKey(v) == key
+end
+Offline.OnChange(function(_, key)
+    for _, v in ipairs(views) do
+        if v.panel and v.panel:IsVisible() and Shows(v, key) then Soon(v) end
+    end
 end)
 
 -- the window's own content under the panel: faded out, never hidden or moved

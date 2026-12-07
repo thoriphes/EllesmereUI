@@ -1030,17 +1030,14 @@ local function PadCategoryEntries(root, btn, cat, catIdx, isGroupHeader, isGroup
         rows.title = EllesmereUI.L("Unpin Item")
     -- A category items can be assigned to: every item assigned to it.
     elseif not isGroupHeader and EUI_CategoryManager:CanAssignToCategory(catIdx) then
-        local assignments = EllesmereUIDB and EllesmereUIDB.bagItemAssignments
         local catKey = cat._defaultName
-        if assignments and catKey then
-            for itemID, aKey in pairs(assignments) do
-                if aKey == catKey then
-                    local name, link = GetItemInfo(itemID)
-                    rows[#rows + 1] = { text = link or name or ("item:" .. itemID), sort = name or "", fn = function()
-                        EUI_CategoryManager:UnassignItem(itemID)
-                        EUI_Bags:RefreshInventory()
-                    end }
-                end
+        if catKey then
+            for _, itemID in ipairs(EUI_CategoryManager:AssignedItems(catKey)) do
+                local name, link = GetItemInfo(itemID)
+                rows[#rows + 1] = { text = link or name or ("item:" .. itemID), sort = name or "", fn = function()
+                    EUI_CategoryManager:UnassignItem(itemID)
+                    EUI_Bags:RefreshInventory()
+                end }
             end
             table.sort(rows, function(a, b) return a.sort < b.sort end)
         end
@@ -1446,6 +1443,18 @@ local function ShowCategoryContextMenu(btn, catIdx, isGroupHeader, isGroupMember
             end
         end
 
+        -- Gear per character: the category's gear differs per character
+        if not isGroupHeader and EUI_CategoryManager:CanAssignToCategory(catIdx)
+            and cat._defaultName ~= EUI_CategoryManager.JUNK_KEY then
+            local catKey = cat._defaultName
+            local perChar = EUI_CategoryManager:IsCategoryPerCharacter(catKey)
+            rootDescription:CreateButton(perChar and EllesmereUI.L("Share Gear Across Characters") or EllesmereUI.L("Keep Gear per Character"), function()
+                EUI_CategoryManager:SetCategoryPerCharacter(catKey, not perChar)
+                EUI_Bags:RefreshInventory()
+                ns.RefreshOpenBank()
+            end)
+        end
+
         -- Delete: one the user made is removed, a default one turned off (never
         -- from a group's header row, which stands for the whole group)
         if not isGroupHeader and EUI_CategoryManager:CanDisableCategory(cat) then
@@ -1699,6 +1708,11 @@ local function BuildSidebarButtons(categoryCounts, totalCount)
                 -- Drag-to-sidebar: if the cursor holds an item, assign it to this
                 -- category; a group's header files it in the group's first member
                 -- that is on (the header row's own index stays its first member)
+                -- Pinned Items takes no drop (pins are middle-click): keep the item, say so
+                if self._isPinned and GetCursorInfo() == "item" then
+                    EUI.ShowWidgetTooltip(self, EllesmereUI.L("Cannot be dropped into Pinned Items - please use Middle Click to Add or Remove"))
+                    return
+                end
                 if self._catIdx and self._catIdx > 0 then
                     local cursorType, cursorItemID = GetCursorInfo()
                     if cursorType == "item" and cursorItemID then
