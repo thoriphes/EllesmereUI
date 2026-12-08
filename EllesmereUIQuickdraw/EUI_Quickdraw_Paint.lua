@@ -31,6 +31,7 @@ local HasTint = I.SlotHasTint
 local UsableSlots, ApplyIconCrop = I.UsableSlots, I.ApplyIconCrop
 local ApplySlotVisual, PaletteView = I.ApplySlotVisual, I.PaletteView
 local RefreshFonts, secureButtons = I.RefreshFonts, I.secureButtons
+local ApplyModuleFont = I.ApplyModuleFont
 
 -- Paint one cell from its slot. Shared by the palette's own entries and by the
 -- nested ones, which differ only in where they are placed and when they are
@@ -111,6 +112,14 @@ local function PaintCell(w, slot, placeholder, showLabels, showCooldowns, wantLa
             CooldownFrame_Set(w.cd, start, duration, enable)
         else
             w.cd:Clear()
+        end
+        -- About a third of the icon, like the CDM's 12 on a 40 icon, so a long
+        -- timer stays inside the border instead of running under it.
+        local cdText = w.cdText
+        local cdSize = max(8, floor((iconSize or 40) * 0.3))
+        if cdText and cdText.eqdFontSize ~= cdSize then
+            cdText.eqdFontSize = cdSize
+            ApplyModuleFont(cdText)
         end
         w.cd:Show()
     else
@@ -204,8 +213,9 @@ function PaletteView:Layout(paletteIndex)
     -- nothing else, on every layout -- no palette name at rest, no hint
     -- line, no center text, and no text at all in the other modes.
     -- SetSelection writes the name and anchors it beside the selection.
-    self._hubNameOnly = p.actionInfo == "TEXT"
-    self._tipMode = p.actionInfo == "TOOLTIP"
+    -- Action Info (a view over two keys): Tooltip wins over Action Text.
+    self._tipMode = p.actionTooltip == true
+    self._hubNameOnly = not self._tipMode and p.showActionText == true
     local shown = (opts.interactive and not arcCenter and not fanSide
         and n < MAX_SLOTS) and (n + 1) or n
     self.slotCount, self.shownCount = n, shown
