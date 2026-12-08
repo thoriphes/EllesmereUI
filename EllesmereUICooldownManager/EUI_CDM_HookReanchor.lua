@@ -142,6 +142,15 @@ local function CollectAndReanchor()
     local p = ECME.db and ECME.db.profile
     if not p or not p.cdmBars or not p.cdmBars.enabled then return end
 
+    -- 12.2 ACCESS [CooldownViewer items]: the pass claims, decorates, moves and
+    -- reads every viewer's items, so while any viewer's items refuse our calls
+    -- it does not run: what it placed before stays as it is, Blizzard draws the
+    -- items' contents, and the lift's refresh runs it again (ns.CdmLockOwe).
+    if EllesmereUI.IS_122 == true and ns.CdmItemsLocked() then
+        ns.CdmLockOwe()
+        return
+    end
+
     if ns.RebuildCDMSpellCaches then ns.RebuildCDMSpellCaches() end
 
     -- Safety: if RebuildSpellRouteMap has never run successfully (API was
@@ -2585,6 +2594,10 @@ local function CollectAndReanchor()
     end
     -- WoW Forever: the Swing Timer swipe follows the icons this pass placed.
     if ns.CDM_SwingSweepSync then ns.CDM_SwingSweepSync() end
+    -- WoW Forever Mages: the Frigid Power Glow follows the icons this pass placed.
+    if ns.CDM_FrigidPowerSync then ns.CDM_FrigidPowerSync() end
+    -- Tracking Bars: a spell change's owed re-sync, once Blizzard's viewers settled.
+    if ns.TBBDecimals_PayOwed then ns.TBBDecimals_PayOwed() end
 end
 
 -- Also Show Below (EllesmereUICdmHooks.lua): a deadline or the buff ticker
@@ -2592,6 +2605,9 @@ end
 -- alpha (Phase 2's rule), its bar's layout, its mouse state and Glow When
 -- Visible.
 function ns.MissingFlip(frame, fc, hide)
+    -- 12.2 ACCESS [CooldownViewer items]: a refusing buff item is left as it is;
+    -- the lift's refresh re-runs Show When Missing (ns.CdmSkip).
+    if EllesmereUI.IS_122 == true and ns.CdmSkip(frame) then return end
     local bk = fc.barKey
     if hide then
         fc._missingActiveHidden = true

@@ -149,7 +149,9 @@ initFrame:SetScript("OnEvent", function(self)
     EllesmereUI._consumePendingActionBarSelect = function()
         local pending = EllesmereUI._pendingActionBarSelect
         EllesmereUI._pendingActionBarSelect = nil
-        if pending and barLabels[pending] then _selectedBarKey = pending end
+        if pending and barLabels[pending] then
+            _selectedBarKey = pending
+        end
     end
 
     ---------------------------------------------------------------------------
@@ -447,14 +449,10 @@ initFrame:SetScript("OnEvent", function(self)
             local l, r = ns.AB_CapsSides(o.key())
             return not (l or r)
         end
-        -- The row slot C.Build swaps for the checklist; its label carries the
-        -- tooltip and dims on a vertical bar.
+        -- The row slot C.Build swaps for the checklist; its label dims on a
+        -- vertical bar.
         function C.Cfg()
-            local classic = EllesmereUI.BlizzStyle.Active("actionbars") == "classic"
             return { type="dropdown", text=o.label,
-              tooltip=(not C.stock) and "Which ends of the bar show end cap art; the cog picks the art."
-                  or classic and "Which ends of the bar show the gryphons."
-                  or "Which ends of the bar show the gryphons or wyverns.",
               values={ __placeholder = "..." }, order={ "__placeholder" },
               disabled=C.Vertical,
               disabledTooltip="Vertical Orientation", requireState="disabled",
@@ -507,7 +505,7 @@ initFrame:SetScript("OnEvent", function(self)
                         o.write()
                     end, nil, nil, nil, nil, nil,
                     -- Spec Overrides see each click as it happens (the slot's capture).
-                    { notifyWrites = true })
+                    { undoDeep = o.store, undoAfter = function() o.write() end, notifyWrites = true })
                 PP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
                 rgn._control = cbDD
                 rgn._lastInline = nil
@@ -533,18 +531,14 @@ initFrame:SetScript("OnEvent", function(self)
                     order[#order + 1] = "forever"
                 end
                 rows[#rows + 1] = { type="dropdown", label="Art", values=values, order=order,
-                  tooltip=EllesmereUI.IS_FOREVER
-                      and "Modern shows gryphons or wyverns by faction, Classic the vanilla gryphons, WoW Forever this client's own."
-                      or "Modern shows gryphons or wyverns by faction, Classic the vanilla gryphons.",
                   get=function() return ns.AB_CapsArt(o.key()) end,
                   set=function(v) o.write("endCapArt", v) end }
             end
             rows[#rows + 1] = { type="slider", label="Size", min=50, max=200, step=5,
-              tooltip="Percent of the end caps' normal size.",
               get=function() return ns.AB_CapsVal(o.key(), "endCapScale") or 100 end,
               set=function(v) o.write("endCapScale", v) end }
             rows[#rows + 1] = { type="slider", label="X Offset", min=-100, max=100, step=1,
-              tooltip="Positive values move both end caps away from the bar.",
+              tooltip="Positive values move both end caps outward.",
               get=function() return ns.AB_CapsVal(o.key(), "endCapOffsetX") or 0 end,
               set=function(v) o.write("endCapOffsetX", v) end }
             rows[#rows + 1] = { type="slider", label="Y Offset", min=-100, max=100, step=1,
@@ -752,6 +746,12 @@ initFrame:SetScript("OnEvent", function(self)
         -- jump to a bar-specific setting restores this exact selection first via _setActionBarKey
         -- (full reasoning: the matching _buildingSelector comment in EUI_CooldownManager_Options.lua).
         EllesmereUI._buildingSelector = { setter = EllesmereUI._setActionBarKey, key = SelectedKey() }
+        -- Undo: a step keeps this bar and undo selects it again. No name: the
+        -- page also holds rows that are the same for every bar.
+        do
+            local key = SelectedKey()
+            EllesmereUI._UndoView("bar:" .. key, function() _selectedBarKey = key end)
+        end
 
         ShowEditOverlay(SelectedKey())
 
@@ -785,6 +785,8 @@ initFrame:SetScript("OnEvent", function(self)
                     if not IsBarEnabled(key) then return EllesmereUI.DisabledTooltip("this action bar") end
                 end
             )
+            -- Switches the bar only: no undo step (a step keeps its own bar).
+            ddBtn._undoView = true
             -- The Quick Keybind Mode key button sits KB_GAP left of the
             -- dropdown, and the two are centred as one block.
             local KB_GAP = 5
@@ -1001,7 +1003,7 @@ initFrame:SetScript("OnEvent", function(self)
             if EAB.db and EAB.db.sv then
                 EAB.db.sv._capturedOnce_EAB = nil
             end
-            -- No reload here: Reset EUI Module Settings reloads after this returns.
+            -- No reload here: the Reset Settings tab reloads after this returns.
         end,
     })
 end)

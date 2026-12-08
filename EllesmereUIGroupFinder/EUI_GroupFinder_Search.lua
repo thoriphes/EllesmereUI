@@ -5,6 +5,7 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 -------------------------------------------------------------------------------
 local ADDON_NAME, ns = ...
 if EllesmereUI.HELD_BACK_ADDONS[ADDON_NAME] then return end -- held back (EllesmereUIGroupFinder.lua)
+if EllesmereUI.IS_FOREVER then return end -- retail premade groups only, forever has its own file
 local FOLDER = ADDON_NAME
 local CM = EllesmereUI
 
@@ -2460,7 +2461,7 @@ local function SkinnedButton(parent, w, h, keepKeys, decorate)
         b.stockArt = {}
         local hl = b:GetHighlightTexture()
         for _, r in ipairs({ b:GetRegions() }) do
-            if r ~= hl and r:IsObjectType("Texture") then b.stockArt[#b.stockArt + 1] = r end
+            if r ~= hl and r:GetObjectType() == "Texture" then b.stockArt[#b.stockArt + 1] = r end
         end
     end
     b:SetSize(w, h)
@@ -3799,6 +3800,8 @@ local function LayoutEntryFields()
     StyleEntryDropdown(group)
     StyleEntryDropdown(act)
     StyleEntryDropdown(style)
+    -- voice chat's mode dropdown, where the row has one in place of a box
+    StyleEntryDropdown(EC.VoiceChat and EC.VoiceChat.Dropdown)
     -- option rows line up a frame later, once the layout settles
     if not XF.alignQueued then
         XF.alignQueued = true

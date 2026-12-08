@@ -27,6 +27,11 @@ local HideBlizzardDecorations = I.HideBlizzardDecorations
 local WatchMaxStacksFrame, ApplyCustomIcon = I.WatchMaxStacksFrame, I.ApplyCustomIcon
 local ApplyOnlyNumbers, ArmCdStateEval = I.ApplyOnlyNumbers, I.ArmCdStateEval
 local TryHookSwiftmend, ApplyResourceTint = I.TryHookSwiftmend, I.ApplyResourceTint
+-- 12.2 ACCESS [CooldownViewer items]: every hook below on a Blizzard item, its
+-- Cooldown or its icon texture returns at once while the item refuses our
+-- calls (ns.CdmSkip, which owes the lift's refresh); the parked-icon watch and
+-- the anchor restore leave such an item where Blizzard put it.
+local IS_122 = EllesmereUI.IS_122 == true
 
 -------------------------------------------------------------------------------
 --  Viewer re-anchoring
@@ -59,6 +64,8 @@ local function OnParkedIconSetPoint(frame, _, relativeTo)
     if relativeTo == UIParent then return end
     local fd = hookFrameData[frame]
     if fd and fd.decorated then return end
+    -- 12.2 ACCESS [CooldownViewer items] (see the file's top)
+    if IS_122 and ns.CdmSkip(frame) then return end
     frame:SetAlpha(0)
     QueueViewerAnchor(frame)
 end
@@ -76,21 +83,26 @@ local function RestoreViewerAnchors(viewer)
         -- A nested refresh must not restore another viewer's unfinished grid.
         if not viewer or frame.viewerFrame == viewer then
             viewerPending[frame] = nil
-            -- Read the current claim: the pool may have released or reassigned it.
-            local fd = hookFrameData[frame]
-            local a = fd and fd._cdmAnchor
-            if a then
-                frame:ClearAllPoints()
-                frame:SetPoint(a[1], a[2], a[3], a[4], a[5])
-            elseif fd and fd.decorated and not fd._isBuffViewerFrame then
-                -- Match LayoutCDMBar's anchor keyword so a later claim replaces it.
-                fd._parkGuard = true
-                frame:ClearAllPoints()
-                frame:SetPoint("TOPLEFT", UIParent, "TOPLEFT", -10000, 10000)
-                fd._parkGuard = nil
-            elseif parkWatched[frame] then
-                frame:ClearAllPoints()
-                frame:SetPoint("TOPLEFT", UIParent, "TOPLEFT", -10000, 10000)
+            -- 12.2 ACCESS [CooldownViewer items]: a refusing item leaves the
+            -- queue and stays where Blizzard put it; the lift's refresh anchors
+            -- it again.
+            if not IS_122 or not ns.CdmSkip(frame) then
+                -- Read the current claim: the pool may have released or reassigned it.
+                local fd = hookFrameData[frame]
+                local a = fd and fd._cdmAnchor
+                if a then
+                    frame:ClearAllPoints()
+                    frame:SetPoint(a[1], a[2], a[3], a[4], a[5])
+                elseif fd and fd.decorated and not fd._isBuffViewerFrame then
+                    -- Match LayoutCDMBar's anchor keyword so a later claim replaces it.
+                    fd._parkGuard = true
+                    frame:ClearAllPoints()
+                    frame:SetPoint("TOPLEFT", UIParent, "TOPLEFT", -10000, 10000)
+                    fd._parkGuard = nil
+                elseif parkWatched[frame] then
+                    frame:ClearAllPoints()
+                    frame:SetPoint("TOPLEFT", UIParent, "TOPLEFT", -10000, 10000)
+                end
             end
         end
     end
@@ -190,17 +202,23 @@ local function DecorateFrame(frame, barData)
         -- styles, above frame.Cooldown), level-1 behind it. Set BEFORE styling so the
         -- textured backdrop inherits it.
         fd.borderFrame:SetFrameLevel(barData.borderBehind and math.max(0, baseLvl - 1) or (baseLvl + (EllesmereUI._pixelArtBorders[textureKey] and 14 or 13)))
+        -- The bar's border Gradient (ns.CdmBorderGradient) stays through the restyle,
+        -- and a frame this bar took over from another drops that bar's.
+        local brdGrad = ns.CdmBorderGradient(barData)
         EllesmereUI.ApplyBorderStyle(fd.borderFrame,
             brdSize,
             brdR, brdG, brdB, barData.borderA or 1,
             textureKey, barData.borderTextureOffset, barData.borderTextureOffsetY,
             barData.borderTextureShiftX, barData.borderTextureShiftY,
             "cdm", barData.borderThickness or "thin", true,
-            EllesmereUI.BorderPx(barData.borderSizePx, brdSize, textureKey))
+            EllesmereUI.BorderPx(barData.borderSizePx, brdSize, textureKey), brdGrad and true or nil)
         -- ApplyBorderStyle always paints the bar's BASE color, so re-assert the
         -- active-state tint if engaged (fd._activeBorderOn, set by
         -- ApplyActiveOverlays off Blizzard's SetSwipeColor) or a reanchor mid-proc flashes it back to base.
-        if fd._activeBorderOn and EllesmereUI.SetBorderStyleColor then
+        -- Otherwise the base look takes the bar's Gradient when it has one.
+        if brdGrad and not fd._activeBorderOn then
+            ns.CdmPaintBorderGradient(fd.borderFrame, barData, brdR, brdG, brdB, barData.borderA or 1)
+        elseif fd._activeBorderOn and EllesmereUI.SetBorderStyleColor then
             local fcA = _ecmeFC[frame]
             local sidA, bkA = fcA and fcA.spellID, fcA and fcA.barKey
             local ss = sidA and ResolveSpellSettings(frame, sidA, ns.GetBarSpellData(bkA))
@@ -216,6 +234,7 @@ local function DecorateFrame(frame, barData)
     -- lit, it stayed under the border once the layout raised the icon (an icon
     -- at bar position 5 or later, lit by the appearance pass before LayoutCDMBar).
     if fd.maxStacksGlowOverlay then fd.maxStacksGlowOverlay:SetFrameLevel(baseLvl + 16) end
+    if fd.frigidGlowOverlay then fd.frigidGlowOverlay:SetFrameLevel(baseLvl + 16) end
     -- Blackout (solid-fill Cooldown State glow) sits BELOW frame.Cooldown
     -- (icon+14, +13 under a Pixels border), unlike every other glow style on glowOverlay (icon+16): a
     -- fill above it would hide the swipe and countdown. Made by
@@ -276,6 +295,8 @@ local function DecorateFrame(frame, barData)
         fd._setPointHooked = true
         hooksecurefunc(frame, "SetPoint", function(_, point, relativeTo)
             if fd._parkGuard then return end
+            -- 12.2 ACCESS [CooldownViewer items] (see the file's top)
+            if IS_122 and ns.CdmSkip(frame) then return end
             local anchor = fd._cdmAnchor
             if not anchor then
                 -- Not yet claimed by our bar system: re-blank so it does not flash at
@@ -374,6 +395,8 @@ local function DecorateFrame(frame, barData)
             local cd = fd.cooldown
             hooksecurefunc(cd, "SetSwipeColor", function()
                 if fd._isProcessingOverride then return end
+                -- 12.2 ACCESS [CooldownViewer items] (see the file's top)
+                if IS_122 and ns.CdmSkip(frame) then return end
                 -- Buff-viewer frame (buff bar or hosted) or our own preset/custom
                 -- buff frame (cast-timer driven): the swipe is the aura DURATION,
                 -- so skip all cd-style logic (Suppress-GCD, active-state) and
@@ -664,6 +687,8 @@ local function DecorateFrame(frame, barData)
                 if fd._isProcessingOverride then return end
                 -- Hosted buff: never toggle its duration swipe from our cd logic.
                 if fd._isBuffViewerFrame then return end
+                -- 12.2 ACCESS [CooldownViewer items] (see the file's top)
+                if IS_122 and ns.CdmSkip(frame) then return end
                 -- Charges/Stacks Only (No Icon): art is hidden, so a swipe would
                 -- draw a dark pie over empty space on every re-push. Suppress
                 -- instead of the force-true below, ahead of the charge-style call
@@ -736,6 +761,8 @@ local function DecorateFrame(frame, barData)
                     -- disabled/default path keeps its zero-cost early-out.
                     if not show and not fd._edgeFeatureOn then return end
                     if fd._isBuffViewerFrame then return end
+                    -- 12.2 ACCESS [CooldownViewer items] (see the file's top)
+                    if IS_122 and ns.CdmSkip(frame) then return end
                     -- No icon art: no recharge edge, charge or not. Blizzard
                     -- re-enables it on every re-push, so this must be in the hook.
                     if fd._osnOn then
@@ -783,6 +810,8 @@ local function DecorateFrame(frame, barData)
                 -- Always-Show placeholders deliberately keep their widget cleared
                 -- (never arm a 0-duration swipe); never re-assert onto one.
                 if fd._isBuffViewerFrame or frame._isPlaceholderFrame then return end
+                -- 12.2 ACCESS [CooldownViewer items] (see the file's top)
+                if IS_122 and ns.CdmSkip(frame) then return end
                 -- Charge spells: owned by the charge re-arm path.
                 if type(frame.HasVisualDataSource_Charges) == "function"
                    and frame:HasVisualDataSource_Charges() then return end
@@ -866,6 +895,8 @@ local function DecorateFrame(frame, barData)
             -- Charge spells only; non-charge frames route to the re-assert above.
             hooksecurefunc(cd, "Clear", function()
                 if fd._isProcessingOverride then return end
+                -- 12.2 ACCESS [CooldownViewer items] (see the file's top)
+                if IS_122 and ns.CdmSkip(frame) then return end
                 -- HasVisualDataSource_Charges is a clean bool present only on
                 -- Blizzard CooldownViewer item frames, so this also excludes our
                 -- custom (trinket/racial/item) and aura buff frames.
@@ -945,6 +976,8 @@ local function DecorateFrame(frame, barData)
                 if not (fd._hideActiveOverriding or fd._gcdChargeTailArmed) then
                     return
                 end
+                -- 12.2 ACCESS [CooldownViewer items] (see the file's top)
+                if IS_122 and ns.CdmSkip(frame) then return end
                 local fc2 = _ecmeFC[frame]
                 local sid2 = fc2 and fc2.spellID
                 if not sid2 or not C_Spell or not C_Spell.GetSpellCharges
@@ -1093,6 +1126,8 @@ local function DecorateFrame(frame, barData)
                 -- the desaturation from that same id's real cooldown state.
                 -- Cheap-first: the flag is one lookup, the helper two more.
                 if not (fd._hideActiveOverriding or CdmStaleLinkedSpell(frame)) then return end
+                -- 12.2 ACCESS [CooldownViewer items] (see the file's top)
+                if IS_122 and ns.CdmSkip(frame) then return end
                 fd._isProcessingOverride = true
                 local cdw = fd.cooldown
                 local fc2 = _ecmeFC[frame]
@@ -1277,6 +1312,8 @@ local function DecorateFrame(frame, barData)
             fd._cdStateHooked = true
             hooksecurefunc(fd.tex, "SetDesaturated", function()
                 if fd._isProcessingOverride then return end
+                -- 12.2 ACCESS [CooldownViewer items] (see the file's top)
+                if IS_122 and ns.CdmSkip(frame) then return end
                 local fc2 = _ecmeFC[frame]
                 local sid2 = fc2 and fc2.spellID
                 local bk2 = fc2 and fc2.barKey
@@ -1529,6 +1566,8 @@ local function DecorateFrame(frame, barData)
             local function _maintainDesat()
                 if not ns._cdmAnyDesatNotActive then return end
                 if fd._isProcessingOverride then return end
+                -- 12.2 ACCESS [CooldownViewer items] (see the file's top)
+                if IS_122 and ns.CdmSkip(frame) then return end
                 local fc2 = _ecmeFC[frame]
                 local sid2 = fc2 and fc2.spellID
                 local bk2 = fc2 and fc2.barKey
@@ -1575,6 +1614,8 @@ local function DecorateFrame(frame, barData)
             local function _keepColored()
                 if not ns._cdmAnyNoDesatOnCD then return end
                 if fd._isProcessingOverride then return end
+                -- 12.2 ACCESS [CooldownViewer items] (see the file's top)
+                if IS_122 and ns.CdmSkip(frame) then return end
                 local fc2 = _ecmeFC[frame]
                 local sid2 = fc2 and fc2.spellID
                 local bk2 = fc2 and fc2.barKey

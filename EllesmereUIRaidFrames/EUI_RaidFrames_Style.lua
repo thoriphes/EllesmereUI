@@ -143,6 +143,9 @@ function ns.DebuffGridPoint(s, idx0, total, opts)
     local sz     = PixelSnap((opts and opts.size) or s.debuffSize or 18)
     local spc    = PixelSnap(s.debuffSpacing or 1)
     local step   = sz + spc
+    -- Cropped Icons: the cells are shorter than wide, so a vertical step is
+    -- the icon's height (ns.RFC_IconH; the same as step while not cropped).
+    local stepV  = ns.RFC_IconH(s, sz) + spc
     local ox     = (opts and opts.ox) or s.debuffOffsetX or 0
     local oy     = (opts and opts.oy) or s.debuffOffsetY or 0
     local perRow = s.debuffPerRow or 1
@@ -207,8 +210,8 @@ function ns.DebuffGridPoint(s, idx0, total, opts)
         local rowCount = (perRow <= 1) and (total or 0) or min(perRow, max(0, (total or 0) - row * perRow))
         if rowCount > 0 then centerOff = -((rowCount - 1) * step) / 2 end
     end
-    local along  = col * step
-    local across = row * step
+    local along  = col * ((gvy ~= 0) and stepV or step)
+    local across = row * ((svy ~= 0) and stepV or step)
     local fx = ox + gvx * along + svx * across + centerOff
     local fy = oy + gvy * along + svy * across
     return corner, fx, fy
@@ -329,8 +332,7 @@ function ns.RF_BaseBorderColor(classToken, custom, alpha)
 end
 
 function ns.RF_BorderGradientPainter(s)
-    local getPainter = EllesmereUI.GetBorderGradientPainter
-    if getPainter then return getPainter(s.borderTexture) end
+    return EllesmereUI.GetBorderGradientPainter(s.borderTexture)
 end
 
 function ns.RF_BorderGradientRGB(s)
@@ -371,11 +373,16 @@ local function TintClassBorder(border, r, g, b, a)
     EllesmereUI.SetBorderStyleColor(border, r, g, b, a)
 end
 
-function ns.RF_TintCellBorder(border, s, highlighted, r, g, b, a)
+-- endTok: the cell's class token for the Gradient's End mode
+-- (borderGradientEndMode, unset = the picked end color; false: none), read only
+-- while one is set.
+function ns.RF_TintCellBorder(border, s, highlighted, r, g, b, a, endTok)
     if s.borderGradientEnabled and not highlighted then
         local paint = ns.RF_BorderGradientPainter(s)
         if paint then
             local er, eg, eb = ns.RF_BorderGradientRGB(s)
+            local em = s.borderGradientEndMode
+            if em then er, eg, eb = EllesmereUI.GradientEndColor(em, endTok or false, false, er, eg, eb) end
             local direction = s.borderGradientDir == "VERTICAL" and "VERTICAL" or "HORIZONTAL"
             if paint(border, r, g, b, er, eg, eb, a, direction) then return end
         end
@@ -516,28 +523,23 @@ function ns.RF_ApplyTopNameDivider(tnb, s, preview)
     ns.RF_ApplyPowerBorderArt(host, s, true, preview, true)
 end
 
--- Unit tooltip and hover border for a raid/party button; the detached
--- portrait's click button replays them (EUI_RaidFrames_Portrait.lua).
-local function ButtonOnEnter(self)
-    local fd = GetFFD(self)
-    fd._hovered = true
-    if fd.ApplyBorderColor then fd.ApplyBorderColor() end
+local function ShowUnitTooltip(button)
     -- Aura icons enable mouse and propagate motion up to this button, so entering an icon fires
     -- its OnEnter (aura tooltip) then bubbles here, clobbering it with the unit tooltip. Bail
     -- when the cursor is over one of our aura icons (stashed _tipIID).
     local foci = GetMouseFoci()
     if foci then
         for _, mf in ipairs(foci) do
-            if mf ~= self and mf._tipIID ~= nil then return end
+            if mf ~= button and mf._tipIID ~= nil then return end
         end
     end
     -- Unit-tooltip gating: see ns.RaidFrameTooltipAllowed. It reads through the party-aware
     -- proxy, NOT raw db.profile -- else party_<key> overrides from a custom party
     -- "Range & Tooltip" section are never seen.
-    if not ns.RaidFrameTooltipAllowed(self) then return end
-    local u = self:GetAttribute("unit")
+    if not ns.RaidFrameTooltipAllowed(button) then return end
+    local u = button:GetAttribute("unit")
     if u and UnitExists(u) then
-        GameTooltip_SetDefaultAnchor(GameTooltip, self)
+        GameTooltip_SetDefaultAnchor(GameTooltip, button)
         -- Populate with a freshly-built clean literal token (GUID-matched) rather than the
         -- secure unit attribute: a literal "raidN"/"partyN"/"player" string lacks the
         -- secure-frame origin that makes GameTooltip:GetUnit() return a secret, so external
@@ -563,6 +565,15 @@ local function ButtonOnEnter(self)
         GameTooltip:SetUnit(tip)
         GameTooltip:Show()
     end
+end
+
+-- Unit tooltip and hover border for a raid/party button; the detached
+-- portrait's click button replays them (EUI_RaidFrames_Portrait.lua).
+local function ButtonOnEnter(self)
+    local fd = GetFFD(self)
+    fd._hovered = true
+    if fd.ApplyBorderColor then fd.ApplyBorderColor() end
+    ShowUnitTooltip(self)
 end
 local function ButtonOnLeave(self)
     local fd = GetFFD(self)
@@ -880,7 +891,7 @@ local function StyleButton(button)
     AnchorRaidMarker()
     d.AnchorRaidMarker = AnchorRaidMarker
 
-    -- Ready check icon (shared with incoming-summon / incoming-rez; above name text)
+    -- Ready check icon (shared with incoming-summon / incoming-rez / other phase / other party; above name text)
     local readyCheck = markerCarrier:CreateTexture(nil, "OVERLAY")
     readyCheck:SetSize(PixelSnap(s.readyCheckSize or 20), PixelSnap(s.readyCheckSize or 20))
     readyCheck:Hide()
@@ -920,6 +931,57 @@ local function StyleButton(button)
     end
     AnchorReadyCheck()
     d.AnchorReadyCheck = AnchorReadyCheck
+
+    -- The In Other Phase / In Other Party reason tooltip: the icon takes mouse scripts only
+    -- while either option is on, passing motion and clicks through to the unit button. The
+    -- mouse calls are refused in combat, so the change is checked first (nothing runs
+    -- while the state already matches), and one wanted in combat waits for combat end
+    -- (PLAYER_REGEN_ENABLED in EUI_RaidFrames_Events.lua walks the buttons). The handlers
+    -- are built once, on the first enable.
+    local rcEnter, rcLeave
+    local function ToggleReadyCheckMouseHandlers()
+        local s = LiveS()
+        local enable = (s.showInOtherPhase or s.showInOtherParty) and true or false
+        if (readyCheck.mouseHandlersEnabled == true) == enable then return end
+        if InCombatLockdown() then
+            ns._rcMouseHandlersDirtyInCombat = true
+            return
+        end
+        if not enable then
+            readyCheck:SetPropagateMouseMotion(false)
+            readyCheck:SetPropagateMouseClicks(false)
+            readyCheck:SetScript("OnEnter", nil)
+            readyCheck:SetScript("OnLeave", nil)
+            readyCheck:EnableMouse(false)
+            readyCheck.mouseHandlersEnabled = false
+            return
+        end
+        if not rcEnter then
+            rcEnter = function(self)
+                if ns.RaidFrameTooltipAllowed(button) and self.tooltip then
+                    local tooltip = GetAppropriateTooltip()
+                    tooltip:SetOwner(self, "ANCHOR_RIGHT")
+                    tooltip:SetText(self.tooltip, nil, nil, nil, nil, true)
+                    tooltip:Show()
+                end
+            end
+            rcLeave = function(self)
+                if ns.RaidFrameTooltipAllowed(button) and self.tooltip then
+                    GetAppropriateTooltip():Hide()
+                    if button:IsMouseOver() then ShowUnitTooltip(button) end
+                end
+            end
+        end
+        readyCheck.mouseHandlersEnabled = true
+        readyCheck:SetScript("OnEnter", rcEnter)
+        readyCheck:SetScript("OnLeave", rcLeave)
+        -- Motion back on explicitly: the off branch's EnableMouse(false) outlives the scripts.
+        readyCheck:EnableMouseMotion(true)
+        readyCheck:SetPropagateMouseMotion(true)
+        readyCheck:SetPropagateMouseClicks(true)
+    end
+    ToggleReadyCheckMouseHandlers()
+    d.ToggleReadyCheckMouseHandlers = ToggleReadyCheckMouseHandlers
 
     -- Combat icon (marker carrier, above the border): members currently affecting combat; 9-position anchor mirrors the role icon.
     local combatIcon = markerCarrier:CreateTexture(nil, "OVERLAY", nil, 1)
@@ -1020,6 +1082,12 @@ local function StyleButton(button)
             end
         end
         local br, bg, bb, ba = ns.RF_BaseBorderColor(classToken, s.borderColor, s.borderAlpha or 1)
+        -- The Gradient's End "class" mode follows this cell's occupant too (the
+        -- mode reads false while unset; looked up only while one is set).
+        local endTok = classToken
+        if not endTok and s.borderGradientEndMode and s.borderGradientEnabled then
+            endTok = ns.RF_EndClassToken(d, button:GetAttribute("unit"))
+        end
         local r, g, b, a
         local raised, hlSize, hlPx = false, nil, nil
         if d._hovered and s.hoverBorderEnabled ~= false then
@@ -1048,7 +1116,7 @@ local function StyleButton(button)
         end
         if hlSize then r, g, b = ns.RF_VisibleHighlight(s, r, g, b, br, bg, bb) end
         d.borderFrame._hlBorderSize = nil
-        ns.RF_TintCellBorder(d.borderFrame, s, raised, r, g, b, a)
+        ns.RF_TintCellBorder(d.borderFrame, s, raised, r, g, b, a, endTok)
         if s.powerBorderMatchColor == true and d.powerBorderFrame and d.powerBorderFrame._powerArtMode == "divider" then
             ns.RF_ColorPowerDivider(d.powerBorderFrame, r, g, b, a)
         elseif s.borderClassColored then
@@ -1078,6 +1146,7 @@ local function StyleButton(button)
             EllesmereUI.ApplyBorderStyle(d.borderFrame, 0, 0, 0, 0, 0, "solid")
             ApplyBorderColor()
             EllesmereUI.RoundCorners(button, 0)
+            ns.RF_RoundThreat(d.threatFrame, d, s, false)
             return
         end
         -- Stock styles: the EllesmereUI border stands down for the stock edge
@@ -1088,6 +1157,7 @@ local function StyleButton(button)
             d.borderFrame._hlBorderSize = nil
             ApplyBorderColor()
             EllesmereUI.RoundCorners(button, 0)
+            ns.RF_RoundThreat(d.threatFrame, d, s, false)
             return
         end
         if d.stockEdge then
@@ -1097,6 +1167,7 @@ local function StyleButton(button)
             ns.RF_StockSeat(d)
             ApplyBorderColor()
             EllesmereUI.RoundCorners(button, 0)
+            ns.RF_RoundThreat(d.threatFrame, d, s, false)
             return
         end
         d.borderFrame:SetFrameLevel(s.borderBehind and math.max(0, pl - 1) or (pl + 8))
@@ -1118,6 +1189,8 @@ local function StyleButton(button)
         else
             EllesmereUI.RoundCorners(button, 0)
         end
+        -- The aggro border's corners follow (ns.RF_RoundThreat).
+        ns.RF_RoundThreat(d.threatFrame, d, s, radius > 0 and EllesmereUI.RoundedStyleOK(texKey), s.threatBorderSize or 0)
     end
     if ns.RF_Stock() and not d.kit then ns.RF_StockBuild(button, d, d.power) end
     UpdateBorder()

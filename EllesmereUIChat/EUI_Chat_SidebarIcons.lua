@@ -29,6 +29,7 @@ I.sidebarFadeAlphaSetters[#I.sidebarFadeAlphaSetters + 1] = function(v) _sidebar
 ECHAT.SIDEBAR_CHAIN_REFS = {
     showFriends    = { btn = "friendsBtn",    tail = "friendsCount" },
     showGuild      = { btn = "guildBtn",      tail = "guildCount" },
+    showCommunities = { btn = "communitiesBtn", tail = "communitiesCount" },
     showDurability = { btn = "durabilityBtn", tail = "durabilityPct" },
     showCopy       = { btn = "copyBtn" },
     showPortals    = { btn = "portalBtn" },
@@ -119,6 +120,7 @@ end
 local SIDEBAR_ICON_REFS = {
     showFriends    = "friendsBtn",
     showGuild      = "guildBtn",
+    showCommunities = "communitiesBtn",
     showDurability = "durabilityBtn",
     showCopy       = "copyBtn",
     showPortals    = "portalBtn",
@@ -134,9 +136,15 @@ local SIDEBAR_ICON_REFS = {
 -- still order Friends, Durability, then the middle group. Scroll is not part
 -- of the chain -- it stays pinned at the sidebar bottom.
 local SIDEBAR_CHAIN_KEYS = {
-    "showFriends", "showGuild", "showDurability", "showCopy", "showPortals", "showVoice", "showChatMenu",
-    "showSettings",
+    "showFriends", "showGuild", "showCommunities", "showDurability", "showCopy", "showPortals", "showVoice",
+    "showChatMenu", "showSettings",
 }
+-- No C_Club (communities) on this client: the Communities icon leaves the chain.
+if not EllesmereUI.Communities.Available() then
+    for i = #SIDEBAR_CHAIN_KEYS, 1, -1 do
+        if SIDEBAR_CHAIN_KEYS[i] == "showCommunities" then table.remove(SIDEBAR_CHAIN_KEYS, i) end
+    end
+end
 -- No keystones on Forever, so no season portals (the Minimap button is never
 -- built there either): the M+ Portals icon leaves the chain, which also drops
 -- it from creation and from the options icon list. Every button reader guards.
@@ -160,13 +168,13 @@ local function ChatMenuPadOff()
     return chatMenuPadOff
 end
 local SIDEBAR_FALLBACK_ORDER = {
-    showFriends = -20, showGuild = -15, showDurability = -10,
+    showFriends = -20, showGuild = -15, showCommunities = -12, showDurability = -10,
     showCopy = 1, showPortals = 2, showVoice = 3, showChatMenu = 4, showSettings = 4,
 }
 -- An icon with no saved place takes its neighbour's (a tie goes to list
--- position): Chat Menu sorts just above Settings in any saved order, and no
--- other icon moves.
-local SIDEBAR_FALLBACK_WITH = { showChatMenu = "showSettings" }
+-- position): Chat Menu sorts just above Settings and Communities just below
+-- Guild in any saved order, and no other icon moves.
+local SIDEBAR_FALLBACK_WITH = { showChatMenu = "showSettings", showCommunities = "showGuild" }
 
 -- Chain-icon keys sorted into the user's saved order. Used by the sidebar
 -- creation pass (reload-time source of truth), by ApplySidebarIcons when no
@@ -222,7 +230,13 @@ end
 --  state, so nothing invisible takes clicks while the icon or the sidebar is
 --  hidden. Hover and press reach the icon through the button's post-hooks
 --  (the menu opens in the button's own handler first); a Shift press opens
---  no menu, so Free Move drags the icon as usual.
+--  no menu, so Free Move drags the icon as usual. The button rides ChatFrame1,
+--  so it is hidden while another docked tab is selected: the icon then dims,
+--  takes its own clicks and says so in its tooltip (PaintTabGate, from the
+--  button's OnShow / OnHide). Under the stock looks the sidebar sits in the
+--  button's strata and would catch the click first, so hovering the icon turns
+--  the sidebar's clicks off for the moment (PassClicks), and only that hover
+--  turns them back on.
 -------------------------------------------------------------------------------
 ECHAT.CHAT_MENU_GLYPH = "Interface\\AddOns\\EllesmereUI\\media\\micromenu\\menu-options.png"
 do
@@ -261,9 +275,23 @@ do
 
     -- The button only takes clicks in its parent's strata, so a stock
     -- column (MEDIUM) catches them first: let the click fall through there.
+    -- Only a hover that turned the sidebar's clicks off turns them back on,
+    -- and only while the sidebar still takes the mouse: Sidebar Visibility
+    -- Never and a fully faded chat turn both of its mouse channels off, then
+    -- hide the icons, and must stay click-through.
+    local passing = false
     local function PassClicks(on)
         local sb = host:GetParent()
-        if sb then sb:SetMouseClickEnabled(not on) end
+        if not sb then return end
+        if on then
+            if not passing then
+                passing = true
+                sb:SetMouseClickEnabled(false)
+            end
+        elseif passing then
+            passing = false
+            if sb:IsMouseMotionEnabled() then sb:SetMouseClickEnabled(true) end
+        end
     end
 
     -- Called once, as the icon is built (only with Chat Menu on at login).

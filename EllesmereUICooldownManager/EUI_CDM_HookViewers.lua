@@ -25,6 +25,10 @@ local _smHookedIcons, SwiftmendEnabled = I._smHookedIcons, I.SwiftmendEnabled
 local ProcessPresetCooldowns = I.ProcessPresetCooldowns
 local CollectAndReanchor, UpdateCustomBuffBars = I.CollectAndReanchor, I.UpdateCustomBuffBars
 local QueueViewerAnchor, RestoreViewerAnchors = I.QueueViewerAnchor, I.RestoreViewerAnchors
+-- 12.2 ACCESS [CooldownViewer items]: the acquire hook and the buff ticker leave
+-- an item that refuses our calls as Blizzard draws it (ns.CdmSkip, which owes
+-- the lift's refresh).
+local IS_122 = EllesmereUI.IS_122 == true
 
 local reanchorDirty = false
 local reanchorFrame = nil
@@ -305,7 +309,8 @@ function ns.SetupViewerHooks()
                     -- icons invisible with nothing to restore them. The SetPoint hook
                     -- already handles repositioning for these viewers.
                     if not isBuff then return end
-                    if itemFrame then
+                    -- 12.2 ACCESS [CooldownViewer items] (see the file's top)
+                    if itemFrame and (not IS_122 or not ns.CdmSkip(itemFrame)) then
                         -- Only blank frames we haven't seen before. During
                         -- pool churn (e.g. Lightsmith Holy Armaments transform
                         -- every tick), Blizzard releases and re-acquires ALL
@@ -522,7 +527,8 @@ function ns.SetupViewerHooks()
                     if icons then
                         for fi = 1, #icons do
                             local frame = icons[fi]
-                            if frame and frame:IsShown() then
+                            -- 12.2 ACCESS [CooldownViewer items] (see the file's top)
+                            if frame and (not IS_122 or not ns.CdmSkip(frame)) and frame:IsShown() then
                                 local fc = _ecmeFC[frame]
                                 local sid = fc and fc.resolvedSid
                                 local fd = hookFrameData[frame]
@@ -868,7 +874,10 @@ function ns.SetupViewerHooks()
                     if vf and vf.itemFramePool and vf.itemFramePool.EnumerateActive then
                         for frame in vf.itemFramePool:EnumerateActive() do
                             local active = frame.wasSetFromAura == true or frame.auraInstanceID ~= nil
-                            if not active and isBuffViewer and frame:IsShown()
+                            -- 12.2 ACCESS [CooldownViewer items]: a refusing buff
+                            -- item counts by its aura fields alone (no IsShown read).
+                            if not active and isBuffViewer
+                               and (not IS_122 or not ns.CdmSkip(frame)) and frame:IsShown()
                                and not frame._isPlaceholderFrame then
                                 active = true
                             end
@@ -965,9 +974,10 @@ function ns.SetupViewerHooks()
         -- target unit is added only while a Bar Glow tracks a non-self aura (Bar
         -- Glows' SetupOverlays calls this with its want, remembered in
         -- ns._bgWantTargetAuras in case it runs before this block), so glows on
-        -- your own buffs never pay for target (raid boss) aura churn.
+        -- your own buffs never pay for target (raid boss) aura churn. A Glow at
+        -- Stacks icon on a target aura (ns._sgWantTargetAuras) wants it too.
         ns.SetBarGlowTargetAuras = function(want)
-            want = want and true or false
+            want = (want or ns._sgWantTargetAuras) and true or false
             if want == ns._bgTargetAuras then return end
             ns._bgTargetAuras = want
             if want then
@@ -1192,7 +1202,11 @@ end
 _G._ECDM_ScanSwiftmend = function()
     if not SwiftmendEnabled() then return end
     for i = 1, #_smHookedIcons do
-        _smHookedIcons[i]:SetVertexColor(1, 1, 1)
+        -- 12.2 ACCESS [CooldownViewer items]: a refusing icon texture waits for
+        -- its own hook's next pass (ns.CdmSkip).
+        if not IS_122 or not ns.CdmSkip(_smHookedIcons[i]) then
+            _smHookedIcons[i]:SetVertexColor(1, 1, 1)
+        end
     end
 end
 

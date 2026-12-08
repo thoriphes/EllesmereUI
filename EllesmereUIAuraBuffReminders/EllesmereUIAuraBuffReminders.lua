@@ -6,7 +6,7 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 -------------------------------------------------------------------------------
 
 local ADDON_NAME = ...
-if not (EllesmereUI and EllesmereUI._ModuleNS and EllesmereUI.NewInternals and EllesmereUI._Pool and EllesmereUI.RAID_PREP_IDS and EllesmereUI.CharData and EllesmereUI.CharEntry and EllesmereUI.ForeverFamilyAura and EllesmereUI.IsInDungeon and EllesmereUI.SplitTalentReminders and EllesmereUI.NewCombatQueue and EllesmereUI.ForeverSpecGroupTalents and EllesmereUI.ForgetCharField and EllesmereUI.CharGUID) then EUI_CLIENT_BLOCKED = true; return end -- stale-parent guard: a partially updated install (old parent, new child) goes dormant via the line-1 failsafe instead of erroring (its per-character data is in the parent's roster: CharData, CharEntry; the WoW Forever Raid Buffs read a member's buffs through its ForeverFamilyAura; the Arcane Censer reminder shows only where IsInDungeon says; the Loadout Manager queues swaps through NewCombatQueue, names WoW Forever's spec groups through ForeverSpecGroupTalents and keeps its loadouts in the roster: ForgetCharField, CharGUID)
+if not (EllesmereUI and EllesmereUI._ModuleNS and EllesmereUI.NewInternals and EllesmereUI._Pool and EllesmereUI.RAID_PREP_IDS and EllesmereUI.CharData and EllesmereUI.CharEntry and EllesmereUI.ForeverFamilyAura and EllesmereUI.IsInDungeon and EllesmereUI.SplitTalentReminders and EllesmereUI.NewCombatQueue and EllesmereUI.ForeverSpecGroupTalents and EllesmereUI.ForgetCharField and EllesmereUI.CharGUID and EllesmereUI.GetBorderGradientPainter and EllesmereUI.RoundAuraCorners and EllesmereUI.TrackRoundedBorderColor and EllesmereUI.CropPercent and EllesmereUI.CropHeight) then EUI_CLIENT_BLOCKED = true; return end -- stale-parent guard: a partially updated install (old parent, new child) goes dormant via the line-1 failsafe instead of erroring (its per-character data is in the parent's roster: CharData, CharEntry; the WoW Forever Raid Buffs read a member's buffs through its ForeverFamilyAura; the Arcane Censer reminder shows only where IsInDungeon says; the Loadout Manager queues swaps through NewCombatQueue, names WoW Forever's spec groups through ForeverSpecGroupTalents and keeps its loadouts in the roster: ForgetCharField, CharGUID; the icon border Gradient paints through its border gradient painter, GetBorderGradientPainter; the icons' Corner Radius rounds through its RoundAuraCorners and TrackRoundedBorderColor)
 EllesmereUI._ModuleNS[ADDON_NAME] = select(2, ...)  -- LOD options files read this module ns via the registry
 
 local EABR = EllesmereUI.Lite.NewAddon("EllesmereUIAuraBuffReminders")
@@ -444,13 +444,41 @@ function EABR.CurrentWhereBucket(inInstance)
 end
 
 -- Per-section gate. "In Combat" is an orthogonal state gate layered on top of
--- the location buckets.
-function EABR.SectionShows(whereToShow, inInstance)
-    if whereToShow and whereToShow.in_combat == false and InCombat() then return false end
+-- the location buckets; ignoreCombat skips it for sections that do not offer it.
+function EABR.SectionShows(whereToShow, inInstance, ignoreCombat)
+    if not ignoreCombat and whereToShow and whereToShow.in_combat == false and InCombat() then return false end
     local bucket = EABR.CurrentWhereBucket(inInstance)
     if not bucket then return true end
     if not whereToShow then return true end
     return whereToShow[bucket] ~= false
+end
+
+-- True when a custom entry filters on solo / party / raid and needs
+-- GROUP_ROSTER_UPDATE refreshes.
+function EABR.FvCustomConditionNeedsRoster(cond)
+    return cond ~= nil and (cond.solo == false or cond.party == false or cond.raid == false)
+end
+
+-- Per-item gate layered on top of a Forever section's "Where to Show".
+-- Absent fields remain enabled so existing entries keep identical behavior.
+function EABR.FvCustomConditionMet(cond, inInstance)
+    if not cond then return true end
+    local inst = cond.instance
+    if inst then
+        if not inInstance then return false end
+        if inst == "dungeon" and _cachedIType ~= "party" then return false end
+        if inst == "raid" and _cachedIType ~= "raid" then return false end
+    end
+    if cond.solo == false or cond.party == false or cond.raid == false then
+        if IsInRaid() then
+            if cond.raid == false then return false end
+        elseif IsInGroup() then
+            if cond.party == false then return false end
+        else
+            if cond.solo == false then return false end
+        end
+    end
+    return true
 end
 
 -- Rogue, Paladin, Shaman and Pets each keep their own "Where to Show" (and,

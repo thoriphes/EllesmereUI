@@ -957,6 +957,18 @@ local function OnTargetChangedNPCOverlays()
 end
 ns.OnTargetChangedNPCOverlays = OnTargetChangedNPCOverlays
 
+-- One deferred pass per frame, however many plate removals and target changes ask.
+local npcPassQueued
+local function RunQueuedNPCPass()
+    npcPassQueued = nil
+    OnTargetChangedNPCOverlays()
+end
+function ns.QueueNPCOverlayPass()
+    if npcPassQueued then return end
+    npcPassQueued = true
+    C_Timer.After(0, RunQueuedNPCPass)
+end
+
 -- A base that let go of its unit keeps no overlay. NAME_PLATE_UNIT_REMOVED cannot
 -- look the base up once the driver has cleared it (GetNamePlateForUnit(unit) is
 -- already nil), so the live overlays are swept instead. Bounded by the overlays in
@@ -1355,6 +1367,11 @@ local _titledNameGuard = false
 -- name, weak-keyed by the name it hangs under (pooled name strings are never
 -- freed), anchored to the name's bottom and hidden while there is no guild.
 local nameOnlySubs = setmetatable({}, { __mode = "k" })   -- nameFS -> guild font string
+-- A plate rescales continuously with distance. Every text in Blizzard's plate
+-- (the name included) is declared smoothScaling="true", so its height follows
+-- that scale; a plain font string snaps its height to whole numbers at each
+-- scale step and hops against the name. The guild line takes the same flag once,
+-- at creation (lines are pooled with their name strings; not a protected call).
 local function NameOnlySub(nameFS)
     local fs = nameOnlySubs[nameFS]
     if fs then return fs end
@@ -1365,6 +1382,7 @@ local function NameOnlySub(nameFS)
     fs:SetMaxLines(1)
     -- Relative to the name, so Blizzard re-anchoring the name carries the line.
     fs:SetPoint("TOP", nameFS, "BOTTOM", 0, -1)
+    fs:SetSmoothScaling(true)
     fs:Hide()
     nameOnlySubs[nameFS] = fs
     return fs
@@ -1414,6 +1432,30 @@ local function WriteNameOnlySub(nameFS, unit, guild)
     fs:Show()
 end
 
+-- Show Realm Names (retail; friendlyShowRealmName, off): "Name-Realm" for a
+-- friendly player with a realm, else the bare name. Blizzard's own names follow
+-- nameplateShowFriendlyRealmName, whose off state appends FOREIGN_SERVER_LABEL
+-- (" (*)") from 12.1.7 on, so the names we write carry the bare form; inside
+-- instances the plates are Blizzard's and off reads "Name (*)" there.
+local function UnitRealmText(unit)
+    if EllesmereUI.IS_FOREVER then return nil end
+    local _, realm = UnitName(unit)
+    if realm == nil or issecretvalue(realm) or realm == "" then return nil end
+    return realm
+end
+local function ShowRealmNames()
+    local fp = FP()
+    return fp ~= nil and fp.friendlyShowRealmName == true
+end
+local REALM_SEP = Constants and Constants.CharacterNameSeparatorConsts
+    and Constants.CharacterNameSeparatorConsts.CHARACTERNAME_REALMNAME_SEPARATOR or "-"
+local function WithRealm(unit, name)
+    if not name or issecretvalue(name) or not ShowRealmNames() then return name end
+    local realm = UnitRealmText(unit)
+    if realm then return name .. REALM_SEP .. realm end
+    return name
+end
+
 -- Compose and write the full name-only string: name (+ inline title) plus an
 -- optional guild line below it. Also the restore path -- with the Subtitle Text
 -- setting off this resolves to the plain single-line name.
@@ -1459,6 +1501,7 @@ local function UpdateNameOnlyText(nameFS)
     if isPlayer and FriendlyNameFormat() then
         want = FormatFriendlyName(unit, want, ModeHasTitle(mode))
     end
+    want = WithRealm(unit, want)
     -- Blizzard's away/busy tag, on the name itself so it takes the name's color
     -- and rides inside the group brackets. Off unless Status Tags asks for
     -- it (PlayerStatusTag answers nil then).
@@ -1531,6 +1574,9 @@ local function NeedsNameOnlyTextUpdate(unit)
     -- An away or busy player's name carries the tag, which only we write: on an
     -- otherwise untouched plate that is the one reason to compose at all.
     if PlayerStatusTag(unit) then return true end
+    -- Realm names hidden: Blizzard's name for a player with a realm carries
+    -- " (*)", so we write the bare name.
+    if not ShowRealmNames() and UnitRealmText(unit) then return true end
     return ns.Allied.HasPlayerOverride(fp)
 end
 
@@ -1594,10 +1640,12 @@ end
 -- ending in "target" but "target" itself); the client raises. So those are
 -- matched against the live friendly plates (ns.pendingUnits, the few on
 -- screen) with UnitIsUnit, whose answer is tested for secrecy before it is
--- used; any other token ("target", "mouseover", a nameplate token) is one call
--- to the API.
+-- used; an arena token ("arena1", "arenapet2") is nil at once: always an
+-- enemy, and the API raises on it too; any other token ("target",
+-- "mouseover", a nameplate token) is one call to the API.
 local function FriendlyPlateToken(eventUnit)
     if type(eventUnit) ~= "string" then return nil end
+    if eventUnit:find("^arena") then return nil end
     if eventUnit:find("^party") or eventUnit:find("^raid")
         or (eventUnit ~= "target" and eventUnit:find("target$")) then
         local pending = ns.pendingUnits
@@ -1891,6 +1939,51 @@ function ns.RemoveFriendlyNPCOverlayForUnit(unit, nameplate)
     RestoreBlizzardUF(unit, nameplate)
 end
 
+-- Name-only player plate setup, run on the plate's add and again at duel end.
+local function SetupNameOnlyPlayer(nameplate, unit)
+    if nameplate and nameplate.UnitFrame and nameplate.UnitFrame.name then
+        -- Name-only player plates render ONLY the name, but Blizzard's
+        -- CompactUnitFrame keeps its full ~47-event surface live behind
+        -- every one of them (incl. UNIT_AURA and UPDATE_MOUSEOVER_UNIT).
+        -- Kill it; keep the name channel plus the soft-target trio. Self-
+        -- healing: the driver's secure SetUnit re-registers everything on
+        -- the plate's next occupant, and the name-only mode toggle writes
+        -- nameplate CVars, which trigger the driver's own full re-setup.
+        local uf = nameplate.UnitFrame
+        if not uf:IsForbidden() then
+            uf:UnregisterAllEvents()
+            uf:RegisterUnitEvent("UNIT_NAME_UPDATE", unit)
+            uf:RegisterUnitEvent("UNIT_FACTION", unit)
+            uf:RegisterUnitEvent("UNIT_FLAGS", unit)
+            uf:RegisterEvent("PLAYER_TARGET_CHANGED")
+            uf:RegisterEvent("PLAYER_SOFT_FRIEND_CHANGED")
+            uf:RegisterEvent("PLAYER_SOFT_ENEMY_CHANGED")
+            -- Blizzard's RaidTargetFrame is the marker display on this path and
+            -- its OnUnitSet drives it from this event alone; without it the marker
+            -- froze until the plate was re-acquired.
+            uf:RegisterEvent("RAID_TARGET_UPDATE")
+        end
+        EnsureNameUnconstrained(nameplate.UnitFrame.name)
+        -- Subtitle Text (inline title + guild line), the Name Format, a
+        -- level, brackets, Name Color's Custom color and the target
+        -- highlights, all composed onto this same FontString.
+        if NeedsNameOnlyTextUpdate(unit) then
+            AttachNameOnlyText(nameplate.UnitFrame.name, unit)
+        end
+    end
+    ns.NP_SyncNameOnlyMarker(nameplate, unit)
+end
+-- Duel end: the plate stays, so redo the name-only setup a re-add would run.
+function ns.NP_RestoreNameOnlyPlayer(nameplate, unit)
+    if not (IsNameOnlyMode() and UnitIsPlayer(unit)) then
+        ns.NP_SyncNameOnlyMarker(nameplate, unit)
+        return
+    end
+    local fs = nameplate.UnitFrame and nameplate.UnitFrame.name
+    if fs then nameFSText[fs] = nil end
+    SetupNameOnlyPlayer(nameplate, unit)
+end
+
 -------------------------------------------------------------------------------
 --  NamePlateDriverFrame hooks -- suppress Blizzard UFs at the earliest moment
 --  These fire synchronously inside Blizzard's nameplate creation, BEFORE
@@ -1948,38 +2041,25 @@ hooksecurefunc(NamePlateDriverFrame, "OnNamePlateAdded", function(_, unit)
     -- Name-only mode (players): remove Blizzard's width constraint on the
     -- name FontString so long names are never truncated with "...".
     if IsNameOnlyMode() and UnitIsPlayer(unit) then
-        if nameplate and nameplate.UnitFrame and nameplate.UnitFrame.name then
-            -- Name-only player plates render ONLY the name, but Blizzard's
-            -- CompactUnitFrame keeps its full ~47-event surface live behind
-            -- every one of them (incl. UNIT_AURA and UPDATE_MOUSEOVER_UNIT).
-            -- Kill it; keep the name channel plus the soft-target trio. Self-
-            -- healing: the driver's secure SetUnit re-registers everything on
-            -- the plate's next occupant, and the name-only mode toggle writes
-            -- nameplate CVars, which trigger the driver's own full re-setup.
-            local uf = nameplate.UnitFrame
-            if not uf:IsForbidden() then
-                uf:UnregisterAllEvents()
-                uf:RegisterUnitEvent("UNIT_NAME_UPDATE", unit)
-                uf:RegisterUnitEvent("UNIT_FACTION", unit)
-                uf:RegisterUnitEvent("UNIT_FLAGS", unit)
-                uf:RegisterEvent("PLAYER_TARGET_CHANGED")
-                uf:RegisterEvent("PLAYER_SOFT_FRIEND_CHANGED")
-                uf:RegisterEvent("PLAYER_SOFT_ENEMY_CHANGED")
-                -- Blizzard's RaidTargetFrame is the marker display on this path and
-                -- its OnUnitSet drives it from this event alone; without it the marker
-                -- froze until the plate was re-acquired.
-                uf:RegisterEvent("RAID_TARGET_UPDATE")
-            end
-            EnsureNameUnconstrained(nameplate.UnitFrame.name)
-            -- Subtitle Text (inline title + guild line), the Name Format, a
-            -- level, brackets, Name Color's Custom color and the target
-            -- highlights, all composed onto this same FontString.
-            if NeedsNameOnlyTextUpdate(unit) then
-                AttachNameOnlyText(nameplate.UnitFrame.name, unit)
-            end
-        end
+        SetupNameOnlyPlayer(nameplate, unit)
     end
 end)
+
+-- Markers In Front of Nameplates on a name-only player plate: copy Blizzard's marker
+-- above the plates; any other plate drops its copy. A player the game does not count
+-- as a friend (the other faction, unflagged) gets no copy: Blizzard draws no marker
+-- on that plate.
+function ns.NP_SyncNameOnlyMarker(nameplate, unit)
+    local uf = nameplate and nameplate.UnitFrame
+    if uf and unit and ns.NP_FriendlyMarkersInFront() and IsNameOnlyMode()
+        and UnitIsPlayer(unit) and not UnitCanAttack("player", unit) and UnitIsFriend("player", unit)
+        and not UnitIsUnit(unit, "player")
+        and not uf:IsForbidden() and uf.RaidTargetFrame then
+        ns.NP_MirrorNameOnlyMarker(nameplate, unit, uf.RaidTargetFrame)
+    else
+        ns.NP_DropNameOnlyMarker(nameplate)
+    end
+end
 
 hooksecurefunc(NamePlateDriverFrame, "OnNamePlateRemoved", function(_, unit)
     -- Guard: Blizzard settings panel can fire this with "preview" which is not a valid unit
@@ -1992,6 +2072,7 @@ hooksecurefunc(NamePlateDriverFrame, "OnNamePlateRemoved", function(_, unit)
     if nameplate then
         HideNPCOverlay(nameplate)
         suppressedNPCPlates[nameplate] = nil
+        ns.NP_DropNameOnlyMarker(nameplate)
     end
     RestoreBlizzardUF(unit, nameplate)
 end)
@@ -2058,7 +2139,8 @@ local friendlyFrameCache = CreateFramePool("Frame", UIParent, nil, nil, false, f
         if ns.IsCustomBorderEnabled() then
             ns.ApplyCustomBorderColor(plate)
         else
-            local cr, cg, cb = ns.GetBorderColor()
+            -- The Basic border's color, or the unit's class color under Class Colored.
+            local cr, cg, cb = ns.NP_BaseBorderColor(plate)
             ns.NP_BasicBorderColor(plate, cr, cg, cb, 1)
         end
     end
@@ -2250,6 +2332,7 @@ function FriendlyFrame:SetUnit(unit, nameplate)
 
     -- Suppress Blizzard UF via reparenting (immediate, no OnUpdate needed)
     SuppressBlizzardUF(unit, nameplate)
+    ns.NP_DropNameOnlyMarker(nameplate)
 
     self:RegisterUnitEvent("UNIT_HEALTH", unit)
     self:RegisterUnitEvent("UNIT_NAME_UPDATE", unit)
@@ -2351,6 +2434,7 @@ function FriendlyFrame:UpdateName()
     if fmt and isPlayer and unitName then
         unitName = FormatFriendlyName(unit, unitName, hasTitle)
     end
+    unitName = WithRealm(unit, unitName)
     -- Blizzard's away/busy tag, on the same text and color as the name. A secret
     -- name cannot be concatenated, so it is left without one.
     local tag
@@ -2413,13 +2497,14 @@ end
 
 function FriendlyFrame:UpdateRaidIcon()
     if not self.unit then return end
+    local spot = ns.NP_LiftFriendlyMarker(self)
     local pos = ns.GetRaidMarkerPos()
     if pos == "none" then self.raidFrame:Hide(); return end
     local idx = GetRaidTargetIndex and GetRaidTargetIndex(self.unit)
     -- type() is taint-safe: "nil" / "number" without reading a secret index
     if type(idx) == "nil" then self.raidFrame:Hide(); return end
     SetRaidTargetIconTexture(self.raid, idx)
-    ns.NP_PlaceFriendlyRaidMarker(self.raidFrame, self.health, pos)
+    ns.NP_PlaceFriendlyRaidMarker(spot, self.health, pos)
     self.raidFrame:Show()
 end
 
@@ -3076,7 +3161,27 @@ function ns.RefreshFriendlyTagWatch()
     end
 end
 
+-- What the friendly system's mode and CVars are derived from.
+local function FriendlySystemKey()
+    local fp = FP()
+    if not fp then return "" end
+    return (IsFriendlyEnabled() and "b" or "-") .. (IsNameOnlyMode() and "n" or "-")
+        .. (fp.friendlyNameOnly ~= false and "1" or "0")
+        .. (fp.showFriendlyNPCs == true and "1" or "0")
+        .. tostring(ns.FriendlyNameClassCVar(fp)) .. tostring(ns.FriendlyRealmCVar(fp))
+end
+local appliedSystemKey -- nil until the login pass
+
+-- A profile or override flip of the Friendly Nameplate Style (or the values
+-- beside it) reaches the CVars and the plates, which only
+-- UpdateFriendlyNameplateSystem writes. One compare while unchanged.
+function ns.NP_SyncFriendlySystem()
+    if appliedSystemKey == nil then return end
+    if FriendlySystemKey() ~= appliedSystemKey then ns.UpdateFriendlyNameplateSystem() end
+end
+
 function ns.UpdateFriendlyNameplateSystem()
+    appliedSystemKey = FriendlySystemKey()
     local shouldEnable = IsFriendlyEnabled()       -- health-bar mode
     local nameOnly     = IsNameOnlyMode()           -- name-only mode
 
@@ -3225,6 +3330,9 @@ function ns.UpdateFriendlyNameplateSystem()
     -- combat skip is caught by the visibility retry above.
     if (nameOnly or shouldEnable) and not InCombatLockdown() then
         pcall(EllesmereUI.SetCVar, "nameplateUseClassColorForFriendlyPlayerUnitNames", ns.FriendlyNameClassCVar(_fp), "EllesmereUINameplates")
+        -- Show Realm Names: Blizzard's own names (instances, Name Only) follow it.
+        local realm = ns.FriendlyRealmCVar(_fp)
+        if realm then pcall(EllesmereUI.SetCVar, "nameplateShowFriendlyRealmName", realm, "EllesmereUINameplates") end
     end
     if nameOnly and showFriendly then
         ApplyFriendlyFontOverride()
@@ -3262,6 +3370,9 @@ function ns.UpdateFriendlyNameplateSystem()
 
     -- Apply friendly click-through (independent of player/NPC plate mode).
     ApplyFriendlyClickThrough()
+    -- Markers In Front of Nameplates follows a style switch: Name Only plates get
+    -- their copies, plates that left Name Only drop them (two counts while off).
+    ns.NP_RefreshFriendlyMarkersInFront()
 end
 
 -------------------------------------------------------------------------------
