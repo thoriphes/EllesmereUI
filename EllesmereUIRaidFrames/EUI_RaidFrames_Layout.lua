@@ -24,8 +24,6 @@ local SetContainerFrame = I.SetContainerFrame
 
 local db
 I.dbSetters[#I.dbSetters + 1] = function(v) db = v end
-local PP
-I.PPSetters[#I.PPSetters + 1] = function(v) PP = v end
 local containerFrame
 I.containerFrameSetters[#I.containerFrameSetters + 1] = function(v) containerFrame = v end
 
@@ -170,7 +168,6 @@ local function CreateHeaders()
 
     -- Container frame for positioning (not secure, just holds headers)
     SetContainerFrame(CreateFrame("Frame", "EllesmereUIRaidFrameContainer", UIParent))
-    ns._PreviewBind(db, PP, containerFrame)
     containerFrame:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
     containerFrame:SetSize(1, 1)
     containerFrame:SetFrameStrata(ns._ResolveFrameStrata(false))
@@ -204,8 +201,9 @@ end
 --  Layout groups
 --  Two perpendicular axes: groupGrowth (where next group goes) and
 --  unitGrowth (where next unit within a group goes). groupGrowth also accepts
---  the grid flow "DOWNRIGHT" (ns._RFGroupFlow): ns._RF_GRID_ROWS groups stack
---  down one column before the next column starts to the right, instead of one
+--  the grid flows (ns._RFGroupFlow): "DOWNRIGHT" stacks ns._RFGridSize groups
+--  down one column before the next column starts to the right, "RIGHTDOWN"
+--  fills a row of that many before the next row starts below, instead of one
 --  continuous run.
 -------------------------------------------------------------------------------
 local MOVER_GROUPS = 4
@@ -271,6 +269,16 @@ function ns._UpdateGroupNumbers()
     end
 end
 
+-- Subgroups holding at least one raid member: [subgroup] = true.
+local function OccupiedGroups()
+    local t = {}
+    for ri = 1, GetNumGroupMembers() or 0 do
+        local _, _, sub = GetRaidRosterInfo(ri)
+        if sub then t[sub] = true end
+    end
+    return t
+end
+
 -- Real layout work. Call only through LayoutGroups() below, which wraps this in a
 -- coalescing re-entrancy guard. Mutating secure group headers here (Hide/Show/
 -- SetAttribute) and resizing the container makes Blizzard re-anchor their children
@@ -295,6 +303,8 @@ ns._LayoutGroupsImpl = function()
     -- Backstop: self-heal a same-axis pair that reached here without going
     -- through a guarded write site (see ns._RFEffectiveGrowth).
     unitGrowth, groupGrowth = ns._RFEffectiveGrowth(unitGrowth, groupGrowth, merged)
+    -- Raid only: solo (Show When Solo) keeps the corner in both modes.
+    local centered = IsInRaid() and ns._RFGroupCentered(activeOv, groupGrowth)
     local bw = PixelSnap(ns._activeSizeW or s.frameWidth or 72)
     local bh = PixelSnap(ns._activeSizeH or s.frameHeight or 46)
     local cs = ns.RF_CellSpacing(s)
@@ -345,7 +355,10 @@ ns._LayoutGroupsImpl = function()
             -- same corner ns._RFGrowthCorner names for separated headers. A
             -- fixed TOPLEFT here left the rendered grid offset from the
             -- container/mover box whenever growth pinned a different corner.
-            local hdrCorner = ns._RFGrowthCorner(unitGrowth, groupGrowth)
+            -- Centered pins an edge midpoint instead: the header sizes itself to
+            -- its shown columns in the secure update, so it stays centered on
+            -- that point through mid-combat roster changes with no re-anchor.
+            local hdrCorner = ns._RFGrowthCorner(unitGrowth, groupGrowth, centered)
             ns._flatHeader:ClearAllPoints()
             ns._flatHeader:SetPoint(hdrCorner, containerFrame, hdrCorner, 0, 0)
             local layoutChanged = false
@@ -397,13 +410,14 @@ ns._LayoutGroupsImpl = function()
         if ns._flatHeader and ns._flatHeader:IsShown() then ns._flatHeader:Hide() end
 
         -- Group slot origins along the growth flow: a plain direction is one
-        -- continuous run, the grid flow ("Down and then Right") stacks
-        -- ns._RF_GRID_ROWS groups per column. Eight slots are generated (up to
+        -- continuous run, a grid flow wraps every ns._RFGridSize groups
+        -- (per column or per row). Eight slots are generated (up to
         -- 8 visible groups) but only the four the box is sized for
         -- (MOVER_GROUPS) set the normalization origin, so a group past the box
         -- keeps the same per-slot step instead of rescaling everything in front
         -- of it.
-        local slots, minX, maxY = ns._RFGroupFlow(groupGrowth, groupW, groupH, gs, 8, groupFlowSlots)
+        local slots, minX, maxY = ns._RFGroupFlow(groupGrowth, groupW, groupH, gs, 8, groupFlowSlots,
+            ns._RFGridSize(activeOv))
 
         -- For UP/LEFT unit growth, pin each header by the corner its units
         -- grow away from: the offset moves (x, y) to that cell edge and the
@@ -424,15 +438,30 @@ ns._LayoutGroupsImpl = function()
         -- visibility driver shows the set mid-fight (the shown pass collapses).
         local occupied
         if s.hideEmptyGroups ~= false and IsInRaid() and ns._RFVisWanted() then
-            occupied = {}
-            for ri = 1, GetNumGroupMembers() or 0 do
-                local _, _, sub = GetRaidRosterInfo(ri)
-                if sub then occupied[sub] = true end
-            end
+            occupied = OccupiedGroups()
         end
 
         local visSlot = 0  -- running counter for visible groups (collapses gaps)
         local groupOrder = s.customGroupOrder and ns._RFValidatedGroupOrder(s.groupOrder)
+
+        -- Center Groups: shift the whole run by half the box space it leaves
+        -- free. The run ends at the last shown slot holding members, so empty
+        -- trailing headers (Hide Empty Groups off) do not push it out of the
+        -- box. Same show test as the loop below; a group that gets its first
+        -- member in combat is placed after combat, like Hide Empty Groups.
+        local shiftX, shiftY = 0, 0
+        if centered then
+            local occ = occupied or OccupiedGroups()
+            local n, shown = 0, 0
+            for slot = 1, 8 do
+                local group = groupOrder and groupOrder[slot] or slot
+                if separatedHdrs[group] and vg[group] ~= false and not (occupied and not occupied[group]) then
+                    shown = shown + 1
+                    if occ[group] then n = shown end
+                end
+            end
+            shiftX, shiftY = ns._RFCenterShift(slots, n)
+        end
         for slot = 1, 8 do
             local group = groupOrder and groupOrder[slot] or slot
             local hdr = separatedHdrs[group]
@@ -440,8 +469,8 @@ ns._LayoutGroupsImpl = function()
                 if vg[group] == false or (occupied and not occupied[group]) then
                     if hdr:IsShown() then hdr:Hide() end
                 else
-                    local x = PixelSnap(slots[visSlot][1] - minX + hdrOffX)
-                    local y = PixelSnap(slots[visSlot][2] - maxY + hdrOffY)
+                    local x = PixelSnap(slots[visSlot][1] - minX + hdrOffX) + shiftX
+                    local y = PixelSnap(slots[visSlot][2] - maxY + hdrOffY) + shiftY
                     visSlot = visSlot + 1
 
                     hdr:ClearAllPoints()
@@ -497,7 +526,7 @@ ns._LayoutGroupsImpl = function()
             totalH = MOVER_GROUPS * groupH + (MOVER_GROUPS - 1) * gs
         end
     else
-        totalW, totalH = ns._RFFootprint(bw, bh, unitGrowth, groupGrowth, cs, gs)
+        totalW, totalH = ns._RFFootprint(bw, bh, unitGrowth, groupGrowth, cs, gs, ns._RFGridSize(activeOv))
     end
     containerFrame:SetSize(PixelSnap(totalW), PixelSnap(totalH))
 
@@ -551,7 +580,7 @@ local function LayoutGroups()
     -- so it stays diagnosable instead of silently masking a real bug.
     if ns._layoutGroupsDirty and not ns._layoutLoopWarned and not InCombatLockdown() then
         ns._layoutLoopWarned = true
-        print("|cffff5555EllesmereUI Raid Frames:|r layout did not settle after 3 passes; " ..
+        print("|cffff5555EllesmereUI Raid & Party Frames:|r layout did not settle after 3 passes; " ..
             "a re-entrant loop was bounded. Please report this if frames look wrong.")
     end
 end

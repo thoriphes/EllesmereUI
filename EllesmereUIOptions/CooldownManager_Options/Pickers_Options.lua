@@ -8,6 +8,86 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 local ns = EllesmereUI._ModuleNS["EllesmereUICooldownManager"]
 if not ns then return end  -- module disabled: no options page
 
+-- The options page pool (EllesmereUI_FramePool.lua): a frame made under a pool
+-- host (a kept picker menu) is handed out again reset to fresh; anywhere else
+-- this is the plain CreateFrame. Each picker menu is one kept frame for the
+-- session (PoolKept), dressed again on each open. A picker remembers its
+-- anchor with the anchor's dress generation (PoolGen): an anchor a rebuild
+-- dressed again for a new build is another anchor, as a new frame was.
+local CreateFrame = EllesmereUI._Pool.CreateFrame
+local PoolKept, PoolGen = EllesmereUI._Pool.Kept, EllesmereUI._Pool.Gen
+
+-- WoW Forever: the rank keys of the spells every other bar of the active spec
+-- lists (Hidden CDs and typed custom IDs aside, as the hide pass leaves them
+-- out), read into the holder { barKey = this bar } the first time a slot needs them.
+local function OtherBarRankNames(holder)
+    local set = holder.set
+    if set then return set end
+    set = {}
+    holder.set = set
+    local RankName = ns.CDMRankName
+    local sp = ns.GetActiveSpecProfiles and ns.GetActiveSpecProfiles()
+    local sk = ns.GetActiveSpecKey and ns.GetActiveSpecKey()
+    local bsAll = sp and sk and sp[sk] and sp[sk].barSpells
+    if RankName and type(bsAll) == "table" then
+        for k, bsd in pairs(bsAll) do
+            if k ~= holder.barKey and k ~= "__ghost_cd"
+               and type(bsd) == "table" and type(bsd.assignedSpells) == "table" then
+                for _, sid in ipairs(bsd.assignedSpells) do
+                    local n = type(sid) == "number" and sid > 0
+                        and not (bsd.customSpellIDs and bsd.customSpellIDs[sid]) and RankName(sid)
+                    if n then set[n] = true end
+                end
+            end
+        end
+    end
+    return set
+end
+
+-- A slot can show another spell than its own (the active seal in WoW Forever's
+-- Seals slot, Wither in an Immolate slot). Such a slot is placed when its OWN
+-- spell (cooldownInfo.spellID) is on a bar, the rule of the import hide pass
+-- (ns.MigrateSpecToBarFilterModelV6): the spell it shows is never listed for it.
+-- Returns where the own spell sits when it differs from the shown spell: this
+-- bar's index, true for another bar (other: their variant set; names: the
+-- OtherBarRankNames holder on WoW Forever) or the hidden list, nil when no bar
+-- lists it.
+local function SlotOwnPlacement(own, shown, list, other, names, ghostList)
+    if type(own) ~= "number" or (issecretvalue and issecretvalue(own)) or own <= 0 then return nil end
+    if own == shown or ns.NormalizeToBase(own) == shown then return nil end
+    local FindVar = ns.FindVariantIndexInList
+    local at = list and FindVar(list, own)
+    if at then return at end
+    if other and ns.ResolveVariantValue(other, own) then return true end
+    local RankName = names and ns.CDMRankName
+    local n = RankName and RankName(own)
+    if n and OtherBarRankNames(names)[n] then return true end
+    if ghostList and FindVar(ghostList, own) then return true end
+    return nil
+end
+
+-- The own spell of a live icon: its frame cache (ResolveFrameSpellID's base,
+-- the cooldownInfo.spellID), else the cooldown info itself. nil for a frame
+-- that stands in for another slot (Replace with Buff).
+local function LiveIconOwnSpell(icon)
+    local fc = ns._ecmeFC and ns._ecmeFC[icon]
+    if fc and fc.replacesCd then return nil end
+    local own = fc and fc.baseSpellID
+    if own == nil and type(icon.cooldownID) == "number" and C_CooldownViewer
+       and C_CooldownViewer.GetCooldownViewerCooldownInfo then
+        local info = C_CooldownViewer.GetCooldownViewerCooldownInfo(icon.cooldownID)
+        own = info and info.spellID
+    end
+    return own
+end
+
+-- The own spell of a Blizzard settings catalogue row (its cooldownInfo.spellID).
+local function RowOwnSpell(cdID)
+    local gci = C_CooldownViewer and C_CooldownViewer.GetCooldownViewerCooldownInfo
+    local info = gci and type(cdID) == "number" and gci(cdID)
+    return info and info.spellID
+end
+
 -- Ensure assignedSpells is populated from live icons if nil; shared by spell picker, preview, and all add/remove handlers.
 local function EnsureAssignedSpells(barKeyE)
     local env = ns._CDMO_OptEnv
@@ -35,6 +115,11 @@ local function EnsureAssignedSpells(barKeyE)
             end
         end
         local seen = {}
+        -- WoW Forever: one entry per spell, whatever its rank (ns.CDMRankName):
+        -- the first one listed stays where it is, a later rank of it goes.
+        local RankName = ns.CDMRankName
+        local seenRank = RankName and {}
+        local rankCut = false
         local writeIdx = 1
         for readIdx = 1, #sd.assignedSpells do
             local raw = sd.assignedSpells[readIdx]
@@ -48,12 +133,19 @@ local function EnsureAssignedSpells(barKeyE)
                 end
             end
             if not seen[sid] then
-                seen[sid] = true
-                sd.assignedSpells[writeIdx] = sid
-                writeIdx = writeIdx + 1
+                local name = seenRank and not (customN and customN[sid]) and RankName(sid)
+                if name and seenRank[name] then
+                    rankCut = true
+                else
+                    seen[sid] = true
+                    if name then seenRank[name] = true end
+                    sd.assignedSpells[writeIdx] = sid
+                    writeIdx = writeIdx + 1
+                end
             end
         end
         for i = writeIdx, #sd.assignedSpells do sd.assignedSpells[i] = nil end
+        if rankCut then ns._spellOrderDirty = true end
     end
     -- Append any live-bar spells missing from assignedSpells so the preview always
     -- matches the player's CDM bars (e.g. after re-talenting). EXCEPTION: skip while an
@@ -92,6 +184,8 @@ local function EnsureAssignedSpells(barKeyE)
         -- spell on cooldowns, and appending it here creates a both-state the route map
         -- must arbitrate. Claimed set built from the active spec's STORED bars, not the live route map (momentarily stale during the swap).
         local claimedElsewhere
+        -- WoW Forever: their rank keys, read only for a slot's own spell (OtherBarRankNames).
+        local claimedNames = ns.CDMRankName and { barKey = barKeyE }
         do
             local sp = ns.GetActiveSpecProfiles and ns.GetActiveSpecProfiles()
             local sk = ns.GetActiveSpecKey and ns.GetActiveSpecKey()
@@ -156,11 +250,19 @@ local function EnsureAssignedSpells(barKeyE)
                 if _sid > 0 then _sid = NormalizeToBase(_sid) end
                 -- FindVar handles negatives by exact scan internally; variant matching is a superset of exact for positives.
                 local at = FindVar and FindVar(sd.assignedSpells, _sid)
+                -- A slot placed by its own spell (SlotOwnPlacement above): its
+                -- own entry is its slot here; listed elsewhere, nothing is added.
+                local ownPlaced
+                if not at and _sid > 0 and FindVar then
+                    ownPlaced = SlotOwnPlacement(LiveIconOwnSpell(icon), _sid, sd.assignedSpells,
+                        claimedElsewhere, claimedNames, ghostList)
+                    if type(ownPlaced) == "number" then at = ownPlaced end
+                end
                 if at then
                     -- Already has a slot (any variant form, or a custom trinket/item
                     -- marker): advance the cursor so the next NEW spell lands after it, matching on-screen order.
                     insertPos = at
-                elseif _sid > 0
+                elseif _sid > 0 and not ownPlaced
                    and not (removed and removed[_sid])
                    and not (ghostList and FindVar and FindVar(ghostList, _sid))
                    and not (claimedElsewhere and ns.ResolveVariantValue and ns.ResolveVariantValue(claimedElsewhere, _sid)) then
@@ -227,6 +329,7 @@ local function EnsureAssignedSpells(barKeyE)
                 local ghostListM = ghostSdM and ghostSdM.assignedSpells
                 -- Spells the user placed on ANY other bar keep their home.
                 local claimedM
+                local claimedNamesM = ns.CDMRankName and { barKey = barKeyE }
                 do
                     local bsAll = aprofM and aprofM.barSpells
                     if bsAll and ns.StoreVariantValue then
@@ -264,12 +367,16 @@ local function EnsureAssignedSpells(barKeyE)
                                 isKnownM = false
                             end
                         end
+                        -- Last: the row's own spell placed on a bar places the
+                        -- row (SlotOwnPlacement), whatever spell it shows.
                         if type(nsid) == "number" and nsid > 0
                            and not isKnownM
                            and not FindVar(list, nsid)
                            and not (removed and (removed[nsid] or removed[ce.sid]))
                            and not (ghostListM and FindVar(ghostListM, nsid))
-                           and not (claimedM and ns.ResolveVariantValue and ns.ResolveVariantValue(claimedM, nsid)) then
+                           and not (claimedM and ns.ResolveVariantValue and ns.ResolveVariantValue(claimedM, nsid))
+                           and not SlotOwnPlacement(RowOwnSpell(ce.cdID), nsid, list,
+                                claimedM, claimedNamesM, ghostListM) then
                             local pos
                             for cj = ci - 1, 1, -1 do
                                 local prevSid = NormalizeToBase(catalog[cj].sid)
@@ -356,241 +463,65 @@ local function EnsureAssignedSpells(barKeyE)
 end
 
 ---------------------------------------------------------------------------
---  Custom Spell ID popup (shared by ShowBuffBarPicker + ShowBuffToCDPicker). Lazily
---  builds a single global popup; each call re-binds the Add handler to the given bar.
---  withDuration adds the duration field (custom/preset buffs); onAdded(sid) runs after spellDuration/customSpellID storage.
+--  Custom Spell ID popup (ShowBuffBarPicker, ShowBuffToCDPicker, ShowSpellPicker),
+--  on the shared input popup. onAdded(sid) runs after the customSpellIDs tag is
+--  stored. cooldownBar (CD/utility) rejects spells the spell list already
+--  offers. A custom spell's count shows as a tracked spell's does, with no
+--  opt-in (EUI_CDM_HookPresetCooldowns.lua, ns.PaintCustomSpellCount).
 ---------------------------------------------------------------------------
-local function ShowCustomSpellIDPopup(barKey, withDuration, onAdded, hideChargeWarn)
-    local env = ns._CDMO_OptEnv
-    local FONT_PATH, GetCDMOptOutline = env.FONT_PATH, env.GetCDMOptOutline
-    local popupName = "EUI_CDM_SpellIDPopup"
-    local popup = _G[popupName]
-    if not popup then
-        local POPUP_W, POPUP_H = 320, 160
-        local dimmer = CreateFrame("Frame", popupName .. "Dimmer", UIParent)
-        dimmer:SetFrameStrata("FULLSCREEN_DIALOG")
-        dimmer:SetAllPoints(UIParent)
-        dimmer:EnableMouse(true)
-        dimmer:Hide()
-        local dimTex = dimmer:CreateTexture(nil, "BACKGROUND")
-        dimTex:SetAllPoints(); dimTex:SetColorTexture(0, 0, 0, 0.25)
-        dimmer:SetScript("OnMouseDown", function(self) self:Hide() end)
+local CUSTOM_SPELL_NOTE = { r = 0.9, g = 0.3, b = 0.3 }
 
-        popup = CreateFrame("Frame", popupName, dimmer)
-        popup:SetSize(POPUP_W, POPUP_H)
-        popup:SetPoint("CENTER", UIParent, "CENTER", 0, 60)
-        popup:SetFrameStrata("FULLSCREEN_DIALOG")
-        popup:SetFrameLevel(dimmer:GetFrameLevel() + 10)
-        popup:EnableMouse(true)
-        local popBg = popup:CreateTexture(nil, "BACKGROUND")
-        popBg:SetAllPoints(); popBg:SetColorTexture(0.077, 0.068, 0.058, 1)
-        EllesmereUI.MakeBorder(popup, 1, 1, 1, 0.15, EllesmereUI.PP)
-
-        local title = popup:CreateFontString(nil, "OVERLAY")
-        title:SetFont(FONT_PATH, 14, GetCDMOptOutline())
-        title:SetPoint("TOP", popup, "TOP", 0, -18)
-        title:SetTextColor(1, 1, 1, 1)
-        title:SetText(EllesmereUI.L("Add Custom Spell"))
-        popup._title = title
-
-        local editBox = CreateFrame("EditBox", nil, popup)
-        editBox:SetSize(180, 28)
-        editBox:SetPoint("TOP", title, "BOTTOM", 0, -16)
-        editBox:SetAutoFocus(true)
-        editBox:SetNumeric(true)
-        editBox:SetMaxLetters(7)
-        editBox:SetFont(FONT_PATH, 13, GetCDMOptOutline())
-        editBox:SetTextColor(1, 1, 1, 0.9)
-        editBox:SetJustifyH("CENTER")
-        local ebBg = editBox:CreateTexture(nil, "BACKGROUND")
-        ebBg:SetAllPoints(); ebBg:SetColorTexture(0.060, 0.049, 0.037, 1)
-        EllesmereUI.MakeBorder(editBox, 1, 1, 1, 0.12, EllesmereUI.PP)
-
-        local placeholder = editBox:CreateFontString(nil, "ARTWORK")
-        placeholder:SetFont(FONT_PATH, 12, GetCDMOptOutline())
-        placeholder:SetPoint("CENTER")
-        placeholder:SetTextColor(0.5, 0.5, 0.5, 0.5)
-        placeholder:SetText(EllesmereUI.L("Spell ID"))
-        editBox:SetScript("OnTextChanged", function(self)
-            if self:GetText() == "" then placeholder:Show() else placeholder:Hide() end
-        end)
-        popup._editBox = editBox
-
-        local status = popup:CreateFontString(nil, "OVERLAY")
-        status:SetFont(FONT_PATH, 11, GetCDMOptOutline())
-        status:SetPoint("TOP", editBox, "BOTTOM", 0, -6)
-        status:SetTextColor(1, 0.3, 0.3, 1)
-        status:SetText("")
-        popup._status = status
-        popup._statusTimer = nil
-
-        local ar, ag, ab = EllesmereUI.GetAccentColor()
-        local addBtn = CreateFrame("Button", nil, popup)
-        addBtn:SetSize(80, 28)
-        addBtn:SetPoint("BOTTOMRIGHT", popup, "BOTTOM", -4, 16)
-        local addBg = addBtn:CreateTexture(nil, "BACKGROUND")
-        addBg:SetAllPoints(); addBg:SetColorTexture(ar, ag, ab, 0.15)
-        EllesmereUI.MakeBorder(addBtn, ar, ag, ab, 0.3, EllesmereUI.PP)
-        local addLbl = addBtn:CreateFontString(nil, "OVERLAY")
-        addLbl:SetFont(FONT_PATH, 12, GetCDMOptOutline())
-        addLbl:SetPoint("CENTER"); addLbl:SetText(EllesmereUI.L("Add"))
-        addLbl:SetTextColor(ar, ag, ab, 0.9)
-        addBtn:SetScript("OnEnter", function() addLbl:SetTextColor(1, 1, 1, 1) end)
-        addBtn:SetScript("OnLeave", function() addLbl:SetTextColor(ar, ag, ab, 0.9) end)
-        popup._addBtn = addBtn
-
-        -- Permanent red note: a manually-entered custom spell has no live
-        -- cooldown frame, so charge counts cannot be tracked for it. Shown
-        -- only for CD/utility bars (charges do not apply to custom auras).
-        local chargeWarn = popup:CreateFontString(nil, "OVERLAY")
-        chargeWarn:SetFont(FONT_PATH, 10, GetCDMOptOutline())
-        chargeWarn:SetPoint("LEFT", popup, "LEFT", 16, 0)
-        chargeWarn:SetPoint("RIGHT", popup, "RIGHT", -16, 0)
-        chargeWarn:SetPoint("BOTTOM", addBtn, "TOP", 0, 17)
-        chargeWarn:SetJustifyH("CENTER")
-        chargeWarn:SetTextColor(0.9, 0.3, 0.3, 1)
-        chargeWarn:SetText(EllesmereUI.L("Custom spells cannot track charges."))
-        popup._chargeWarn = chargeWarn
-
-        local cancelBtn = CreateFrame("Button", nil, popup)
-        cancelBtn:SetSize(80, 28)
-        cancelBtn:SetPoint("BOTTOMLEFT", popup, "BOTTOM", 4, 16)
-        local cBg = cancelBtn:CreateTexture(nil, "BACKGROUND")
-        cBg:SetAllPoints(); cBg:SetColorTexture(0.12, 0.12, 0.12, 0.5)
-        EllesmereUI.MakeBorder(cancelBtn, 1, 1, 1, 0.10, EllesmereUI.PP)
-        local cLbl = cancelBtn:CreateFontString(nil, "OVERLAY")
-        cLbl:SetFont(FONT_PATH, 12, GetCDMOptOutline())
-        cLbl:SetPoint("CENTER"); cLbl:SetText(EllesmereUI.L("Cancel"))
-        cLbl:SetTextColor(0.7, 0.7, 0.7, 0.8)
-        cancelBtn:SetScript("OnEnter", function() cLbl:SetTextColor(1, 1, 1, 1) end)
-        cancelBtn:SetScript("OnLeave", function() cLbl:SetTextColor(0.7, 0.7, 0.7, 0.8) end)
-        cancelBtn:SetScript("OnClick", function() dimmer:Hide() end)
-        popup._cancelBtn = cancelBtn
-
-        editBox:SetScript("OnEscapePressed", function() dimmer:Hide() end)
-
-        local durLabel = popup:CreateFontString(nil, "OVERLAY")
-        durLabel:SetFont(FONT_PATH, 11, GetCDMOptOutline())
-        durLabel:SetPoint("TOP", editBox, "BOTTOM", 0, -32)
-        durLabel:SetTextColor(0.7, 0.7, 0.7, 0.85)
-        durLabel:SetText(EllesmereUI.L("Duration (seconds)"))
-        popup._durLabel = durLabel
-
-        local durBox = CreateFrame("EditBox", nil, popup)
-        durBox:SetSize(180, 28)
-        durBox:SetPoint("TOP", durLabel, "BOTTOM", 0, -6)
-        durBox:SetNumeric(true)
-        durBox:SetMaxLetters(5)
-        durBox:SetFont(FONT_PATH, 13, GetCDMOptOutline())
-        durBox:SetTextColor(1, 1, 1, 0.9)
-        durBox:SetJustifyH("CENTER")
-        local durBg = durBox:CreateTexture(nil, "BACKGROUND")
-        durBg:SetAllPoints(); durBg:SetColorTexture(0.060, 0.049, 0.037, 1)
-        EllesmereUI.MakeBorder(durBox, 1, 1, 1, 0.12, EllesmereUI.PP)
-        local durPlaceholder = durBox:CreateFontString(nil, "ARTWORK")
-        durPlaceholder:SetFont(FONT_PATH, 12, GetCDMOptOutline())
-        durPlaceholder:SetPoint("CENTER")
-        durPlaceholder:SetTextColor(0.5, 0.5, 0.5, 0.5)
-        durPlaceholder:SetText(EllesmereUI.L("Required"))
-        durBox:SetScript("OnTextChanged", function(self)
-            if self:GetText() == "" then durPlaceholder:Show() else durPlaceholder:Hide() end
-        end)
-        durBox:SetScript("OnEscapePressed", function() dimmer:Hide() end)
-        popup._durBox = durBox
-
-        popup._dimmer = dimmer
-        _G[popupName] = popup
-    end
-
-    local function SetStatus(text, r, g, b)
-        popup._status:SetText(EllesmereUI.L(text))
-        popup._status:SetTextColor(r or 1, g or 0.3, b or 0.3, 1)
-        if popup._statusTimer then popup._statusTimer:Cancel() end
-        if text ~= "" then
-            popup._statusTimer = C_Timer.NewTimer(2.5, function()
-                popup._status:SetText("")
-            end)
-        end
-    end
-
-    local function DoAdd()
-        local text = popup._editBox:GetText()
+local function ShowCustomSpellIDPopup(barKey, onAdded, cooldownBar)
+    local function SpellOf(text)
         local sid = tonumber(text)
-        if not sid or sid <= 0 then
-            SetStatus("Enter a valid spell ID")
-            return
-        end
-        sid = math.floor(sid)
-        local spellName = C_Spell.GetSpellName(sid)
-        if not spellName then
-            SetStatus("Unknown spell ID")
-            return
-        end
-        local dur
-        if withDuration then
-            local durText = popup._durBox:GetText()
-            dur = tonumber(durText)
-            if not dur or dur <= 0 then
-                SetStatus("Enter a duration in seconds")
-                return
-            end
-            dur = math.floor(dur)
-        end
-        local sdChk = ns.GetBarSpellData(barKey)
-        if sdChk and sdChk.assignedSpells then
-            -- Variant-aware, mirroring AddTrackedSpell's own dedup. An
-            -- exact-only check lets a variant-duplicate through, which
-            -- AddTrackedSpell then silently refuses AFTER the custom tag
-            -- below is written (orphaned tag, nothing rendered).
-            local dup
-            if ns.FindVariantIndexInList then
-                dup = ns.FindVariantIndexInList(sdChk.assignedSpells, sid)
-            else
-                for _, existing in ipairs(sdChk.assignedSpells) do
-                    if existing == sid then dup = true; break end
-                end
-            end
-            if dup then
-                SetStatus("Already tracked")
-                return
-            end
-        end
-        if withDuration and dur then
-            local sdStore = ns.GetBarSpellData(barKey)
-            if sdStore then
-                if not sdStore.spellDurations then sdStore.spellDurations = {} end
-                sdStore.spellDurations[sid] = dur
-            end
-        end
-        popup._dimmer:Hide()
-        local sdTag = ns.GetBarSpellData(barKey)
-        if sdTag then
-            if not sdTag.customSpellIDs then sdTag.customSpellIDs = {} end
-            sdTag.customSpellIDs[sid] = true
-        end
-        if onAdded then onAdded(sid) end
+        return sid and sid > 0 and math.floor(sid) or nil
     end
-
-    popup._addBtn:SetScript("OnClick", DoAdd)
-    popup._editBox:SetScript("OnEnterPressed", DoAdd)
-    popup._editBox:SetText("")
-    popup._status:SetText("")
-    if withDuration then
-        popup:SetHeight(220)
-        popup._durLabel:Show()
-        popup._durBox:Show()
-        popup._durBox:SetText("")
-        if popup._chargeWarn then popup._chargeWarn:Hide() end
-    else
-        popup:SetHeight(164)
-        popup._durLabel:Hide()
-        popup._durBox:Hide()
-        -- Buff contexts (aura-tracked) hide the CD-only charges note.
-        if popup._chargeWarn then popup._chargeWarn:SetShown(not hideChargeWarn) end
-    end
-    ns.PadPopupOpen(popup._dimmer, popup, popup._cancelBtn)  -- controller cursor
-    popup._dimmer:Show()
-    popup._editBox:SetFocus()
+    EllesmereUI:ShowInputPopup({
+        title = EllesmereUI.L("Add Custom Spell"),
+        -- Permanent red note (user request 2026-10-23): a custom spell lives
+        -- outside Blizzard's Cooldown Manager, so its restrictions can keep it
+        -- from working fully.
+        message = EllesmereUI.L("Use at your own risk: Blizzard restrictions can keep custom spells from working fully."),
+        messageColor = CUSTOM_SPELL_NOTE,
+        messageSize = 11,
+        placeholder = EllesmereUI.L("Spell ID"),
+        numeric = true,
+        maxLetters = 7,
+        confirmText = EllesmereUI.L("Add"),
+        validate = function(text)
+            local sid = SpellOf(text)
+            if not sid then return EllesmereUI.L("Enter a valid spell ID") end
+            -- Ahead of the spell check: some potion item ids name no spell.
+            local bdPick = barKey and ns.barDataByKey and ns.barDataByKey[barKey]
+            if bdPick and (bdPick.barType == "buffs" or bdPick.barType == "custom_buff")
+               and ns.PotionPresetForTypedID(sid) then
+                return EllesmereUI.L("Pick this potion from the preset list")
+            end
+            if not C_Spell.GetSpellName(sid) then return EllesmereUI.L("Unknown spell ID") end
+            -- Variant-aware, mirroring AddTrackedSpell's own dedup. An exact-only
+            -- check lets a variant-duplicate through, which AddTrackedSpell then
+            -- silently refuses AFTER the custom tag below is written (orphaned
+            -- tag, nothing rendered).
+            local sd = barKey and ns.GetBarSpellData(barKey)
+            if sd and sd.assignedSpells and ns.FindVariantIndexInList(sd.assignedSpells, sid) then
+                return EllesmereUI.L("Already tracked")
+            end
+            -- A spell the spell list offers goes through the list: as a custom
+            -- spell its menu would write settings its icon never reads.
+            if cooldownBar and ns.IsCDMTrackedCooldown(sid) then
+                return EllesmereUI.L("Pick this spell from the spell list")
+            end
+        end,
+        onConfirm = function(text)
+            local sid = SpellOf(text)
+            local sd = barKey and ns.GetBarSpellData(barKey)
+            if sd then
+                if not sd.customSpellIDs then sd.customSpellIDs = {} end
+                sd.customSpellIDs[sid] = true
+            end
+            if onAdded then onAdded(sid) end
+        end,
+    })
 end
 
 ---------------------------------------------------------------------------
@@ -623,7 +554,7 @@ local function ShowCustomItemIDPopup(barKey, onAdded)
         popup:EnableMouse(true)
         local popBg = popup:CreateTexture(nil, "BACKGROUND")
         popBg:SetAllPoints(); popBg:SetColorTexture(0.077, 0.068, 0.058, 1)
-        EllesmereUI.MakeBorder(popup, 1, 1, 1, 0.15, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(popup, 1, 1, 1, 0.15, popBg)
 
         local title = popup:CreateFontString(nil, "OVERLAY")
         title:SetFont(FONT_PATH, 14, GetCDMOptOutline())
@@ -643,7 +574,7 @@ local function ShowCustomItemIDPopup(barKey, onAdded)
         editBox:SetJustifyH("CENTER")
         local ebBg = editBox:CreateTexture(nil, "BACKGROUND")
         ebBg:SetAllPoints(); ebBg:SetColorTexture(0.060, 0.049, 0.037, 1)
-        EllesmereUI.MakeBorder(editBox, 1, 1, 1, 0.12, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(editBox, 1, 1, 1, 0.12, ebBg)
 
         local placeholder = editBox:CreateFontString(nil, "ARTWORK")
         placeholder:SetFont(FONT_PATH, 12, GetCDMOptOutline())
@@ -669,7 +600,7 @@ local function ShowCustomItemIDPopup(barKey, onAdded)
         addBtn:SetPoint("BOTTOMRIGHT", popup, "BOTTOM", -4, 16)
         local addBg = addBtn:CreateTexture(nil, "BACKGROUND")
         addBg:SetAllPoints(); addBg:SetColorTexture(ar, ag, ab, 0.15)
-        EllesmereUI.MakeBorder(addBtn, ar, ag, ab, 0.3, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(addBtn, ar, ag, ab, 0.3, addBg)
         local addLbl = addBtn:CreateFontString(nil, "OVERLAY")
         addLbl:SetFont(FONT_PATH, 12, GetCDMOptOutline())
         addLbl:SetPoint("CENTER"); addLbl:SetText(EllesmereUI.L("Add"))
@@ -683,7 +614,7 @@ local function ShowCustomItemIDPopup(barKey, onAdded)
         cancelBtn:SetPoint("BOTTOMLEFT", popup, "BOTTOM", 4, 16)
         local cBg = cancelBtn:CreateTexture(nil, "BACKGROUND")
         cBg:SetAllPoints(); cBg:SetColorTexture(0.12, 0.12, 0.12, 0.5)
-        EllesmereUI.MakeBorder(cancelBtn, 1, 1, 1, 0.10, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(cancelBtn, 1, 1, 1, 0.10, cBg)
         local cLbl = cancelBtn:CreateFontString(nil, "OVERLAY")
         cLbl:SetFont(FONT_PATH, 12, GetCDMOptOutline())
         cLbl:SetPoint("CENTER"); cLbl:SetText(EllesmereUI.L("Cancel"))
@@ -778,7 +709,7 @@ local function ShowEquipmentSlotPopup(barKey, onAdded)
         popup:EnableMouse(true)
         local popBg = popup:CreateTexture(nil, "BACKGROUND")
         popBg:SetAllPoints(); popBg:SetColorTexture(0.077, 0.068, 0.058, 1)
-        EllesmereUI.MakeBorder(popup, 1, 1, 1, 0.15, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(popup, 1, 1, 1, 0.15, popBg)
 
         local title = popup:CreateFontString(nil, "OVERLAY")
         title:SetFont(FONT_PATH, 14, GetCDMOptOutline())
@@ -798,7 +729,7 @@ local function ShowEquipmentSlotPopup(barKey, onAdded)
         editBox:SetJustifyH("CENTER")
         local ebBg = editBox:CreateTexture(nil, "BACKGROUND")
         ebBg:SetAllPoints(); ebBg:SetColorTexture(0.060, 0.049, 0.037, 1)
-        EllesmereUI.MakeBorder(editBox, 1, 1, 1, 0.12, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(editBox, 1, 1, 1, 0.12, ebBg)
 
         local placeholder = editBox:CreateFontString(nil, "ARTWORK")
         placeholder:SetFont(FONT_PATH, 12, GetCDMOptOutline())
@@ -846,7 +777,7 @@ local function ShowEquipmentSlotPopup(barKey, onAdded)
         addBtn:SetPoint("BOTTOMRIGHT", popup, "BOTTOM", -4, 16)
         local addBg = addBtn:CreateTexture(nil, "BACKGROUND")
         addBg:SetAllPoints(); addBg:SetColorTexture(ar, ag, ab, 0.15)
-        EllesmereUI.MakeBorder(addBtn, ar, ag, ab, 0.3, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(addBtn, ar, ag, ab, 0.3, addBg)
         local addLbl = addBtn:CreateFontString(nil, "OVERLAY")
         addLbl:SetFont(FONT_PATH, 12, GetCDMOptOutline())
         addLbl:SetPoint("CENTER"); addLbl:SetText(EllesmereUI.L("Add"))
@@ -860,7 +791,7 @@ local function ShowEquipmentSlotPopup(barKey, onAdded)
         cancelBtn:SetPoint("BOTTOMLEFT", popup, "BOTTOM", 4, 16)
         local cBg = cancelBtn:CreateTexture(nil, "BACKGROUND")
         cBg:SetAllPoints(); cBg:SetColorTexture(0.12, 0.12, 0.12, 0.5)
-        EllesmereUI.MakeBorder(cancelBtn, 1, 1, 1, 0.10, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(cancelBtn, 1, 1, 1, 0.10, cBg)
         local cLbl = cancelBtn:CreateFontString(nil, "OVERLAY")
         cLbl:SetFont(FONT_PATH, 12, GetCDMOptOutline())
         cLbl:SetPoint("CENTER"); cLbl:SetText(EllesmereUI.L("Cancel"))
@@ -926,8 +857,9 @@ local function ShowBuffBarPicker(anchorFrame, targetBarKey, onChanged)
     local env = ns._CDMO_OptEnv
     local FONT_PATH, GetCDMOptOutline, RefreshCDPreview, optState = env.FONT_PATH, env.GetCDMOptOutline, env.RefreshCDPreview, env.optState
     if optState._spellPickerMenu and optState._spellPickerMenu:IsShown() then
-        optState._spellPickerMenu:Hide()
-        if optState._spellPickerMenu._anchorFrame == anchorFrame then return end
+        local open = optState._spellPickerMenu
+        open:Hide()
+        if open._anchorFrame == anchorFrame and open._anchorGen == PoolGen(anchorFrame) then return end
     end
 
     local mBgR  = EllesmereUI.DD_BG_R  or 0.075
@@ -961,8 +893,8 @@ local function ShowBuffBarPicker(anchorFrame, targetBarKey, onChanged)
     -- No early-out on an empty Blizzard buff list: preset buffs (and, later,
     -- a custom spell ID) are always available below.
 
-    -- Build menu
-    local menu = CreateFrame("Frame", nil, UIParent)
+    -- Build menu (one kept frame for the session, dressed again on every open)
+    local menu = PoolKept(optState, "buffBarPicker", "Frame", UIParent)
     menu:SetFrameStrata("FULLSCREEN_DIALOG")
     menu:SetFrameLevel(300)
     menu:SetClampedToScreen(true)
@@ -970,7 +902,7 @@ local function ShowBuffBarPicker(anchorFrame, targetBarKey, onChanged)
 
     local bgTex = menu:CreateTexture(nil, "BACKGROUND")
     bgTex:SetAllPoints(); bgTex:SetColorTexture(mBgR, mBgG, mBgB, mBgA)
-    EllesmereUI.MakeBorder(menu, 1, 1, 1, mBrdA, EllesmereUI.PP)
+    EllesmereUI.MakeRoundedBorder(menu, 1, 1, 1, mBrdA, bgTex, nil, true)
 
     local inner = CreateFrame("Frame", nil, menu)
     inner:SetWidth(menuW)
@@ -1038,7 +970,9 @@ local function ShowBuffBarPicker(anchorFrame, targetBarKey, onChanged)
     end
 
     -- Custom Spell ID entry -- add an arbitrary buff by spell ID, tracked
-    -- as a real aura (12.1 engine slot; no duration asked). Entries that
+    -- as a real aura (12.1 engine slot; no duration asked). A one-spell
+    -- potion's buff or item id is refused here and turned into its cast-timed
+    -- preset if already saved (ns.AdoptPotionCustomEntries). Entries that
     -- carry a stored duration are legacy cast-timer customs and keep that
     -- path untouched. Its own section at the top, matching the CD/utility
     -- picker.
@@ -1059,14 +993,14 @@ local function ShowBuffBarPicker(anchorFrame, targetBarKey, onChanged)
         csItem:SetScript("OnLeave", function() csLbl:SetTextColor(tDimR, tDimG, tDimB, tDimA); csHl:SetAlpha(0) end)
         csItem:SetScript("OnClick", function()
             menu:Hide()
-            ShowCustomSpellIDPopup(targetBarKey, false, function(sid)
+            ShowCustomSpellIDPopup(targetBarKey, function(sid)
                 ns.AddTrackedSpell(targetBarKey, sid)
                 if ns.RebuildSpellRouteMap then ns.RebuildSpellRouteMap() end
                 if ns.UpdateLustListener then ns.UpdateLustListener() end
                 if ns.UpdateCustomBuffAuraTracking then ns.UpdateCustomBuffAuraTracking() end
                 if ns.QueueReanchor then ns.QueueReanchor() end
                 RefreshCDPreview()
-            end, true)
+            end)
         end)
         mH = mH + ITEM_H
     end
@@ -1224,7 +1158,7 @@ local function ShowBuffBarPicker(anchorFrame, targetBarKey, onChanged)
     -- Scroll if needed
     if mH + 4 > MAX_H then
         local sf = CreateFrame("ScrollFrame", nil, menu)
-        sf:SetPoint("TOPLEFT"); sf:SetPoint("BOTTOMRIGHT")
+        sf:SetPoint("TOPLEFT", 0, -1); sf:SetPoint("BOTTOMRIGHT", 0, 1)
         sf:SetFrameLevel(menu:GetFrameLevel() + 1)
         sf:EnableMouseWheel(true)
         sf:SetScrollChild(inner)
@@ -1235,6 +1169,7 @@ local function ShowBuffBarPicker(anchorFrame, targetBarKey, onChanged)
     menu:ClearAllPoints()
     menu:SetPoint("TOP", anchorFrame, "BOTTOM", 0, -4)
     menu._anchorFrame = anchorFrame
+    menu._anchorGen = PoolGen(anchorFrame)
     optState._spellPickerMenu = menu
 
     menu:SetScript("OnUpdate", function(m)
@@ -1248,10 +1183,12 @@ local function ShowBuffBarPicker(anchorFrame, targetBarKey, onChanged)
     menu:Show()
 end
 
--- Buff picker targeting a CD/UTILITY bar. A buff placed here is a custom injected
--- spell (always-shown icon) with an aura-driven Active State; ns.AddBuffToCDUtilBar
--- wires the injection and the gold aura overlay together. Lists the class's
--- CDM-trackable buffs plus a Custom Spell ID entry; no durations, item or preset rows.
+-- Buff picker targeting a CD/UTILITY bar. A buff placed here is HOSTED
+-- (ns.AddBuffToCDUtilBar): Blizzard's own buff frame is diverted onto the bar, or a
+-- greyed placeholder holds its slot while the aura is down. A Custom Spell ID
+-- Blizzard does not track has no such frame, so an aura icon of ours draws it
+-- (EUI_CDM_AuraIcons.lua). Lists the class's CDM-trackable buffs plus a Custom
+-- Spell ID entry; no durations, item or preset rows.
 -- onPicked(spellID, collidedCdID) = selection mode ("Replace with Buff"): every
 -- catalog buff is listed, a "None" row clears, one click picks and closes, nothing is
 -- hosted and there is no Custom Spell ID row (a replacement needs a Blizzard viewer
@@ -1260,8 +1197,9 @@ local function ShowBuffToCDPicker(anchorFrame, targetBarKey, onChanged, onPicked
     local env = ns._CDMO_OptEnv
     local FONT_PATH, GetCDMOptOutline, optState = env.FONT_PATH, env.GetCDMOptOutline, env.optState
     if optState._spellPickerMenu and optState._spellPickerMenu:IsShown() then
-        optState._spellPickerMenu:Hide()
-        if optState._spellPickerMenu._anchorFrame == anchorFrame then return end
+        local open = optState._spellPickerMenu
+        open:Hide()
+        if open._anchorFrame == anchorFrame and open._anchorGen == PoolGen(anchorFrame) then return end
     end
 
     local mBgR  = EllesmereUI.DD_BG_R  or 0.075
@@ -1305,7 +1243,8 @@ local function ShowBuffToCDPicker(anchorFrame, targetBarKey, onChanged, onPicked
         end
     end
 
-    local menu = CreateFrame("Frame", nil, UIParent)
+    -- One kept frame for the session, dressed again on every open.
+    local menu = PoolKept(optState, "buffToCDPicker", "Frame", UIParent)
     menu:SetFrameStrata("FULLSCREEN_DIALOG")
     menu:SetFrameLevel(300)
     menu:SetClampedToScreen(true)
@@ -1313,7 +1252,7 @@ local function ShowBuffToCDPicker(anchorFrame, targetBarKey, onChanged, onPicked
 
     local bgTex = menu:CreateTexture(nil, "BACKGROUND")
     bgTex:SetAllPoints(); bgTex:SetColorTexture(mBgR, mBgG, mBgB, mBgA)
-    EllesmereUI.MakeBorder(menu, 1, 1, 1, mBrdA, EllesmereUI.PP)
+    EllesmereUI.MakeRoundedBorder(menu, 1, 1, 1, mBrdA, bgTex, nil, true)
 
     local inner = CreateFrame("Frame", nil, menu)
     inner:SetWidth(menuW)
@@ -1353,10 +1292,10 @@ local function ShowBuffToCDPicker(anchorFrame, targetBarKey, onChanged, onPicked
                 onPicked(nil, nil)
                 return
             end
-            ShowCustomSpellIDPopup(targetBarKey, false, function(sid)
+            ShowCustomSpellIDPopup(targetBarKey, function(sid)
                 ns.AddBuffToCDUtilBar(targetBarKey, sid)
                 AfterAdd()
-            end, true)
+            end)
         end)
         mH = mH + ITEM_H
     end
@@ -1378,6 +1317,7 @@ local function ShowBuffToCDPicker(anchorFrame, targetBarKey, onChanged, onPicked
         item:SetPoint("TOPRIGHT", inner, "TOPRIGHT", -1, -mH)
         item:SetFrameLevel(menu:GetFrameLevel() + 2)
         local iconTex = item:CreateTexture(nil, "ARTWORK")
+        EllesmereUI.SkipListClip(iconTex)
         iconTex:SetSize(ITEM_H - 4, ITEM_H - 4)
         iconTex:SetPoint("LEFT", 4, 0)
         iconTex:SetTexture(sp.icon); iconTex:SetTexCoord(0.08, 0.92, 0.08, 0.92)
@@ -1466,7 +1406,7 @@ local function ShowBuffToCDPicker(anchorFrame, targetBarKey, onChanged, onPicked
 
     if mH + 4 > MAX_H then
         local sf = CreateFrame("ScrollFrame", nil, menu)
-        sf:SetPoint("TOPLEFT"); sf:SetPoint("BOTTOMRIGHT")
+        sf:SetPoint("TOPLEFT", 0, -1); sf:SetPoint("BOTTOMRIGHT", 0, 1)
         sf:SetFrameLevel(menu:GetFrameLevel() + 1)
         sf:EnableMouseWheel(true)
         sf:SetScrollChild(inner)
@@ -1477,6 +1417,7 @@ local function ShowBuffToCDPicker(anchorFrame, targetBarKey, onChanged, onPicked
     menu:ClearAllPoints()
     menu:SetPoint("TOP", anchorFrame, "BOTTOM", 0, -4)
     menu._anchorFrame = anchorFrame
+    menu._anchorGen = PoolGen(anchorFrame)
     optState._spellPickerMenu = menu
 
     menu:SetScript("OnUpdate", function(m)
@@ -1515,7 +1456,7 @@ local function ShowDurationPopup(currentVal, onConfirm)
         popup:EnableMouse(true)
         local popBg = popup:CreateTexture(nil, "BACKGROUND")
         popBg:SetAllPoints(); popBg:SetColorTexture(0.077, 0.068, 0.058, 1)
-        EllesmereUI.MakeBorder(popup, 1, 1, 1, 0.15, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(popup, 1, 1, 1, 0.15, popBg)
         popup._dimmer = dimmer
 
         local title = popup:CreateFontString(nil, "OVERLAY")
@@ -1541,7 +1482,7 @@ local function ShowDurationPopup(currentVal, onConfirm)
         durBox:SetJustifyH("CENTER")
         local durBg = durBox:CreateTexture(nil, "BACKGROUND")
         durBg:SetAllPoints(); durBg:SetColorTexture(0.060, 0.049, 0.037, 1)
-        EllesmereUI.MakeBorder(durBox, 1, 1, 1, 0.12, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(durBox, 1, 1, 1, 0.12, durBg)
         popup._durBox = durBox
 
         local ar, ag, ab = EllesmereUI.GetAccentColor()
@@ -1550,7 +1491,7 @@ local function ShowDurationPopup(currentVal, onConfirm)
         okBtn:SetPoint("BOTTOMRIGHT", popup, "BOTTOM", -4, 16)
         local okBg = okBtn:CreateTexture(nil, "BACKGROUND")
         okBg:SetAllPoints(); okBg:SetColorTexture(ar, ag, ab, 0.15)
-        EllesmereUI.MakeBorder(okBtn, ar, ag, ab, 0.3, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(okBtn, ar, ag, ab, 0.3, okBg)
         local okLbl = okBtn:CreateFontString(nil, "OVERLAY")
         okLbl:SetFont(FONT_PATH, 12, GetCDMOptOutline())
         okLbl:SetPoint("CENTER"); okLbl:SetText(EllesmereUI.L("Save"))
@@ -1563,7 +1504,7 @@ local function ShowDurationPopup(currentVal, onConfirm)
         cancelBtn:SetPoint("BOTTOMLEFT", popup, "BOTTOM", 4, 16)
         local cBg = cancelBtn:CreateTexture(nil, "BACKGROUND")
         cBg:SetAllPoints(); cBg:SetColorTexture(0.12, 0.12, 0.12, 0.5)
-        EllesmereUI.MakeBorder(cancelBtn, 1, 1, 1, 0.10, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(cancelBtn, 1, 1, 1, 0.10, cBg)
         local cLbl = cancelBtn:CreateFontString(nil, "OVERLAY")
         cLbl:SetFont(FONT_PATH, 12, GetCDMOptOutline())
         cLbl:SetPoint("CENTER"); cLbl:SetText(EllesmereUI.L("Cancel"))
@@ -1620,7 +1561,7 @@ local function ShowAlphaPopup(currentPct, onConfirm, title, hint)
         popup:EnableMouse(true)
         local popBg = popup:CreateTexture(nil, "BACKGROUND")
         popBg:SetAllPoints(); popBg:SetColorTexture(0.077, 0.068, 0.058, 1)
-        EllesmereUI.MakeBorder(popup, 1, 1, 1, 0.15, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(popup, 1, 1, 1, 0.15, popBg)
         popup._dimmer = dimmer
 
         local titleFS = popup:CreateFontString(nil, "OVERLAY")
@@ -1646,7 +1587,7 @@ local function ShowAlphaPopup(currentPct, onConfirm, title, hint)
         box:SetJustifyH("CENTER")
         local boxBg = box:CreateTexture(nil, "BACKGROUND")
         boxBg:SetAllPoints(); boxBg:SetColorTexture(0.060, 0.049, 0.037, 1)
-        EllesmereUI.MakeBorder(box, 1, 1, 1, 0.12, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(box, 1, 1, 1, 0.12, boxBg)
         popup._box = box
 
         local ar, ag, ab = EllesmereUI.GetAccentColor()
@@ -1655,7 +1596,7 @@ local function ShowAlphaPopup(currentPct, onConfirm, title, hint)
         okBtn:SetPoint("BOTTOMRIGHT", popup, "BOTTOM", -4, 16)
         local okBg = okBtn:CreateTexture(nil, "BACKGROUND")
         okBg:SetAllPoints(); okBg:SetColorTexture(ar, ag, ab, 0.15)
-        EllesmereUI.MakeBorder(okBtn, ar, ag, ab, 0.3, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(okBtn, ar, ag, ab, 0.3, okBg)
         local okLbl = okBtn:CreateFontString(nil, "OVERLAY")
         okLbl:SetFont(FONT_PATH, 12, GetCDMOptOutline())
         okLbl:SetPoint("CENTER"); okLbl:SetText(EllesmereUI.L("Save"))
@@ -1668,7 +1609,7 @@ local function ShowAlphaPopup(currentPct, onConfirm, title, hint)
         cancelBtn:SetPoint("BOTTOMLEFT", popup, "BOTTOM", 4, 16)
         local cBg = cancelBtn:CreateTexture(nil, "BACKGROUND")
         cBg:SetAllPoints(); cBg:SetColorTexture(0.12, 0.12, 0.12, 0.5)
-        EllesmereUI.MakeBorder(cancelBtn, 1, 1, 1, 0.10, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(cancelBtn, 1, 1, 1, 0.10, cBg)
         local cLbl = cancelBtn:CreateFontString(nil, "OVERLAY")
         cLbl:SetFont(FONT_PATH, 12, GetCDMOptOutline())
         cLbl:SetPoint("CENTER"); cLbl:SetText(EllesmereUI.L("Cancel"))
@@ -1699,11 +1640,13 @@ local function ShowAlphaPopup(currentPct, onConfirm, title, hint)
     popup._box:HighlightText()
 end
 
--- Numeric popup for the per-spell "Threshold Seconds" (Threshold Text): the
--- user enters the seconds-remaining boundary below which Threshold Color /
--- Threshold Decimals apply. 0 disarms the feature for the spell. Mirrors
--- ShowAlphaPopup's look; onConfirm receives the integer seconds (0-59).
-local function ShowThresholdSecondsPopup(currentVal, onConfirm)
+-- Numeric popup for a per-spell seconds setting (0 to maxVal, default 59;
+-- 0 turns it off): titled for Threshold Seconds (the boundary below which
+-- Threshold Color / Threshold Decimals apply) unless the caller passes its own
+-- title and hint (already localized), e.g. Also Show Below. Texts and limit
+-- are set on every show. Mirrors ShowAlphaPopup; onConfirm receives the
+-- integer seconds.
+local function ShowThresholdSecondsPopup(currentVal, onConfirm, title, hint, maxVal)
     local env = ns._CDMO_OptEnv
     local FONT_PATH, GetCDMOptOutline = env.FONT_PATH, env.GetCDMOptOutline
     local popupName = "EUI_CDM_ThresholdSecondsPopup"
@@ -1726,33 +1669,32 @@ local function ShowThresholdSecondsPopup(currentVal, onConfirm)
         popup:EnableMouse(true)
         local popBg = popup:CreateTexture(nil, "BACKGROUND")
         popBg:SetAllPoints(); popBg:SetColorTexture(0.077, 0.068, 0.058, 1)
-        EllesmereUI.MakeBorder(popup, 1, 1, 1, 0.15, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(popup, 1, 1, 1, 0.15, popBg)
         popup._dimmer = dimmer
 
         local title = popup:CreateFontString(nil, "OVERLAY")
         title:SetFont(FONT_PATH, 14, GetCDMOptOutline())
         title:SetPoint("TOP", popup, "TOP", 0, -18)
         title:SetTextColor(1, 1, 1, 1)
-        title:SetText(EllesmereUI.L("Threshold Seconds"))
+        popup._title = title
 
         local hint = popup:CreateFontString(nil, "OVERLAY")
         hint:SetFont(FONT_PATH, 11, GetCDMOptOutline())
         hint:SetPoint("TOP", title, "BOTTOM", 0, -6)
         hint:SetTextColor(0.7, 0.7, 0.7, 0.85)
-        hint:SetText(EllesmereUI.L("Seconds left when threshold text starts (0 = off)"))
+        popup._hint = hint
 
         local box = CreateFrame("EditBox", nil, popup)
         box:SetSize(180, 28)
         box:SetPoint("TOP", hint, "BOTTOM", 0, -12)
         box:SetAutoFocus(true)
         box:SetNumeric(true)
-        box:SetMaxLetters(2)
         box:SetFont(FONT_PATH, 13, GetCDMOptOutline())
         box:SetTextColor(1, 1, 1, 0.9)
         box:SetJustifyH("CENTER")
         local boxBg = box:CreateTexture(nil, "BACKGROUND")
         boxBg:SetAllPoints(); boxBg:SetColorTexture(0.060, 0.049, 0.037, 1)
-        EllesmereUI.MakeBorder(box, 1, 1, 1, 0.12, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(box, 1, 1, 1, 0.12, boxBg)
         popup._box = box
 
         local ar, ag, ab = EllesmereUI.GetAccentColor()
@@ -1761,7 +1703,7 @@ local function ShowThresholdSecondsPopup(currentVal, onConfirm)
         okBtn:SetPoint("BOTTOMRIGHT", popup, "BOTTOM", -4, 16)
         local okBg = okBtn:CreateTexture(nil, "BACKGROUND")
         okBg:SetAllPoints(); okBg:SetColorTexture(ar, ag, ab, 0.15)
-        EllesmereUI.MakeBorder(okBtn, ar, ag, ab, 0.3, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(okBtn, ar, ag, ab, 0.3, okBg)
         local okLbl = okBtn:CreateFontString(nil, "OVERLAY")
         okLbl:SetFont(FONT_PATH, 12, GetCDMOptOutline())
         okLbl:SetPoint("CENTER"); okLbl:SetText(EllesmereUI.L("Save"))
@@ -1774,7 +1716,7 @@ local function ShowThresholdSecondsPopup(currentVal, onConfirm)
         cancelBtn:SetPoint("BOTTOMLEFT", popup, "BOTTOM", 4, 16)
         local cBg = cancelBtn:CreateTexture(nil, "BACKGROUND")
         cBg:SetAllPoints(); cBg:SetColorTexture(0.12, 0.12, 0.12, 0.5)
-        EllesmereUI.MakeBorder(cancelBtn, 1, 1, 1, 0.10, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(cancelBtn, 1, 1, 1, 0.10, cBg)
         local cLbl = cancelBtn:CreateFontString(nil, "OVERLAY")
         cLbl:SetFont(FONT_PATH, 12, GetCDMOptOutline())
         cLbl:SetPoint("CENTER"); cLbl:SetText(EllesmereUI.L("Cancel"))
@@ -1786,7 +1728,7 @@ local function ShowThresholdSecondsPopup(currentVal, onConfirm)
 
         local function Commit()
             local v = tonumber(box:GetText())
-            if v and v >= 0 and v <= 59 then
+            if v and v >= 0 and v <= popup._maxVal then
                 dimmer:Hide()
                 if popup._onConfirm then popup._onConfirm(math.floor(v)) end
             end
@@ -1796,6 +1738,10 @@ local function ShowThresholdSecondsPopup(currentVal, onConfirm)
         box:SetScript("OnEscapePressed", function() dimmer:Hide() end)
     end
     popup._onConfirm = onConfirm
+    popup._maxVal = maxVal or 59
+    popup._box:SetMaxLetters(#tostring(popup._maxVal))
+    popup._title:SetText(title or EllesmereUI.L("Threshold Seconds"))
+    popup._hint:SetText(hint or EllesmereUI.L("Seconds left when threshold text starts (0 = off)"))
     popup._box:SetText(currentVal and tostring(currentVal) or "")
     ns.PadPopupOpen(popup._dimmer, popup, popup._cancelBtn)  -- controller cursor
     popup._dimmer:Show()
@@ -1832,7 +1778,7 @@ ns.ShowCDMCustomIconPopup = function(currentID, onConfirm)
         popup:EnableMouse(true)
         local popBg = popup:CreateTexture(nil, "BACKGROUND")
         popBg:SetAllPoints(); popBg:SetColorTexture(0.077, 0.068, 0.058, 1)
-        EllesmereUI.MakeBorder(popup, 1, 1, 1, 0.15, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(popup, 1, 1, 1, 0.15, popBg)
         popup._dimmer = dimmer
 
         local title = popup:CreateFontString(nil, "OVERLAY")
@@ -1858,7 +1804,7 @@ ns.ShowCDMCustomIconPopup = function(currentID, onConfirm)
         box:SetJustifyH("CENTER")
         local boxBg = box:CreateTexture(nil, "BACKGROUND")
         boxBg:SetAllPoints(); boxBg:SetColorTexture(0.060, 0.049, 0.037, 1)
-        EllesmereUI.MakeBorder(box, 1, 1, 1, 0.12, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(box, 1, 1, 1, 0.12, boxBg)
         popup._box = box
 
         -- Live preview of the typed ID (question mark for empty/unknown;
@@ -1880,7 +1826,7 @@ ns.ShowCDMCustomIconPopup = function(currentID, onConfirm)
         okBtn:SetPoint("BOTTOMRIGHT", popup, "BOTTOM", -4, 16)
         local okBg = okBtn:CreateTexture(nil, "BACKGROUND")
         okBg:SetAllPoints(); okBg:SetColorTexture(ar, ag, ab, 0.15)
-        EllesmereUI.MakeBorder(okBtn, ar, ag, ab, 0.3, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(okBtn, ar, ag, ab, 0.3, okBg)
         local okLbl = okBtn:CreateFontString(nil, "OVERLAY")
         okLbl:SetFont(FONT_PATH, 12, GetCDMOptOutline())
         okLbl:SetPoint("CENTER"); okLbl:SetText(EllesmereUI.L("Save"))
@@ -1893,7 +1839,7 @@ ns.ShowCDMCustomIconPopup = function(currentID, onConfirm)
         cancelBtn:SetPoint("BOTTOMLEFT", popup, "BOTTOM", 4, 16)
         local cBg = cancelBtn:CreateTexture(nil, "BACKGROUND")
         cBg:SetAllPoints(); cBg:SetColorTexture(0.12, 0.12, 0.12, 0.5)
-        EllesmereUI.MakeBorder(cancelBtn, 1, 1, 1, 0.10, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(cancelBtn, 1, 1, 1, 0.10, cBg)
         local cLbl = cancelBtn:CreateFontString(nil, "OVERLAY")
         cLbl:SetFont(FONT_PATH, 12, GetCDMOptOutline())
         cLbl:SetPoint("CENTER"); cLbl:SetText(EllesmereUI.L("Cancel"))
@@ -1932,6 +1878,7 @@ ns.CDMO_ShowAlphaPopup = ShowAlphaPopup
 ns.CDMO_ShowBuffBarPicker = ShowBuffBarPicker
 ns.CDMO_ShowBuffToCDPicker = ShowBuffToCDPicker
 ns.CDMO_ShowCustomItemIDPopup = ShowCustomItemIDPopup
+ns.CDMO_ShowCustomSpellIDPopup = ShowCustomSpellIDPopup
 ns.CDMO_ShowDurationPopup = ShowDurationPopup
 ns.CDMO_ShowEquipmentSlotPopup = ShowEquipmentSlotPopup
 ns.CDMO_ShowThresholdSecondsPopup = ShowThresholdSecondsPopup

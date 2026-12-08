@@ -8,6 +8,10 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 --  targeting @mouseover, friend/harm filtered via macro conditionals.
 -------------------------------------------------------------------------------
 local ADDON_NAME, ns = ...
+-- The options page pool's table (EllesmereUI_PixelPerfect.lua makes it; the
+-- options addon fills it in place): read through this file local, never the
+-- public slot.
+local POOL = EllesmereUI._Pool
 
 local pairs        = pairs
 local ipairs       = ipairs
@@ -113,6 +117,17 @@ local function ClassPresetSpells(spellList, class)
     return #usable > 0 and usable or all
 end
 
+-- The dispels the Dispels key casts: this class's preset entries, and on WoW
+-- Forever only the first of them (see the Forever list below). The list is a
+-- fresh table per call, so it is cut in place.
+local function DispelPresetSpells(class)
+    local list = ClassPresetSpells(DISPEL_SPELLS, class)
+    if EllesmereUI.IS_FOREVER then
+        for i = #list, 2, -1 do list[i] = nil end
+    end
+    return list
+end
+
 -- Resurrection spells by class: single (ooc), group (ooc), battle (combat)
 local REZ_BY_CLASS = {
     PRIEST      = { single = 2006,   group = 212036 },
@@ -132,19 +147,22 @@ local REZ_ITEMS = { 269586, 248486 }
 
 -- WoW Forever: the vanilla spells. An entry's alts are its higher ranks and a
 -- rez slot lists every rank ID, rank 1 first; /cast by name casts the highest
--- rank the character knows. Each class's dispels run in priority order (the
--- first known line fires), Paladin is the only class with an external, and
--- there is no group rez, no Warlock entry and no combat rez item.
+-- rank the character knows. Each class's dispels are in priority order and the
+-- Dispels key casts only the first one the character knows (DispelPresetSpells):
+-- a dispel casts even with nothing to remove and starts the GCD, so a later line
+-- could never fire (the others can be bound as spell bindings). Paladin is the
+-- only class with an external, and there is no group rez, no Warlock entry and
+-- no combat rez item.
 if EllesmereUI.IS_FOREVER then
     DISPEL_SPELLS = {
         { id = 527,   name = "Dispel Magic",        class = "PRIEST", alts = { 988 } },
         { id = 552,   name = "Abolish Disease",     class = "PRIEST" },
-        { id = 528,   name = "Cure Disease",        class = "PRIEST" },
+        { id = 528,   name = "Cure Disease",        class = "PRIEST" },   -- before Dispel Magic is learned
         { id = 4987,  name = "Cleanse",             class = "PALADIN" },
         { id = 1152,  name = "Purify",              class = "PALADIN" },  -- before Cleanse is learned
         { id = 2782,  name = "Remove Curse",        class = "DRUID" },
         { id = 2893,  name = "Abolish Poison",      class = "DRUID" },
-        { id = 8946,  name = "Cure Poison",         class = "DRUID" },
+        { id = 8946,  name = "Cure Poison",         class = "DRUID" },    -- before Remove Curse is learned
         { id = 526,   name = "Cure Poison",         class = "SHAMAN" },
         { id = 2870,  name = "Cure Disease",        class = "SHAMAN" },
         { id = 475,   name = "Remove Lesser Curse", class = "MAGE" },
@@ -158,7 +176,8 @@ if EllesmereUI.IS_FOREVER then
         PRIEST  = { single = { 2006, 2010, 10880, 10881, 20770 } },
         PALADIN = { single = { 7328, 10322, 10324, 20772, 20773 } },
         SHAMAN  = { single = { 2008, 20609, 20610, 20776, 20777 } },
-        DRUID   = { battle = { 20484, 20739, 20742, 20747, 20748 } },
+        DRUID   = { single = { 437138, 1237948, 1237949, 1237950, 1237951 },  -- Revive
+                    battle = { 20484, 20739, 20742, 20747, 20748 } },
     }
     REZ_ITEMS = {}
 end
@@ -238,9 +257,10 @@ local bindProxy          = nil   -- SecureActionButtonTemplate (unnamed frame fa
 local globalBtn        = nil   -- SecureActionButtonTemplate (hovercast bindings)
 local registeredFrames = {}
 local ownedFrames      = {}
--- Captures each frame's native type1/*type1 (left-click target) on first register, so
--- DoUnregisterFrame restores it exactly (raid -> target, EUI frames -> none; forcing
--- the raid default onto EUI frames would be wrong). Weak-keyed so dead frames drop out.
+-- Captures each frame's native left-click target attributes (type1, the *type1 wildcard
+-- and its macrotext) on first register, so DoUnregisterFrame restores them exactly: our
+-- own unit buttons get back what EllesmereUI.SetLeftClickTarget gave them, another
+-- addon's frame whatever it had. Weak-keyed so dead frames drop out.
 local originalTargetAttrs = setmetatable({}, { __mode = "k" })
 local regQueue         = {}
 local unregQueue       = {}
@@ -584,22 +604,45 @@ end
 -- and SPELLS_CHANGED is their edge (it also fires on every zone-in and spell
 -- learn). Only the known/unknown pattern of the enabled spell bindings decides
 -- a key, so an event that leaves the pattern as applied re-applies nothing,
--- and the event is listened for only while an enabled spell binding exists.
+-- and the event is listened for only while an enabled spell binding (or a
+-- warlock's Dispels binding) exists.
 local knownSig = ""
 local sigParts = {}
+local watchCommandDemon = false
 local function ComputeKnownSignature()
+    watchCommandDemon = false
     local cc = GetClickCastDB()
     if not cc or not cc.enabled then return "" end
     wipe(sigParts)
+    local hasDispel = false
     for _, b in ipairs(GetSpecBindings()) do
-        if b.type == "spell" and b.key and IsBindingActive(b) then
-            sigParts[#sigParts + 1] = IsBindingKnown(b) and "1" or "0"
+        if b.key and IsBindingActive(b) then
+            if b.type == "spell" then
+                sigParts[#sigParts + 1] = IsBindingKnown(b) and "1" or "0"
+            elseif b.type == "dispel" then
+                hasDispel = true
+            end
         end
     end
     for _, b in ipairs(cc.globals) do
-        if b.type == "spell" and b.key and IsBindingActive(b) then
-            sigParts[#sigParts + 1] = IsBindingKnown(b) and "1" or "0"
+        if b.key and IsBindingActive(b) then
+            if b.type == "spell" then
+                sigParts[#sigParts + 1] = IsBindingKnown(b) and "1" or "0"
+            elseif b.type == "dispel" then
+                hasDispel = true
+            end
         end
+    end
+    -- The Dispels macro casts Command Demon only while it overrides to Singe Magic.
+    if hasDispel and select(2, UnitClass("player")) == "WARLOCK" then
+        watchCommandDemon = true
+        sigParts[#sigParts + 1] = "|" .. (C_Spell.GetOverrideSpell(119898) or 0)
+    end
+    -- WoW Forever: the Dispels key casts the first dispel the character knows,
+    -- so learning a better one (or the book filling in after login) rebuilds it.
+    if hasDispel and EllesmereUI.IS_FOREVER then
+        local sp = DispelPresetSpells(select(2, UnitClass("player")))[1]
+        sigParts[#sigParts + 1] = "|d" .. (sp and sp.id or 0)
     end
     return table.concat(sigParts)
 end
@@ -663,7 +706,7 @@ function ns.CC_FormatKey(keyStr)
     for m in parsed.modifiers:gmatch("([^-]+)") do
         display[#display + 1] = m == "SHIFT" and "Shift" or m == "CTRL" and "Ctrl" or m == "ALT" and "Alt" or m == "META" and "Cmd" or m
     end
-    display[#display + 1] = KEY_DISPLAY[parsed.key] or parsed.key
+    display[#display + 1] = EllesmereUI.L(KEY_DISPLAY[parsed.key]) or parsed.key
     return table.concat(display, " + ")
 end
 ns.CC_ParseKeyString = ParseKeyString
@@ -946,6 +989,41 @@ local function BuildRezLines(binding, guard, standalone, noItem)
     return lines
 end
 
+-- A macro binding's macro index, or nil. An account macro and a character
+-- macro may share a name, and GetMacroIndexByName then returns either one,
+-- so a binding records the tab it was picked from (macroChar true or false)
+-- and is looked up in that tab only: with its own macro gone it casts
+-- nothing rather than a namesake. Bindings saved before that (macroChar nil)
+-- look in the account tab first, then up by name.
+local function GetBindingMacroIndex(b)
+    local name = b.macroName
+    if not name then return nil end
+    local numAccount, numChar = GetNumMacros()
+    local first, last = 1, numAccount or 0
+    if b.macroChar then
+        first, last = MAX_ACCOUNT_MACROS + 1, MAX_ACCOUNT_MACROS + (numChar or 0)
+    end
+    for i = first, last do
+        if GetMacroInfo(i) == name then return i end
+    end
+    if b.macroChar ~= nil then return nil end
+    local idx = GetMacroIndexByName(name)
+    if idx and idx > 0 then return idx end
+    return nil
+end
+
+-- The pickers' "already bound" key for a macro: its name within its own tab,
+-- so a bound character macro does not dim an account macro of the same name.
+local function MacroBoundKey(name, isChar)
+    return (isChar and "char:" or "account:") .. name
+end
+
+-- Marks a binding's macro as bound, in the tab it resolves to.
+local function MarkBoundMacro(set, b)
+    local idx = b.macroName and GetBindingMacroIndex(b)
+    if idx then set[MacroBoundKey(b.macroName, idx > MAX_ACCOUNT_MACROS)] = true end
+end
+
 -- Builds base macrotext (no Smart Rez). Returns nil when no macro wrapping is
 -- needed (applied as a direct spell instead).
 local function BuildBaseMacroText(binding)
@@ -1006,10 +1084,8 @@ local function BuildBaseMacroText(binding)
         end
         return SpellCastLine(binding, "[" .. table.concat(conds, ",") .. guard .. "]")
     elseif binding.type == "macro" then
-        local macroName = binding.macroName
-        if not macroName then return nil end
-        local idx = GetMacroIndexByName(macroName)
-        if not idx or idx == 0 then return nil end
+        local idx = GetBindingMacroIndex(binding)
+        if not idx then return nil end
         local body = GetMacroBody(idx)
         if not body then return nil end
         if binding.oocOnly then
@@ -1055,17 +1131,27 @@ local function BuildBaseMacroText(binding)
         end
         return table.concat(lines, "\n")
     elseif binding.type == "dispel" or binding.type == "external" then
-        local spellList = binding.type == "dispel" and DISPEL_SPELLS or EXTERNAL_SPELLS
         local _, pClass = UnitClass("player")
+        local spells = binding.type == "dispel" and DispelPresetSpells(pClass)
+            or ClassPresetSpells(EXTERNAL_SPELLS, pClass)
         local lines = {}
         if binding.oocOnly then
             lines[#lines + 1] = "/stopmacro [combat]"
         end
-        for _, sp in ipairs(ClassPresetSpells(spellList, pClass)) do
+        for _, sp in ipairs(spells) do
             -- /cast resolves by localized name; hardcoded English sp.name would
             -- silently fail on non-English clients. Fall back to sp.name only if
             -- the API is unavailable/empty.
-            local castName = (C_Spell.GetSpellName and C_Spell.GetSpellName(sp.id)) or sp.name
+            local castID = sp.id
+            -- Singe Magic goes through Command Demon while that overrides to it (Imp
+            -- out or sacrificed): a sacrificed Imp's is reachable no other way.
+            if sp.pet then
+                local commandName = C_Spell.GetSpellName(C_Spell.GetOverrideSpell(119898) or 119898)
+                if commandName and commandName == C_Spell.GetSpellName(sp.id) then
+                    castID = 119898
+                end
+            end
+            local castName = (C_Spell.GetSpellName and C_Spell.GetSpellName(castID)) or sp.name
             lines[#lines + 1] = "/cast [@mouseover,exists,nodead" .. guard .. "] " .. castName
         end
         if #lines == 0 then return nil end
@@ -1185,7 +1271,7 @@ end
 function ns.CC_GetBindingIcon(b)
     if b.type == "dispel" then
         local _, pc = UnitClass("player")
-        for _, sp in ipairs(ClassPresetSpells(DISPEL_SPELLS, pc)) do
+        for _, sp in ipairs(DispelPresetSpells(pc)) do
             local tex = C_Spell.GetSpellTexture and C_Spell.GetSpellTexture(sp.id)
             if tex then return tex end
         end
@@ -1224,8 +1310,8 @@ function ns.CC_GetBindingIcon(b)
         if info and info.iconID then return info.iconID end
     end
     if b.macroName then
-        local idx = GetMacroIndexByName(b.macroName)
-        if idx and idx > 0 then
+        local idx = GetBindingMacroIndex(b)
+        if idx then
             local _, iconTex = GetMacroInfo(idx)
             if iconTex then return iconTex end
         end
@@ -1244,7 +1330,18 @@ function ns.CC_GetBindingName(b)
     if b.type == "trinket2" then return EllesmereUI.L("Trinket 2") end
     if b.type == "dynamicrez" then return EllesmereUI.L("Dynamic Rez") end
     if b.type == "spell" then return b.spell or EllesmereUI.L("Unknown Spell") end
-    if b.type == "macro" then return b.macroName or EllesmereUI.L("Unknown Macro") end
+    if b.type == "macro" then
+        if not b.macroName then return EllesmereUI.L("Unknown Macro") end
+        -- A character macro reads "(C) name", as in the pickers, so it is told
+        -- apart from an account macro of the same name. A binding saved before
+        -- the tab was recorded shows the tab it resolves to.
+        local isChar = b.macroChar
+        if isChar == nil then
+            local idx = GetBindingMacroIndex(b)
+            isChar = idx ~= nil and idx > MAX_ACCOUNT_MACROS
+        end
+        return isChar and ("(C) " .. b.macroName) or b.macroName
+    end
     if b.type == "item" then
         if b.itemSlot then
             local itemID = GetInventoryItemID("player", b.itemSlot)
@@ -1350,7 +1447,7 @@ function ns.CC_GetGlobalMacros()
     local numGlobal = select(1, GetNumMacros()) or 0
     for i = 1, numGlobal do
         local name, iconTex, body = GetMacroInfo(i)
-        if name then
+        if name and EllesmereUI.MacroUsableHere(i) then
             macros[#macros + 1] = { index = i, name = name, icon = iconTex, isGlobal = true }
         end
     end
@@ -1363,7 +1460,7 @@ function ns.CC_GetAllMacros()
     numChar = numChar or 0
     for i = MAX_ACCOUNT_MACROS + 1, MAX_ACCOUNT_MACROS + numChar do
         local name, iconTex, body = GetMacroInfo(i)
-        if name then
+        if name and EllesmereUI.MacroUsableHere(i) then
             macros[#macros + 1] = { index = i, name = name, icon = iconTex, isGlobal = false }
         end
     end
@@ -1444,7 +1541,7 @@ end
 -- Sets a secure "type" attribute, gated OOC via a combat driver when oocOnly:
 -- menu/target have no macro conditional (unlike spell/macro), so the attribute
 -- itself must switch -- real action OOC, inert "none" in combat. "none" (never
--- nil) matters: unit buttons default *type2="click" (menu proxy; see
+-- nil) matters: unit buttons default *type2="macro" (menu proxy; see
 -- AttachSecureUnitMenu), and the secure resolver falls back to that wildcard
 -- whenever type<N> is nil, so "none" (not nil) suppresses it. OOC-only call
 -- site (InCombatLockdown guards in DoRegisterFrame/CC_ApplyBindings);
@@ -1476,10 +1573,9 @@ local function SetClickAttr(frame, parsed, actionType, spellOrMacro, macrotext, 
     -- left-click (button 1), which still targets via Blizzard's native
     -- Interaction click-binding -- leave that one direct, route every other
     -- target binding through the ungated "click" proxy.
-    if actionType == "target" and (suffix ~= "1" or prefix ~= "") and EllesmereUI.GetSecureTargetProxy then
-        local proxy = EllesmereUI.GetSecureTargetProxy(frame)
+    if actionType == "target" and (suffix ~= "1" or prefix ~= "") then
         SetGatedType(frame, typeAttr, "macro", oocOnly)
-        frame:SetAttribute(prefix .. "macrotext" .. suffix, "/click " .. proxy:GetName())
+        frame:SetAttribute(prefix .. "macrotext" .. suffix, EllesmereUI.GetSecureTargetMacro(frame))
         return
     end
     -- Raw action type. Only menu/target honor oocOnly via the combat driver;
@@ -1516,10 +1612,9 @@ local function SetKeyAttr(frame, idx, actionType, spellOrMacro, macrotext, oocOn
     end
     -- A "target" keybind is never plain left-click, so it always hits the 12.0.7
     -- gate -- route it through the ungated "click" proxy (see SetClickAttr).
-    if actionType == "target" and EllesmereUI.GetSecureTargetProxy then
-        local proxy = EllesmereUI.GetSecureTargetProxy(frame)
+    if actionType == "target" then
         SetGatedType(frame, typeAttr, "macro", oocOnly)
-        frame:SetAttribute("macrotext-" .. suffix, "/click " .. proxy:GetName())
+        frame:SetAttribute("macrotext-" .. suffix, EllesmereUI.GetSecureTargetMacro(frame))
         return
     end
     -- Only menu/target honor oocOnly via the combat driver (see SetClickAttr).
@@ -1571,13 +1666,10 @@ local function ResolveBinding(b)
         local rankID = PinnedRankID(b)
         return "spell", rankID and tostring(rankID) or ResolveCastSpellName(b), nil
     elseif b.type == "macro" then
-        local macroName = b.macroName
-        if macroName then
-            local idx = GetMacroIndexByName(macroName)
-            if idx and idx > 0 then
-                local body = GetMacroBody(idx)
-                return "macro", nil, body
-            end
+        local idx = GetBindingMacroIndex(b)
+        if idx then
+            local body = GetMacroBody(idx)
+            return "macro", nil, body
         end
         return nil, nil, nil
     end
@@ -1636,13 +1728,14 @@ local function ConfigureCommandClicks(frame, bindings)
         end
     end
     local attrs
-    -- Match override precedence: hover bindings win over frame bindings.
+    -- Frame bindings go last, so a frame binding wins a Command-click it shares
+    -- with a hover one on the frame, as it wins a shared key or plain click.
     for pass = 1, 2 do
         for i, b in ipairs(bindings) do
             if b.key and b.key:find("META-", 1, true) then
                 local parsed = ParseKeyString(b.key)
-                if IsCommandClick(parsed) and (pass == 1 and IsFrameBinding(b)
-                    or pass == 2 and IsHoverBinding(b)) then
+                if IsCommandClick(parsed) and (pass == 1 and IsHoverBinding(b)
+                    or pass == 2 and IsFrameBinding(b)) then
                     local aType, spellName, macrotext = ResolveBinding(b)
                     if aType then
                         SetKeyAttr(frame, i, aType, spellName, macrotext, b.oocOnly)
@@ -1738,30 +1831,111 @@ local function GetClickDirection()
     return (cc and cc.enabled and cc.downClick) and "AnyDown" or "AnyUp"
 end
 
--- Neutralizes unbound-click defaults so a click with no binding does nothing.
--- A unit button is created with type1/*type1="target" + menu wildcard
--- *type2="click"; clearing the wildcards alone isn't enough (type1 survives,
--- and nil type1 falls through to Blizzard's native left-click-targets), so an
--- unbound button gets inert type1/type2="none" instead (non-nil, unrecognized
--- -> does nothing, suppresses the fallback). Bound buttons keep their own
--- type<N> from SetClickAttr. Own secure frame, OOC only -> no taint risk.
-local function NeutralizeDefaultClicks(frame, bindings)
-    local b1, b2 = false, false
-    for _, b in ipairs(bindings) do
-        if IsFrameBinding(b) and b.key then
-            local parsed = ParseKeyString(b.key)
+-- The unbound-click defaults under click casting. A unit button is created with
+-- left = target (type1, plus the *type1 wildcard through the target proxy for a
+-- held modifier) and the menu on right (the *type2 wildcard through the menu
+-- proxy). A plain left or right click with no binding does nothing: clearing the
+-- wildcards alone isn't enough (type1 survives, and nil type1 falls through to
+-- Blizzard's native left-click-targets), so an unbound button gets inert
+-- type1/type2="none" instead (non-nil, unrecognized -> does nothing, suppresses
+-- the fallback). While plain left is bound to Target, or plain right to Menu (and
+-- not Out of Combat Only), its wildcard stays, so a modified click with no
+-- binding of its own does the same; otherwise the wildcard goes and such a click
+-- does nothing. Bound buttons keep their own type<N> from SetClickAttr. Own secure
+-- frame, OOC only -> no taint risk. plan is the bindings' ResolvePlan (keys
+-- already parsed).
+local function NeutralizeDefaultClicks(frame, plan)
+    local b1, b2, leftTarget, rightMenu = false, false, false, false
+    for i = 1, #plan do
+        local r = plan[i]
+        if r.frame then
+            local parsed = r.parsed
             if parsed.isMouseButton and parsed.modifiers == "" then
-                if parsed.buttonNum == 1 then b1 = true
-                elseif parsed.buttonNum == 2 then b2 = true end
+                if parsed.buttonNum == 1 then
+                    b1 = true
+                    leftTarget = r.aType == "target" and not r.b.oocOnly
+                elseif parsed.buttonNum == 2 then
+                    b2 = true
+                    rightMenu = r.aType == "togglemenu" and not r.b.oocOnly
+                end
             end
         end
     end
-    frame:SetAttribute("*type1", nil)
-    frame:SetAttribute("*type2", nil)
+    -- Left-click bound to Target keeps targeting with a modifier held (a held Shift for a
+    -- keybind); a modifier+left binding of its own still wins over the wildcard.
+    if leftTarget then
+        EllesmereUI.SetLeftClickTarget(frame)
+    else
+        frame:SetAttribute("*type1", nil)
+        frame:SetAttribute("*macrotext1", nil)
+    end
+    -- Same for right-click bound to Menu: the secure menu proxy opens with a modifier held.
+    local menuMacro = rightMenu and EllesmereUI.GetSecureMenuMacro(frame)
+    frame:SetAttribute("*type2", menuMacro and "macro" or nil)
+    frame:SetAttribute("*macrotext2", menuMacro or nil)
     frame:SetAttribute("*clickbutton2", nil)
     if not b1 then frame:SetAttribute("type1", "none") end
     if not b2 then frame:SetAttribute("type2", "none") end
 end
+
+-- A binding list parsed and resolved once: what a binding writes is the same on
+-- every frame, so the per-frame loops read it from here. Per binding: its parsed
+-- key, whether that key is a direct mouse-button click, its cast paths, the
+-- resolved action and, for HoverCast, the global button's macro.
+local function ResolvePlan(bindings)
+    local plan = {}
+    for i, b in ipairs(bindings) do
+        local parsed = ParseKeyString(b.key)
+        local aType, spellName, macrotext = ResolveBinding(b)
+        local hover = IsHoverBinding(b)
+        local hoverMT
+        if hover then
+            if aType == "spell" then
+                hoverMT = BuildMacroText(b)
+                if not hoverMT then
+                    hoverMT = AddTargetingClears(SpellCastLine(b, "[@mouseover" .. MOUNT_GUARD .. "]"))
+                        or ("/cast [@mouseover" .. MOUNT_GUARD .. "] ")
+                end
+            elseif aType == "macro" then
+                hoverMT = macrotext or ""
+            end
+        end
+        plan[i] = {
+            b = b, parsed = parsed, direct = UsesDirectClickAttributes(parsed),
+            frame = IsFrameBinding(b), hover = hover,
+            aType = aType, spellName = spellName, macrotext = macrotext, hoverMT = hoverMT,
+        }
+    end
+    return plan
+end
+
+-- Everything an apply writes from a plan as one string: each binding's key,
+-- cast paths, combat gate and resolved action in list order (a keyboard
+-- binding's virtual button is its position), and the HoverCast macro. Two plans
+-- that write the same attributes give the same string.
+local planParts = {}
+local function PlanSignature(plan)
+    wipe(planParts)
+    for i = 1, #plan do
+        local r = plan[i]
+        local b = r.b
+        planParts[#planParts + 1] = b.key or ""
+        planParts[#planParts + 1] = tostring(b.hovercast)
+        planParts[#planParts + 1] = b.oocOnly and "1" or "0"
+        planParts[#planParts + 1] = r.aType or ""
+        planParts[#planParts + 1] = r.spellName or ""
+        planParts[#planParts + 1] = r.macrotext or ""
+        planParts[#planParts + 1] = r.hoverMT or ""
+    end
+    return table.concat(planParts, "\31")
+end
+
+-- The last apply's PlanSignature and binding list, which every registered frame
+-- carries. A registration that paints a frame from a list resolving to anything
+-- else sets regDrift: that frame then holds bindings the others lack, so the
+-- next apply repaints every frame.
+local appliedSig, appliedList
+local regDrift = false
 
 -- Active-binding list shared across one synchronous registration burst (the
 -- CompactUnitFrame hook firing per frame inside one Blizzard rebuild, the
@@ -1777,6 +1951,16 @@ burst.Get = function()
         burst.list = GetActiveBindings()
     end
     return burst.list
+end
+-- The burst list's plan and signature, resolved once per list.
+burst.Plan = function()
+    local list = burst.Get()
+    if burst.planList ~= list then
+        burst.planList = list
+        burst.plan = ResolvePlan(list)
+        burst.sig = PlanSignature(burst.plan)
+    end
+    return burst.plan, list
 end
 
 local function DoRegisterFrame(frame)
@@ -1794,11 +1978,12 @@ local function DoRegisterFrame(frame)
     -- login/reload. Every step below is idempotent/self-guarded.
     registeredFrames[frame] = true
     -- Captures native left-click target attrs ONCE so DoUnregisterFrame restores
-    -- them exactly (raid -> target, EUI frames -> none) across cycles.
+    -- them exactly across cycles.
     if originalTargetAttrs[frame] == nil then
         originalTargetAttrs[frame] = {
-            type1     = frame:GetAttribute("type1"),
-            starType1 = frame:GetAttribute("*type1"),
+            type1      = frame:GetAttribute("type1"),
+            starType1  = frame:GetAttribute("*type1"),
+            starMacro1 = frame:GetAttribute("*macrotext1"),
         }
     end
     frame:RegisterForClicks(GetClickDirection())
@@ -1807,36 +1992,36 @@ local function DoRegisterFrame(frame)
         wrappedFrames[frame] = true
         header:WrapScript(frame, "OnEnter", [[
             -- Record the hovered EUI frame (the state-driver clear guard reads it),
-            -- run the per-frame keyboard setup, then SET the hover override binding
-            -- right now if it isn't already active -- so a keypress on arrival can
-            -- never lose the race against the binding being set.
+            -- SET the hover override binding right now if it isn't already active,
+            -- so a keypress on arrival can never lose the race against the binding
+            -- being set. The per-frame keyboard setup goes last so a frame binding
+            -- wins a key it shares with a hover one on the frame, as clicks do.
             eui_hoverframe = self
-            control:RunFor(self, control:GetAttribute("eui_setup_onenter"))
             if not eui_hoveractive then
                 control:RunAttribute("eui_hover_set")
                 eui_hoveractive = true
             end
+            control:RunFor(self, control:GetAttribute("eui_setup_onenter"))
         ]])
         header:WrapScript(frame, "OnLeave", [[
             -- Forget the hovered frame (so the guard stops protecting it) and run
             -- the per-frame keyboard teardown. The hover binding itself is left to
-            -- the guarded state driver so moving onto a non-EUI frame keeps it.
+            -- the guarded state driver so moving onto a non-EUI frame keeps it;
+            -- a hover key the teardown just cleared (shared key) is set again.
             if eui_hoverframe == self then eui_hoverframe = nil end
             control:RunFor(self, control:GetAttribute("eui_setup_onleave"))
+            if eui_hoveractive then control:RunAttribute("eui_hover_shared") end
         ]])
     end
 
-    local bindings = burst.Get()
-    for i, b in ipairs(bindings) do
-        if IsFrameBinding(b) and b.key then
-            local parsed = ParseKeyString(b.key)
-            local aType, spellName, macrotext = ResolveBinding(b)
-            if aType then
-                if UsesDirectClickAttributes(parsed) then
-                    SetClickAttr(frame, parsed, aType, spellName, macrotext, b.oocOnly)
-                else
-                    SetKeyAttr(frame, i, aType, spellName, macrotext, b.oocOnly)
-                end
+    local plan, bindings = burst.Plan()
+    for i = 1, #plan do
+        local r = plan[i]
+        if r.frame and r.b.key and r.aType then
+            if r.direct then
+                SetClickAttr(frame, r.parsed, r.aType, r.spellName, r.macrotext, r.b.oocOnly)
+            else
+                SetKeyAttr(frame, i, r.aType, r.spellName, r.macrotext, r.b.oocOnly)
             end
         end
     end
@@ -1845,8 +2030,9 @@ local function DoRegisterFrame(frame)
 
     -- Neutralize unbound left-click target / right-click menu defaults (see
     -- NeutralizeDefaultClicks); restored in DoUnregisterFrame on disable.
-    NeutralizeDefaultClicks(frame, bindings)
+    NeutralizeDefaultClicks(frame, plan)
 
+    if bindings ~= appliedList and burst.sig ~= appliedSig then regDrift = true end
 end
 
 local function DoUnregisterFrame(frame)
@@ -1866,16 +2052,16 @@ local function DoUnregisterFrame(frame)
     ClearKeyAttrs(frame, lastBindingCount)
 
     -- Restores the frame's NATIVE left-click target attrs captured at register
-    -- time (raid -> type1/*type1="target", EUI frames -> none, never forced to
-    -- target). Menu's *type2/*clickbutton2 are restored by AttachSecureUnitMenu.
+    -- time (type1, the *type1 wildcard and its macrotext; never forced to target).
+    -- Menu's *type2/*macrotext2 are restored by AttachSecureUnitMenu.
     local o = originalTargetAttrs[frame]
     if o then
         frame:SetAttribute("type1", o.type1)
         frame:SetAttribute("*type1", o.starType1)
+        frame:SetAttribute("*macrotext1", o.starMacro1)
     else
         -- Never captured (shouldn't happen): fall back to the raid default.
-        frame:SetAttribute("type1", "target")
-        frame:SetAttribute("*type1", "target")
+        EllesmereUI.SetLeftClickTarget(frame)
     end
     if EllesmereUI.AttachSecureUnitMenu then
         EllesmereUI.AttachSecureUnitMenu(frame)
@@ -1918,11 +2104,11 @@ local TIP_ENTER_BODY = [[
     local p = self:GetParent()
     if p then self:SetAttribute("unit", p:GetAttribute("unit")) end
     eui_hoverframe = self
-    control:RunFor(self, control:GetAttribute("eui_setup_onenter"))
     if not eui_hoveractive then
         control:RunAttribute("eui_hover_set")
         eui_hoveractive = true
     end
+    control:RunFor(self, control:GetAttribute("eui_setup_onenter"))
     local k = control:GetAttribute("eui_tipmod_key")
     if k and not eui_tippeeked
        and ((k == "shift" and IsShiftKeyDown())
@@ -1935,6 +2121,7 @@ local TIP_ENTER_BODY = [[
 local TIP_LEAVE_BODY = [[
     if eui_hoverframe == self then eui_hoverframe = nil end
     control:RunFor(self, control:GetAttribute("eui_setup_onleave"))
+    if eui_hoveractive then control:RunAttribute("eui_hover_shared") end
 ]]
 
 local function WrapTipEater(frame)
@@ -2106,6 +2293,70 @@ end
 -------------------------------------------------------------------------------
 local prevBindings = {}
 
+-- Writes a plan on every registered frame and the bind proxy: the previous
+-- apply's keys come off first, then each frame binding, the Command-click
+-- routes and the unbound-click defaults go on.
+local function RepaintFrames(plan, bindings)
+    -- The previous apply's mouse-button keys, parsed once for every frame.
+    local prevClicks = {}
+    for _, pb in ipairs(prevBindings) do
+        if IsFrameBinding(pb.b) then
+            local parsed = ParseKeyString(pb.b.key)
+            if UsesDirectClickAttributes(parsed) then
+                prevClicks[#prevClicks + 1] = parsed
+            end
+        end
+    end
+    for frame in pairs(registeredFrames) do
+        for i = 1, #prevClicks do
+            ClearClickAttr(frame, prevClicks[i])
+        end
+        ClearKeyAttrs(frame, lastBindingCount)
+    end
+    ClearKeyAttrs(bindProxy, lastBindingCount)
+
+    for frame in pairs(registeredFrames) do
+        for i = 1, #plan do
+            local r = plan[i]
+            if r.frame and r.aType then
+                if r.direct then
+                    SetClickAttr(frame, r.parsed, r.aType, r.spellName, r.macrotext, r.b.oocOnly)
+                else
+                    SetKeyAttr(frame, i, r.aType, r.spellName, r.macrotext, r.b.oocOnly)
+                end
+            end
+        end
+        ConfigureCommandClicks(frame, bindings)
+        -- Re-neutralize unbound left/right defaults (the clear pass above may
+        -- have stripped a previous binding's type<N>).
+        NeutralizeDefaultClicks(frame, plan)
+    end
+    -- Bind proxy gets keyboard attrs too (unnamed frame fallback)
+    for i = 1, #plan do
+        local r = plan[i]
+        if r.frame and r.aType and not r.direct then
+            SetKeyAttr(bindProxy, i, r.aType, r.spellName, r.macrotext, r.b.oocOnly)
+        end
+    end
+end
+
+-- The bound macros as the last apply read them: for each macro binding, the
+-- macro it finds (its index, or "-" while none matches) and that macro's body.
+-- Empty while no active binding is a macro. UPDATE_MACROS re-applies only
+-- when this changes, so an edit to a macro no binding uses costs one read.
+local macroSig = ""
+local macroParts = {}
+local function MacroSignature(bindings)
+    wipe(macroParts)
+    for _, b in ipairs(bindings) do
+        if b.type == "macro" then
+            local idx = GetBindingMacroIndex(b)
+            macroParts[#macroParts + 1] = idx and (idx .. "\30" .. (GetMacroBody(idx) or "")) or "-"
+        end
+    end
+    return table.concat(macroParts, "\31")
+end
+
 function ns.CC_ApplyBindings()
     if not ccInitialized then pendingApply = true; return end
     if InCombatLockdown() then pendingApply = true; return end
@@ -2125,6 +2376,11 @@ function ns.CC_ApplyBindings()
         ccEventFrame:RegisterEvent("SPELLS_CHANGED")
     else
         ccEventFrame:UnregisterEvent("SPELLS_CHANGED")
+    end
+    if watchCommandDemon then
+        ccEventFrame:RegisterUnitEvent("UNIT_PET", "player")
+    else
+        ccEventFrame:UnregisterEvent("UNIT_PET")
     end
 
     -- Combat rez item: bags are watched only for a class with no battle rez
@@ -2146,61 +2402,28 @@ function ns.CC_ApplyBindings()
         ccEventFrame:UnregisterEvent("BAG_UPDATE_DELAYED")
     end
 
-    local frameBindings = {}
-    local hoverBindings = {}
-    -- A "both" binding lands in BOTH lists: frame attributes for clicks on the
-    -- frames, plus the hover override for nameplates / world units.
-    for i, b in ipairs(bindings) do
-        if IsHoverBinding(b) then
-            hoverBindings[#hoverBindings + 1] = { b = b, idx = i }
-        end
-        if IsFrameBinding(b) then
-            frameBindings[#frameBindings + 1] = { b = b, idx = i }
-        end
+    -- A macro binding carries a copy of its macro's text, so macros are watched
+    -- only while an active binding is one: an edit, rename or delete re-applies.
+    macroSig = MacroSignature(bindings)
+    if macroSig ~= "" then
+        ccEventFrame:RegisterEvent("UPDATE_MACROS")
+    else
+        ccEventFrame:UnregisterEvent("UPDATE_MACROS")
     end
 
-    ---------------------------------------------------------------
-    -- Frame-based bindings
-    ---------------------------------------------------------------
-    for frame in pairs(registeredFrames) do
-        for _, pb in ipairs(prevBindings) do
-            if IsFrameBinding(pb.b) then
-                local parsed = ParseKeyString(pb.b.key)
-                if UsesDirectClickAttributes(parsed) then
-                    ClearClickAttr(frame, parsed)
-                end
-            end
-        end
-        ClearKeyAttrs(frame, lastBindingCount)
-    end
-    ClearKeyAttrs(bindProxy, lastBindingCount)
-
-    for frame in pairs(registeredFrames) do
-        for _, fb in ipairs(frameBindings) do
-            local parsed = ParseKeyString(fb.b.key)
-            local aType, spellName, macrotext = ResolveBinding(fb.b)
-            if aType then
-                if UsesDirectClickAttributes(parsed) then
-                    SetClickAttr(frame, parsed, aType, spellName, macrotext, fb.b.oocOnly)
-                else
-                    SetKeyAttr(frame, fb.idx, aType, spellName, macrotext, fb.b.oocOnly)
-                end
-            else
-            end
-        end
-        ConfigureCommandClicks(frame, bindings)
-        -- Re-neutralize unbound left/right defaults (the clear pass above may
-        -- have stripped a previous binding's type<N>).
-        NeutralizeDefaultClicks(frame, bindings)
-    end
-    -- Bind proxy gets keyboard attrs too (unnamed frame fallback)
-    for _, fb in ipairs(frameBindings) do
-        local parsed = ParseKeyString(fb.b.key)
-        local aType, spellName, macrotext = ResolveBinding(fb.b)
-        if aType and (not UsesDirectClickAttributes(parsed)) then
-            SetKeyAttr(bindProxy, fb.idx, aType, spellName, macrotext, fb.b.oocOnly)
-        end
-    end
+    -- A "both" binding is a frame binding AND a hover binding: frame attributes
+    -- for clicks on the frames, plus the hover override for nameplates / world
+    -- units.
+    local plan = ResolvePlan(bindings)
+    local sig = PlanSignature(plan)
+    burst.planList, burst.plan, burst.sig = bindings, plan, sig
+    -- The frames already carry this plan unless it differs from the last apply's
+    -- or a registration painted another: a spell swap that hands a key to a
+    -- binding casting the same base spell (Holy Armaments flips which of its
+    -- pair is known) repaints no frame. The header part below always runs: its
+    -- teardown also clears override bindings a loading screen left set (the
+    -- PLAYER_ENTERING_WORLD re-apply).
+    if sig ~= appliedSig or regDrift then RepaintFrames(plan, bindings) end
 
     local enterScript, leaveScript, kbClearLines = GenerateKeyBindSnippets(bindings)
     header:SetAttribute("eui_setup_onenter", enterScript)
@@ -2230,42 +2453,49 @@ function ns.CC_ApplyBindings()
 
     local hoverSetLines = {}
     local hoverClearLines = {}
+    local hoverSharedLines = {}
     local gbName = globalBtn:GetName()
 
-    for hi, hb in ipairs(hoverBindings) do
-        local suffix = "eui_hc_" .. hi
-        local aType, spellName, macrotext = ResolveBinding(hb.b)
-        if aType then
-            local mt
-            if aType == "spell" then
-                mt = BuildMacroText(hb.b)
-                if not mt then
-                    mt = AddTargetingClears(SpellCastLine(hb.b, "[@mouseover" .. MOUNT_GUARD .. "]"))
-                        or ("/cast [@mouseover" .. MOUNT_GUARD .. "] ")
-                end
-            elseif aType == "macro" then
-                mt = macrotext or ""
-            end
+    -- Keys the per-frame keyboard setup/teardown also writes on this header.
+    local frameKeys = {}
+    for _, b in ipairs(bindings) do
+        if IsFrameBinding(b) and b.key and not UsesDirectClickAttributes(ParseKeyString(b.key)) then
+            frameKeys[b.key] = true
+        end
+    end
 
-            if mt then
-                globalBtn:SetAttribute("type-" .. suffix, "macro")
-                globalBtn:SetAttribute("macrotext-" .. suffix, mt)
-            else
-                -- menu/target carry no macro conditional, so honor oocOnly via
-                -- the combat driver (present out of combat, cleared in combat).
-                SetGatedType(globalBtn, "type-" .. suffix, aType,
-                    hb.b.oocOnly and (aType == "togglemenu" or aType == "target"))
+    local hi = 0
+    for i = 1, #plan do
+        local r = plan[i]
+        if r.hover then
+            hi = hi + 1
+            local suffix = "eui_hc_" .. hi
+            local aType = r.aType
+            if aType then
+                local mt = r.hoverMT
+                if mt then
+                    globalBtn:SetAttribute("type-" .. suffix, "macro")
+                    globalBtn:SetAttribute("macrotext-" .. suffix, mt)
+                else
+                    -- menu/target carry no macro conditional, so honor oocOnly via
+                    -- the combat driver (present out of combat, cleared in combat).
+                    SetGatedType(globalBtn, "type-" .. suffix, aType,
+                        r.b.oocOnly and (aType == "togglemenu" or aType == "target"))
+                end
+                globalBtn:SetAttribute("unit-" .. suffix, "mouseover")
+                -- Routes the key/button to the global button for EVERY action type
+                -- (not just spell/macro): the global button is a SecureActionButton,
+                -- which the 12.0.7 SecureUnitButton menu gate does NOT touch, so
+                -- togglemenu/target work here once the click is routed to it.
+                hoverSetLines[#hoverSetLines + 1] = string.format(
+                    [[self:SetBindingClick(true, %q, %q, %q)]],
+                    r.b.key, gbName, suffix)
+                if frameKeys[r.b.key] then
+                    hoverSharedLines[#hoverSharedLines + 1] = hoverSetLines[#hoverSetLines]
+                end
+                hoverClearLines[#hoverClearLines + 1] = string.format(
+                    [[self:ClearBinding(%q)]], r.b.key)
             end
-            globalBtn:SetAttribute("unit-" .. suffix, "mouseover")
-            -- Routes the key/button to the global button for EVERY action type
-            -- (not just spell/macro): the global button is a SecureActionButton,
-            -- which the 12.0.7 SecureUnitButton menu gate does NOT touch, so
-            -- togglemenu/target work here once the click is routed to it.
-            hoverSetLines[#hoverSetLines + 1] = string.format(
-                [[self:SetBindingClick(true, %q, %q, %q)]],
-                hb.b.key, gbName, suffix)
-            hoverClearLines[#hoverClearLines + 1] = string.format(
-                [[self:ClearBinding(%q)]], hb.b.key)
         end
     end
 
@@ -2274,6 +2504,7 @@ function ns.CC_ApplyBindings()
     -- always run with self=header (owner of the override bindings).
     header:SetAttribute("eui_hover_set", table.concat(hoverSetLines, "\n"))
     header:SetAttribute("eui_hover_clear", table.concat(hoverClearLines, "\n"))
+    header:SetAttribute("eui_hover_shared", table.concat(hoverSharedLines, "\n"))
 
     -- Teardown (next rebuild): self:ClearBindings() wipes every override this
     -- header owns in one shot (safe -- they re-establish on next hover). A
@@ -2289,6 +2520,10 @@ function ns.CC_ApplyBindings()
                 if not eui_hoveractive then
                     self:RunAttribute("eui_hover_set")
                     eui_hoveractive = true
+                    -- A rebuild under the cursor wiped the hovered frame's keys too.
+                    if eui_hoverframe and eui_hoverframe:IsUnderMouse() then
+                        self:RunFor(eui_hoverframe, self:GetAttribute("eui_setup_onenter"))
+                    end
                 end
             elseif not (eui_hoverframe and eui_hoverframe:IsUnderMouse()) then
                 self:RunAttribute("eui_hover_clear")
@@ -2301,15 +2536,20 @@ function ns.CC_ApplyBindings()
         -- with tonumber(newValue) or newValue, so a "1; 0" driver would arrive as
         -- NUMBER 1 and never match quoted "1" -- leaving nameplates (whose only
         -- path is this driver) permanently unbound.
+        -- The driver only writes a CHANGED state and the teardown above cleared
+        -- the bindings without touching it: reset it so a rebuild while a unit is
+        -- moused over still delivers "on".
+        header:SetAttribute("state-eui_cc", nil)
         RegisterStateDriver(header, "eui_cc", "[@mouseover,exists] on; off")
     end
 
     lastBindingCount = #bindings
-    lastHoverCount = #hoverBindings
+    lastHoverCount = hi
     prevBindings = {}
     for i, b in ipairs(bindings) do
         prevBindings[i] = { b = b, idx = i }
     end
+    appliedSig, appliedList, regDrift = sig, bindings, false
 end
 
 -------------------------------------------------------------------------------
@@ -2579,7 +2819,7 @@ local function OnCCEvent(self, event)
         if pendingApply then pendingApply = false; ns.CC_ApplyBindings() end
     elseif event == "PLAYER_SPECIALIZATION_CHANGED" then
         if not InCombatLockdown() then ns.CC_ApplyBindings() else pendingApply = true end
-    elseif event == "SPELLS_CHANGED" then
+    elseif event == "SPELLS_CHANGED" or event == "UNIT_PET" then
         -- A talent or loadout swap that moved a bound spell in or out of the
         -- book; the apply re-resolves which binding owns each key.
         if ComputeKnownSignature() ~= knownSig then
@@ -2588,6 +2828,12 @@ local function OnCCEvent(self, event)
     elseif event == "BAG_UPDATE_DELAYED" then
         -- Re-applies only when the carried combat rez item changed.
         if CarriedRezItem() ~= rezItemID then
+            if not InCombatLockdown() then ns.CC_ApplyBindings() else pendingApply = true end
+        end
+    elseif event == "UPDATE_MACROS" then
+        -- A macro was created, edited, renamed or deleted: re-applies only when a
+        -- bound macro now resolves or reads differently.
+        if MacroSignature(GetActiveBindings()) ~= macroSig then
             if not InCombatLockdown() then ns.CC_ApplyBindings() else pendingApply = true end
         end
     elseif event == "GROUP_ROSTER_UPDATE" then
@@ -2645,12 +2891,15 @@ function ns.CC_Init()
     header:SetAttribute("eui_setup_onleave", "")
     header:SetAttribute("eui_hover_set", "")
     header:SetAttribute("eui_hover_clear", "")
+    header:SetAttribute("eui_hover_shared", "")
 
     -- Shell-pool adoption (ns.TakeShell, main file) so this frame's event tree
     -- bills to click-cast, not the parent addon's lifecycle dispatch.
     ccEventFrame = (ns.TakeShell and ns.TakeShell()) or CreateFrame("Frame")
     ccEventFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
-    ccEventFrame:RegisterEvent("PLAYER_SPECIALIZATION_CHANGED")
+    -- The player's own spec only: unfiltered, every group member's spec change
+    -- re-applied every binding.
+    ccEventFrame:RegisterUnitEvent("PLAYER_SPECIALIZATION_CHANGED", "player")
     ccEventFrame:RegisterEvent("GROUP_ROSTER_UPDATE")
     ccEventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
     ccEventFrame:SetScript("OnEvent", OnCCEvent)
@@ -2688,6 +2937,13 @@ end
 --  index: a refill re-dresses the cells it needs and hides the rest.
 -------------------------------------------------------------------------------
 local ccPickers = {}
+
+local function CC_GetActionItems()
+    return {
+        { type = "target", name = EllesmereUI.L("Target Unit"), icon = ACTION_ICONS.target },
+        { type = "menu", name = EllesmereUI.L("Context Menu"), icon = ACTION_ICONS.menu },
+    }
+end
 
 -- Picker grid cell i on child, made on first use: a button holding a 32px
 -- icon and a hidden accent hover border (its label comes with its first use).
@@ -2769,6 +3025,14 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
     local PP = EllesmereUI.PanelPP
     local db = ns.db
     if not db then return 0 end
+    -- Options page pool (EllesmereUI_FramePool.lua): everything below builds on
+    -- the page's kept root, so the next render hands the same frames out again
+    -- (in creation order) instead of making new ones. The session-wide picker
+    -- popups and the spell strip hang from UIParent and the panel: plain new frames.
+    local CreateFrame = POOL.CreateFrame
+    -- A handler's own tail after a setter that renders the page again stops once
+    -- its widget was dressed again (that render painted it, maybe as another row's).
+    local PoolGen = POOL.Gen
 
     local cc = GetClickCastDB()
     if not cc then return 0 end
@@ -2784,15 +3048,18 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
     local visibleH = scrollFrame:GetHeight()
     local parentW = scrollFrame:GetWidth()
 
-    -- Drop the old root; every render builds a new one.
-    if ns._ccRoot then ns._ccRoot:Hide(); ns._ccRoot:SetParent(nil) end
+    -- The refreshers this render registers replace the previous render's (it
+    -- runs outside a page pass too: RebuildPage, the deferred renders).
+    EllesmereUI._BeginRootRender("rf.cc")
     if ns._ccGridPopup then ns._ccGridPopup:Hide(); ns._ccGridPopup = nil end
     if ns._ccSpecPopup then ns._ccSpecPopup:Hide(); ns._ccSpecPopup = nil end
     -- QB popup is NOT cleaned up here -- it stays open during rebuilds
     -- The spell strip (parented to the panel) is re-dressed further down.
     if ns._ccSpellStrip then ns._ccSpellStrip:Hide() end
 
-    local root = CreateFrame("Frame", nil, scrollFrame)
+    -- One root for the session (the options page pool): every render dresses
+    -- it again, and its reset is the previous render's teardown.
+    local root = POOL.Kept(ns, "ccRoot", "Frame", scrollFrame)
     root:SetSize(parentW, visibleH)
     root:SetPoint("TOPLEFT", scrollFrame, "TOPLEFT", 0, 0)
     root:SetFrameLevel(scrollFrame:GetFrameLevel() + 1)
@@ -2874,12 +3141,12 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
     local boundSpells, boundMacros, boundItems = {}, {}, {}
     for _, b in ipairs(GetGlobalBindings()) do
         if b.spell then boundSpells[ns.CC_SpellBoundKey(b.spellID, b.spell, b.rankPinned)] = true end
-        if b.macroName then boundMacros[b.macroName] = true end
+        MarkBoundMacro(boundMacros, b)
         if b.itemSlot then boundItems[b.itemSlot] = true end
     end
     for _, b in ipairs(GetSpecBindings()) do
         if b.spell then boundSpells[ns.CC_SpellBoundKey(b.spellID, b.spell, b.rankPinned)] = true end
-        if b.macroName then boundMacros[b.macroName] = true end
+        MarkBoundMacro(boundMacros, b)
         if b.itemSlot then boundItems[b.itemSlot] = true end
     end
     local _, pClass = UnitClass("player")
@@ -2892,7 +3159,7 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
         end
     end
     if hasDispel then
-        for _, sp in ipairs(ClassPresetSpells(DISPEL_SPELLS, pClass)) do
+        for _, sp in ipairs(DispelPresetSpells(pClass)) do
             -- Matches the localized name stored by the spell picker, so
             -- "already bound" dimming works on non-English clients.
             local n = (C_Spell.GetSpellName and C_Spell.GetSpellName(sp.id)) or sp.name
@@ -2927,7 +3194,7 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
         local kbBg = EllesmereUI.SolidTex(kbBtn, "BACKGROUND",
             EllesmereUI.DD_BG_R, EllesmereUI.DD_BG_G, EllesmereUI.DD_BG_B, EllesmereUI.DD_BG_A)
         kbBg:SetAllPoints()
-        kbBtn._border = EllesmereUI.MakeBorder(kbBtn, 1, 1, 1, EllesmereUI.DD_BRD_A, PP)
+        kbBtn._border = EllesmereUI.MakeRoundedBorder(kbBtn, 1, 1, 1, EllesmereUI.DD_BRD_A, kbBg)
         local kbLbl = EllesmereUI.MakeFont(kbBtn, 13, nil, 1, 1, 1)
         kbLbl:SetAlpha(EllesmereUI.DD_TXT_A)
         kbLbl:SetPoint("CENTER")
@@ -2939,13 +3206,26 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
         end
         RefreshLabel()
 
+        local OnWheel  -- set below; on the button only while listening
+
         -- Stops capturing: disables keyboard + wheel so the page scrolls
-        -- normally again.
+        -- normally again. A wheel script takes the wheel by itself (Blizzard's
+        -- own key binding capture turns it on and off this way), so it goes too.
         local function StopListening()
             listening = false
             kbBtn:EnableKeyboard(false)
+            kbBtn:SetScript("OnMouseWheel", nil)
             kbBtn:EnableMouseWheel(false)
             RefreshLabel()
+        end
+
+        -- Runs a key setter; false once it rendered the page again: that
+        -- render dressed this button again (maybe as another row's), painted
+        -- it and dropped the capture (the row's OnHide below).
+        local function SetKey(fn, v)
+            local gen = PoolGen(kbBtn)
+            if fn then fn(v) end
+            return PoolGen(kbBtn) == gen
         end
 
         kbBtn:SetScript("OnClick", function(self, button)
@@ -2954,21 +3234,24 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
                     listening = true
                     kbLbl:SetText(EllesmereUI.L("Press a key, click, or scroll..."))
                     kbBtn:EnableKeyboard(true)
+                    kbBtn:SetScript("OnMouseWheel", OnWheel)
                     kbBtn:EnableMouseWheel(true)
                 elseif button == "RightButton" then
-                    if onKeyClear then onKeyClear() end
-                    RefreshLabel()
+                    if SetKey(onKeyClear) then RefreshLabel() end
                 end
                 return
             end
             -- While listening, any click is a binding (including bare left-click).
             local mods = ns.CC_GetModifierPrefix()
             local normalized = MOUSE_BUTTON_MAP[button] or ("BUTTON" .. (button:match("%d+") or button))
-            if onKeySet then onKeySet(mods .. normalized) end
-            StopListening()
+            if SetKey(onKeySet, mods .. normalized) then StopListening() end
         end)
 
         kbBtn:SetScript("OnKeyDown", function(self, key)
+            -- SetPropagateKeyboardInput is blocked in combat on every frame; the
+            -- page closes as combat starts, so this stands aside like the
+            -- Quickbind cells.
+            if InCombatLockdown() then return end
             if not listening then self:SetPropagateKeyboardInput(true); return end
             if MODIFIER_KEYS[key] then
                 self:SetPropagateKeyboardInput(true); return
@@ -2979,20 +3262,19 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
             end
             local captured = ns.CC_CaptureKey(key)
             if not captured then return end
-            if onKeySet then onKeySet(captured) end
-            StopListening()
+            if SetKey(onKeySet, captured) then StopListening() end
         end)
 
         -- Scroll-wheel binding only via this capture button (never Quickbind);
-        -- wheel is enabled only while listening. MOUSEWHEELUP/DOWN bind through
-        -- the keybind path (SetBindingClick), same as keyboard keys.
-        kbBtn:SetScript("OnMouseWheel", function(self, delta)
+        -- wheel is taken only while listening (OnClick sets this handler,
+        -- StopListening clears it). MOUSEWHEELUP/DOWN bind through the keybind
+        -- path (SetBindingClick), same as keyboard keys.
+        OnWheel = function(self, delta)
             if not listening then return end
             local mods = ns.CC_GetModifierPrefix()
             local wheel = delta > 0 and "MOUSEWHEELUP" or "MOUSEWHEELDOWN"
-            if onKeySet then onKeySet(mods .. wheel) end
-            StopListening()
-        end)
+            if SetKey(onKeySet, mods .. wheel) then StopListening() end
+        end
 
         kbBtn:SetScript("OnEnter", function(self)
             kbBg:SetColorTexture(EllesmereUI.DD_BG_R, EllesmereUI.DD_BG_G, EllesmereUI.DD_BG_B, EllesmereUI.DD_BG_HA)
@@ -3207,7 +3489,7 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
         popBg:SetAllPoints()
         popBg:SetColorTexture(0.067, 0.067, 0.067, 0.95)
         popup:EnableMouse(true)
-        EllesmereUI.MakeBorder(popup, 1, 1, 1, 0.2, PP)
+        EllesmereUI.MakeRoundedBorder(popup, 1, 1, 1, 0.2, popBg)
         ns._ccGridPopup = popup
 
         local scroll = CreateFrame("ScrollFrame", nil, popup)
@@ -3305,12 +3587,14 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
         return popup
     end
 
-    -- Page rebuild (called on selection change, add, delete, toggle).
+    -- Page rebuild (called on selection change, add, delete, toggle): the
+    -- render again, on the same kept root. The root stays shown until the
+    -- render resets it (that reset is the teardown), so the frame under the
+    -- cursor, dressed again in place, gets its OnEnter back from the pool.
     local function RebuildPage()
         -- Hides any open popups (QB stays open -- it's parented to UIParent).
         if ns._ccGridPopup then ns._ccGridPopup:Hide(); ns._ccGridPopup = nil end
         if ns._ccSpecPopup then ns._ccSpecPopup:Hide(); ns._ccSpecPopup = nil end
-        if ns._ccRoot then ns._ccRoot:Hide(); ns._ccRoot:SetParent(nil); ns._ccRoot = nil end
         ns.CC_BuildPage(pageName, parent, yOffset)
     end
 
@@ -3352,7 +3636,7 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
     local globals = GetGlobalBindings()
     for i, gb in ipairs(globals) do
         local isSel = selectedSide == "global" and selectedIndex == i
-        local canDelete = gb.type ~= "target" and gb.type ~= "menu" and gb.type ~= "dispel" and gb.type ~= "external" and gb.type ~= "trinket1" and gb.type ~= "trinket2" and gb.type ~= "dynamicrez"
+        local canDelete = gb.customAction or (gb.type ~= "target" and gb.type ~= "menu" and gb.type ~= "dispel" and gb.type ~= "external" and gb.type ~= "trinket1" and gb.type ~= "trinket2" and gb.type ~= "dynamicrez")
         BuildTile(leftChild, leftY, gb, isSel, "global", i,
             SelectBinding,
             canDelete and function(idx2)
@@ -3369,6 +3653,7 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
     addGlobalBtn:SetFrameLevel(leftChild:GetFrameLevel() + 1)
     local agBg = addGlobalBtn:CreateTexture(nil, "BACKGROUND")
     agBg:SetAllPoints(); agBg:SetColorTexture(accentColor.r, accentColor.g, accentColor.b, 0.8)
+    EllesmereUI.RoundBody(addGlobalBtn, agBg)
     local agLbl = MakeFont(addGlobalBtn, 12, 1, 1, 1, 1)
     agLbl:SetPoint("CENTER"); agLbl:SetText(EllesmereUI.L("Add Global Binding"))
     addGlobalBtn:SetScript("OnEnter", function() agBg:SetColorTexture(accentColor.r, accentColor.g, accentColor.b, 1) end)
@@ -3393,21 +3678,19 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
             local pBg = popup:CreateTexture(nil, "BACKGROUND")
             pBg:SetAllPoints(); pBg:SetColorTexture(0.067, 0.067, 0.067, 0.95)
             popup:EnableMouse(true)
-            EllesmereUI.MakeBorder(popup, 1, 1, 1, 0.2, PP)
+            EllesmereUI.MakeRoundedBorder(popup, 1, 1, 1, 0.2, pBg)
 
-            local macroToggleG = CreateFrame("Button", nil, popup)
-            macroToggleG:SetSize((popupWG - INSETG * 2) / 2 - 2, 26)
-            macroToggleG:SetPoint("TOPLEFT", popup, "TOPLEFT", INSETG, -INSETG)
-            local mtBgG = macroToggleG:CreateTexture(nil, "BACKGROUND"); mtBgG:SetAllPoints()
-            local mtHlG = macroToggleG:CreateTexture(nil, "HIGHLIGHT"); mtHlG:SetAllPoints(); mtHlG:SetColorTexture(1, 1, 1, 0.1)
-            local mtLblG = MakeFont(macroToggleG, 12, 1, 1, 1, 0.9); mtLblG:SetPoint("CENTER"); mtLblG:SetText(EllesmereUI.L("Macros"))
-
-            local itemToggleG = CreateFrame("Button", nil, popup)
-            itemToggleG:SetSize((popupWG - INSETG * 2) / 2 - 2, 26)
-            itemToggleG:SetPoint("TOPRIGHT", popup, "TOPRIGHT", -INSETG, -INSETG)
-            local itBgG = itemToggleG:CreateTexture(nil, "BACKGROUND"); itBgG:SetAllPoints()
-            local itHlG = itemToggleG:CreateTexture(nil, "HIGHLIGHT"); itHlG:SetAllPoints(); itHlG:SetColorTexture(1, 1, 1, 0.1)
-            local itLblG = MakeFont(itemToggleG, 12, 1, 1, 1, 0.9); itLblG:SetPoint("CENTER"); itLblG:SetText(EllesmereUI.L("Items"))
+            -- The shared segment switch; each open sets the mode and the handler
+            -- (its build refreshes once, before ccPickers holds this popup).
+            local tabsG, _, tabsRefreshG = EllesmereUI.BuildSegmentedControl({
+                parent = popup, square = true, height = 26, width = popupWG - INSETG * 2,
+                undo = false,
+                keys = { "macro", "item", "action" },
+                labels = { macro = "Macros", item = "Items", action = "Actions" },
+                getChecked = function(key) local u = ccPickers.global; return u ~= nil and u.mode == key end,
+                onToggle = function(key) ccPickers.global.onTab(key) end,
+            })
+            tabsG:SetPoint("TOPLEFT", popup, "TOPLEFT", INSETG, -INSETG)
 
             local gridScrollG = CreateFrame("ScrollFrame", nil, popup)
             gridScrollG:SetPoint("TOPLEFT", popup, "TOPLEFT", INSETG, -(INSETG + 40))
@@ -3430,13 +3713,11 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
 
             ui = {
                 popup = popup, scroll = gridScrollG, child = gridChildG,
-                macroToggle = macroToggleG, mtBg = mtBgG, mtLbl = mtLblG,
-                itemToggle = itemToggleG, itBg = itBgG, itLbl = itLblG,
+                tabsRefresh = tabsRefreshG,
             }
             ccPickers.global = ui
         end
         local popup, gridScrollG, gridChildG = ui.popup, ui.scroll, ui.child
-        local mtBgG, itBgG = ui.mtBg, ui.itBg
         -- Left edge flush with right edge of left sidebar, centered vertically on the add button
         local btnMidYG = select(2, addGlobalBtn:GetCenter()) or 0
         local sidebarMidYG = select(2, leftOuter:GetCenter()) or 0
@@ -3448,11 +3729,9 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
         popup:ClearAllPoints()
         popup:SetPoint("LEFT", leftOuter, "RIGHT", 0, offsetYG)
         ns._ccGridPopup = popup
-        StyleFont(ui.mtLbl, 12, 1, 1, 1, 0.9)
-        StyleFont(ui.itLbl, 12, 1, 1, 1, 0.9)
         gridScrollG:SetVerticalScroll(0)
 
-        local toggleModeG = "macro"
+        ui.mode = "macro"
 
         -- Reuse the same grid constants as BuildIconGridPopup
         local GCG = 5; local ISZG = 32; local CWG = 48; local CGAPG = 19
@@ -3489,7 +3768,7 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
                     div:SetPoint("TOPRIGHT", gridChildG, "TOPRIGHT", 0, cy + RGAPG / 2)
                     div:Show()
                 end
-                local dimmedG = (itm.macroName and boundMacros[itm.macroName])
+                local dimmedG = (itm.macroName and boundMacros[MacroBoundKey(itm.macroName, itm.macroChar)])
                     or (itm.itemSlot and boundItems[itm.itemSlot])
                 local cell, iconBd, cellLbl = DressPickerCell(gridChildG, i, cx, cy, CWG, rHG[r],
                     itm.icon, dimmedG, rhtG[r] and itm.name and itm.name ~= "" and itm.name or nil,
@@ -3503,36 +3782,41 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
         end
 
         local function UpdateToggleG()
-            if toggleModeG == "macro" then
-                mtBgG:SetColorTexture(accentColor.r, accentColor.g, accentColor.b, 0.25)
-                itBgG:SetColorTexture(1, 1, 1, 0.05)
+            ui.tabsRefresh()
+            gridScrollG:SetVerticalScroll(0)
+            if ui.mode == "macro" then
                 local macros = ns.CC_GetGlobalMacros()
                 local mItems = {}
-                for _, m in ipairs(macros) do mItems[#mItems + 1] = { name = m.name, icon = m.icon, macroName = m.name } end
+                for _, m in ipairs(macros) do
+                    mItems[#mItems + 1] = { name = m.name, icon = m.icon, macroName = m.name, macroChar = false }
+                end
                 PopulateGridG(mItems, function(itm)
                     -- Macros default to BOTH reactions (unlike spells, which
                     -- default friendly-only for the click-cast healing case): a
                     -- macro is general-purpose (e.g. mouseover focus/target), so
                     -- friendly-only would leave it dead on enemies.
-                    ns.CC_AddGlobalBinding({ type = "macro", macroName = itm.macroName, icon = itm.icon,
+                    ns.CC_AddGlobalBinding({ type = "macro", macroName = itm.macroName, macroChar = itm.macroChar, icon = itm.icon,
                         enabled = true, oocOnly = false, hovercast = false, hoverFriendly = true, hoverEnemy = true })
                     ns._ccSelSide = "global"; ns._ccSelIndex = #(GetGlobalBindings()); RebuildPage()
                 end)
-            else
-                mtBgG:SetColorTexture(1, 1, 1, 0.05)
-                itBgG:SetColorTexture(accentColor.r, accentColor.g, accentColor.b, 0.25)
+            elseif ui.mode == "item" then
                 local eqItems = ns.CC_GetEquippedItems()
                 PopulateGridG(eqItems, function(itm)
                     ns.CC_AddGlobalBinding({ type = "item", itemSlot = itm.itemSlot, itemName = itm.name, icon = itm.icon,
                         enabled = true, oocOnly = false, hovercast = false, hoverFriendly = true, hoverEnemy = true })
                     ns._ccSelSide = "global"; ns._ccSelIndex = #(GetGlobalBindings()); RebuildPage()
                 end)
+            else -- "action"
+                PopulateGridG(CC_GetActionItems(), function(itm)
+                    ns.CC_AddGlobalBinding({ type = itm.type, customAction = true,
+                        enabled = true, oocOnly = false, hovercast = false })
+                    ns._ccSelSide = "global"; ns._ccSelIndex = #(GetGlobalBindings()); RebuildPage()
+                end)
             end
         end
         UpdateToggleG()
 
-        ui.macroToggle:SetScript("OnClick", function() toggleModeG = "macro"; UpdateToggleG() end)
-        ui.itemToggle:SetScript("OnClick", function() toggleModeG = "item"; UpdateToggleG() end)
+        ui.onTab = function(key) ui.mode = key; UpdateToggleG() end
 
         popup:SetScript("OnShow", function(p)
             p:SetScript("OnUpdate", function(m)
@@ -3559,6 +3843,7 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
     stickyGlobalBtn:SetFrameLevel(leftOuter:GetFrameLevel() + 5)
     local sgBg = stickyGlobalBtn:CreateTexture(nil, "BACKGROUND")
     sgBg:SetAllPoints(); sgBg:SetColorTexture(accentColor.r, accentColor.g, accentColor.b, 0.8)
+    EllesmereUI.RoundBody(stickyGlobalBtn, sgBg)
     local sgLbl = MakeFont(stickyGlobalBtn, 12, 1, 1, 1, 1)
     sgLbl:SetPoint("CENTER"); sgLbl:SetText(EllesmereUI.L("Add Global Binding"))
     stickyGlobalBtn:SetScript("OnEnter", function() sgBg:SetColorTexture(accentColor.r, accentColor.g, accentColor.b, 1) end)
@@ -3638,6 +3923,7 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
     addSpecBtn:SetFrameLevel(rightChild:GetFrameLevel() + 1)
     local asBg = addSpecBtn:CreateTexture(nil, "BACKGROUND")
     asBg:SetAllPoints(); asBg:SetColorTexture(accentColor.r, accentColor.g, accentColor.b, 0.8)
+    EllesmereUI.RoundBody(addSpecBtn, asBg)
     local asLbl = MakeFont(addSpecBtn, 11, 1, 1, 1, 1)
     asLbl:SetPoint("CENTER"); asLbl:SetText(EllesmereUI.L("Add New"))
     addSpecBtn:SetScript("OnEnter", function() asBg:SetColorTexture(accentColor.r, accentColor.g, accentColor.b, 1) end)
@@ -3649,6 +3935,7 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
     qbBtn:SetFrameLevel(rightChild:GetFrameLevel() + 1)
     local qbBg = qbBtn:CreateTexture(nil, "BACKGROUND")
     qbBg:SetAllPoints(); qbBg:SetColorTexture(0.25, 0.25, 0.25, 0.6)
+    EllesmereUI.RoundBody(qbBtn, qbBg)
     local qbLbl = MakeFont(qbBtn, 11, 1, 1, 1, 0.5)
     qbLbl:SetPoint("CENTER"); qbLbl:SetText(EllesmereUI.L("Quickbind"))
     qbBtn:SetScript("OnEnter", function() qbBg:SetColorTexture(0.35, 0.35, 0.35, 0.8); qbLbl:SetAlpha(0.9) end)
@@ -3690,36 +3977,24 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
 
             local pBg = popup:CreateTexture(nil, "BACKGROUND")
             pBg:SetAllPoints(); pBg:SetColorTexture(0.067, 0.067, 0.067, 0.95)
-            EllesmereUI.MakeBorder(popup, 1, 1, 1, 0.2, PP)
+            EllesmereUI.MakeRoundedBorder(popup, 1, 1, 1, 0.2, pBg)
 
             local titleLbl = MakeFont(popup, 13, 1, 1, 1, 0.9)
             titleLbl:SetPoint("TOP", popup, "TOP", 0, -QB_INSET)
             titleLbl:SetText(EllesmereUI.L("Quickbind: hover a spell, press a key"))
 
-            local toggleInnerQB = popupWQB - QB_INSET * 2
-            local toggleBtnWQB = floor(toggleInnerQB / 3) - 2
             local toggleTopQB = -(QB_INSET + 22)
 
-            local spellTglQB = CreateFrame("Button", nil, popup)
-            spellTglQB:SetSize(toggleBtnWQB, 26)
-            spellTglQB:SetPoint("TOPLEFT", popup, "TOPLEFT", QB_INSET, toggleTopQB)
-            local stBgQB = spellTglQB:CreateTexture(nil, "BACKGROUND"); stBgQB:SetAllPoints()
-            local stHlQB = spellTglQB:CreateTexture(nil, "HIGHLIGHT"); stHlQB:SetAllPoints(); stHlQB:SetColorTexture(1, 1, 1, 0.1)
-            local stLblQB = MakeFont(spellTglQB, 12, 1, 1, 1, 0.9); stLblQB:SetPoint("CENTER"); stLblQB:SetText(EllesmereUI.L("Spells"))
-
-            local macroTglQB = CreateFrame("Button", nil, popup)
-            macroTglQB:SetSize(toggleBtnWQB, 26)
-            macroTglQB:SetPoint("LEFT", spellTglQB, "RIGHT", 3, 0)
-            local mtBgQB = macroTglQB:CreateTexture(nil, "BACKGROUND"); mtBgQB:SetAllPoints()
-            local mtHlQB = macroTglQB:CreateTexture(nil, "HIGHLIGHT"); mtHlQB:SetAllPoints(); mtHlQB:SetColorTexture(1, 1, 1, 0.1)
-            local mtLblQB = MakeFont(macroTglQB, 12, 1, 1, 1, 0.9); mtLblQB:SetPoint("CENTER"); mtLblQB:SetText(EllesmereUI.L("Macros"))
-
-            local itemTglQB = CreateFrame("Button", nil, popup)
-            itemTglQB:SetSize(toggleBtnWQB, 26)
-            itemTglQB:SetPoint("LEFT", macroTglQB, "RIGHT", 3, 0)
-            local itBgQB = itemTglQB:CreateTexture(nil, "BACKGROUND"); itBgQB:SetAllPoints()
-            local itHlQB = itemTglQB:CreateTexture(nil, "HIGHLIGHT"); itHlQB:SetAllPoints(); itHlQB:SetColorTexture(1, 1, 1, 0.1)
-            local itLblQB = MakeFont(itemTglQB, 12, 1, 1, 1, 0.9); itLblQB:SetPoint("CENTER"); itLblQB:SetText(EllesmereUI.L("Items"))
+            -- The shared segment switch; each open sets the mode and the handler.
+            local tabsQB, _, tabsRefreshQB = EllesmereUI.BuildSegmentedControl({
+                parent = popup, square = true, height = 26, width = popupWQB - QB_INSET * 2,
+                undo = false,
+                keys = { "spell", "macro", "item" },
+                labels = { spell = "Spells", macro = "Macros", item = "Items" },
+                getChecked = function(key) local u = ccPickers.qb; return u ~= nil and u.mode == key end,
+                onToggle = function(key) ccPickers.qb.onTab(key) end,
+            })
+            tabsQB:SetPoint("TOPLEFT", popup, "TOPLEFT", QB_INSET, toggleTopQB)
 
             local gridScrollQB = CreateFrame("ScrollFrame", nil, popup)
             gridScrollQB:SetPoint("TOPLEFT", popup, "TOPLEFT", QB_INSET, toggleTopQB - 36)
@@ -3741,6 +4016,7 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
             doneBtn:SetFrameLevel(popup:GetFrameLevel() + 3)
             local doneBg = doneBtn:CreateTexture(nil, "BACKGROUND")
             doneBg:SetAllPoints(); doneBg:SetColorTexture(0.25, 0.25, 0.25, 0.6)
+            EllesmereUI.RoundBody(doneBtn, doneBg)
             local doneLbl = MakeFont(doneBtn, 11, 1, 1, 1, 0.5)
             doneLbl:SetPoint("CENTER"); doneLbl:SetText(EllesmereUI.L("Done"))
             doneBtn:SetScript("OnEnter", function() doneBg:SetColorTexture(0.35, 0.35, 0.35, 0.8); doneLbl:SetAlpha(0.9) end)
@@ -3750,29 +4026,28 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
             dimmer:SetScript("OnMouseDown", function(self, button)
                 if not popup:IsMouseOver() then dimmer:Hide() end
             end)
+            -- Closes as combat starts, with the settings window: its cells take
+            -- the keyboard on hover, which combat forbids. Listens only while open
+            -- (the OnHide below unregisters).
+            dimmer:SetScript("OnShow", function(self) self:RegisterEvent("PLAYER_REGEN_DISABLED") end)
+            dimmer:SetScript("OnEvent", function(self) self:Hide() end)
 
             ui = {
                 dimmer = dimmer, title = titleLbl, scroll = gridScrollQB, child = gridChildQB,
-                spellTgl = spellTglQB, stBg = stBgQB, stLbl = stLblQB,
-                macroTgl = macroTglQB, mtBg = mtBgQB, mtLbl = mtLblQB,
-                itemTgl = itemTglQB, itBg = itBgQB, itLbl = itLblQB,
+                tabsRefresh = tabsRefreshQB,
                 doneBg = doneBg, doneLbl = doneLbl,
             }
             ccPickers.qb = ui
         end
         local dimmer, gridScrollQB, gridChildQB = ui.dimmer, ui.scroll, ui.child
-        local stBgQB, mtBgQB, itBgQB = ui.stBg, ui.mtBg, ui.itBg
         ns._ccQBPopup = dimmer
         StyleFont(ui.title, 13, 1, 1, 1, 0.9)
-        StyleFont(ui.stLbl, 12, 1, 1, 1, 0.9)
-        StyleFont(ui.mtLbl, 12, 1, 1, 1, 0.9)
-        StyleFont(ui.itLbl, 12, 1, 1, 1, 0.9)
         StyleFont(ui.doneLbl, 11, 1, 1, 1, 0.5)
         ui.doneLbl:SetAlpha(1)
         ui.doneBg:SetColorTexture(0.25, 0.25, 0.25, 0.6)
         gridScrollQB:SetVerticalScroll(0)
 
-        local toggleModeQB = "spell"
+        ui.mode = "spell"
 
         -- Hovered item reference (set by cell OnEnter/OnLeave)
         local hoveredItem = nil
@@ -3811,7 +4086,7 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
                     div:Show()
                 end
                 local dimmed3 = (item.id and ns.CC_IsSpellBound(boundSpells, item.id, item.name, item.lowRank))
-                    or (item.macroName and boundMacros[item.macroName])
+                    or (item.macroName and boundMacros[MacroBoundKey(item.macroName, item.macroChar)])
                     or (item.itemSlot and boundItems[item.itemSlot])
                 -- A WoW Forever lower rank labels itself by its rank.
                 local cell, iconBd, cellLbl3 = DressPickerCell(gridChildQB, i, cx, cy, QB_CELL, rH3[r],
@@ -3824,18 +4099,19 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
                     iconBd:Show()
                     if cellLbl3 then cellLbl3:SetAlpha(1) end
                     hoveredItem = item
-                    cell:EnableKeyboard(true)
+                    if not InCombatLockdown() then cell:EnableKeyboard(true) end
                     ns.CC_RankTip(cell, item)
                 end)
                 cell:SetScript("OnLeave", function()
                     iconBd:Hide()
                     if cellLbl3 then cellLbl3:SetAlpha(dimmed3 and 0.3 or 0.7) end
                     hoveredItem = nil
-                    cell:EnableKeyboard(false)
+                    if not InCombatLockdown() then cell:EnableKeyboard(false) end
                     if item.lowRank or item.ranked then EllesmereUI.HideWidgetTooltip() end
                 end)
                 -- Key press while hovering: bind this item to that key
                 cell:SetScript("OnKeyDown", function(self, key)
+                    if InCombatLockdown() then return end
                     if MODIFIER_KEYS[key] then self:SetPropagateKeyboardInput(true); return end
                     if key == "ESCAPE" then self:SetPropagateKeyboardInput(false); dimmer:Hide(); return end
                     self:SetPropagateKeyboardInput(false)
@@ -3848,6 +4124,7 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
                             hoverFriendly = true, hoverEnemy = true, rankPinned = hoveredItem.lowRank }
                     elseif hoveredItem.macroName then
                         binding = { type = "macro", macroName = hoveredItem.macroName,
+                            macroChar = hoveredItem.macroChar,
                             icon = hoveredItem.icon, key = captured, enabled = true,
                             hoverFriendly = true, hoverEnemy = true }
                     elseif hoveredItem.itemSlot then
@@ -3857,7 +4134,7 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
                     end
                     if binding then
                         ns.CC_AddSpecBinding(binding)
-                        if hoveredItem.macroName then boundMacros[hoveredItem.macroName] = true
+                        if hoveredItem.macroName then boundMacros[MacroBoundKey(hoveredItem.macroName, hoveredItem.macroChar)] = true
                         elseif hoveredItem.itemSlot then boundItems[hoveredItem.itemSlot] = true
                         else boundSpells[ns.CC_SpellBoundKey(hoveredItem.id, hoveredItem.name or "",
                             hoveredItem.lowRank)] = true end
@@ -3878,6 +4155,7 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
                             hoverFriendly = true, hoverEnemy = true, rankPinned = hoveredItem.lowRank }
                     elseif hoveredItem.macroName then
                         binding = { type = "macro", macroName = hoveredItem.macroName,
+                            macroChar = hoveredItem.macroChar,
                             icon = hoveredItem.icon, key = captured, enabled = true,
                             hoverFriendly = true, hoverEnemy = true }
                     elseif hoveredItem.itemSlot then
@@ -3887,7 +4165,7 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
                     end
                     if binding then
                         ns.CC_AddSpecBinding(binding)
-                        if hoveredItem.macroName then boundMacros[hoveredItem.macroName] = true
+                        if hoveredItem.macroName then boundMacros[MacroBoundKey(hoveredItem.macroName, hoveredItem.macroChar)] = true
                         elseif hoveredItem.itemSlot then boundItems[hoveredItem.itemSlot] = true
                         else boundSpells[ns.CC_SpellBoundKey(hoveredItem.id, hoveredItem.name or "",
                             hoveredItem.lowRank)] = true end
@@ -3901,19 +4179,16 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
         end
 
         function UpdateToggleQB()
-            local selA = { accentColor.r, accentColor.g, accentColor.b, 0.25 }
-            local offA = { 1, 1, 1, 0.05 }
-            stBgQB:SetColorTexture(toggleModeQB == "spell" and selA[1] or offA[1], toggleModeQB == "spell" and selA[2] or offA[2], toggleModeQB == "spell" and selA[3] or offA[3], toggleModeQB == "spell" and selA[4] or offA[4])
-            mtBgQB:SetColorTexture(toggleModeQB == "macro" and selA[1] or offA[1], toggleModeQB == "macro" and selA[2] or offA[2], toggleModeQB == "macro" and selA[3] or offA[3], toggleModeQB == "macro" and selA[4] or offA[4])
-            itBgQB:SetColorTexture(toggleModeQB == "item" and selA[1] or offA[1], toggleModeQB == "item" and selA[2] or offA[2], toggleModeQB == "item" and selA[3] or offA[3], toggleModeQB == "item" and selA[4] or offA[4])
-            if toggleModeQB == "spell" then
+            ui.tabsRefresh()
+            if ui.mode == "spell" then
                 PopulateGridQB(ns.CC_GetClassSpells())
-            elseif toggleModeQB == "macro" then
+            elseif ui.mode == "macro" then
                 local macros = ns.CC_GetAllMacros()
                 local mItems = {}
                 for _, m in ipairs(macros) do
                     local prefix = m.isGlobal and "" or "(C) "
-                    mItems[#mItems + 1] = { name = prefix .. m.name, icon = m.icon, macroName = m.name }
+                    mItems[#mItems + 1] = { name = prefix .. m.name, icon = m.icon, macroName = m.name,
+                        macroChar = not m.isGlobal }
                 end
                 PopulateGridQB(mItems)
             else
@@ -3922,13 +4197,17 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
         end
         UpdateToggleQB()
 
-        ui.spellTgl:SetScript("OnClick", function() toggleModeQB = "spell"; UpdateToggleQB() end)
-        ui.macroTgl:SetScript("OnClick", function() toggleModeQB = "macro"; UpdateToggleQB() end)
-        ui.itemTgl:SetScript("OnClick", function() toggleModeQB = "item"; UpdateToggleQB() end)
+        ui.onTab = function(key) ui.mode = key; UpdateToggleQB() end
 
-        dimmer:SetScript("OnHide", function()
+        dimmer:SetScript("OnHide", function(self)
+            self:UnregisterEvent("PLAYER_REGEN_DISABLED")
             if ns._ccQBPopup == dimmer then ns._ccQBPopup = nil end
-            RebuildPage()
+            -- A close in combat rebuilds the page once combat ends.
+            if InCombatLockdown() then
+                ns.CombatQueue.Defer("CC_QuickbindPage", RebuildPage)
+            else
+                RebuildPage()
+            end
         end)
 
         dimmer:Show()
@@ -3955,31 +4234,18 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
             local pBg = popup:CreateTexture(nil, "BACKGROUND")
             pBg:SetAllPoints(); pBg:SetColorTexture(0.067, 0.067, 0.067, 0.95)
             popup:EnableMouse(true)
-            EllesmereUI.MakeBorder(popup, 1, 1, 1, 0.2, PP)
+            EllesmereUI.MakeRoundedBorder(popup, 1, 1, 1, 0.2, pBg)
 
-            local toggleInner = popupW - INSET2 * 2
-            local toggleBtnW = floor(toggleInner / 3) - 2
-
-            local spellToggle = CreateFrame("Button", nil, popup)
-            spellToggle:SetSize(toggleBtnW, 26)
-            spellToggle:SetPoint("TOPLEFT", popup, "TOPLEFT", INSET2, -INSET2)
-            local stBg = spellToggle:CreateTexture(nil, "BACKGROUND"); stBg:SetAllPoints()
-            local stHl = spellToggle:CreateTexture(nil, "HIGHLIGHT"); stHl:SetAllPoints(); stHl:SetColorTexture(1, 1, 1, 0.1)
-            local stLbl = MakeFont(spellToggle, 12, 1, 1, 1, 0.9); stLbl:SetPoint("CENTER"); stLbl:SetText(EllesmereUI.L("Spells"))
-
-            local macroToggle = CreateFrame("Button", nil, popup)
-            macroToggle:SetSize(toggleBtnW, 26)
-            macroToggle:SetPoint("LEFT", spellToggle, "RIGHT", 3, 0)
-            local mtBg = macroToggle:CreateTexture(nil, "BACKGROUND"); mtBg:SetAllPoints()
-            local mtHl = macroToggle:CreateTexture(nil, "HIGHLIGHT"); mtHl:SetAllPoints(); mtHl:SetColorTexture(1, 1, 1, 0.1)
-            local mtLbl = MakeFont(macroToggle, 12, 1, 1, 1, 0.9); mtLbl:SetPoint("CENTER"); mtLbl:SetText(EllesmereUI.L("Macros"))
-
-            local itemToggle = CreateFrame("Button", nil, popup)
-            itemToggle:SetSize(toggleBtnW, 26)
-            itemToggle:SetPoint("LEFT", macroToggle, "RIGHT", 3, 0)
-            local itBg = itemToggle:CreateTexture(nil, "BACKGROUND"); itBg:SetAllPoints()
-            local itHl = itemToggle:CreateTexture(nil, "HIGHLIGHT"); itHl:SetAllPoints(); itHl:SetColorTexture(1, 1, 1, 0.1)
-            local itLbl = MakeFont(itemToggle, 12, 1, 1, 1, 0.9); itLbl:SetPoint("CENTER"); itLbl:SetText(EllesmereUI.L("Items"))
+            -- The shared segment switch; each open sets the mode and the handler.
+            local tabs, _, tabsRefresh = EllesmereUI.BuildSegmentedControl({
+                parent = popup, square = true, height = 26, width = popupW - INSET2 * 2,
+                undo = false,
+                keys = { "spell", "macro", "item", "action" },
+                labels = { spell = "Spells", macro = "Macros", item = "Items", action = "Actions" },
+                getChecked = function(key) local u = ccPickers.spec; return u ~= nil and u.mode == key end,
+                onToggle = function(key) ccPickers.spec.onTab(key) end,
+            })
+            tabs:SetPoint("TOPLEFT", popup, "TOPLEFT", INSET2, -INSET2)
 
             -- Grid scroll area (inset on all sides, below toggle row)
             local gridScroll = CreateFrame("ScrollFrame", nil, popup)
@@ -4004,14 +4270,11 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
 
             ui = {
                 popup = popup, scroll = gridScroll, child = gridChild,
-                spellToggle = spellToggle, stBg = stBg, stLbl = stLbl,
-                macroToggle = macroToggle, mtBg = mtBg, mtLbl = mtLbl,
-                itemToggle = itemToggle, itBg = itBg, itLbl = itLbl,
+                tabsRefresh = tabsRefresh,
             }
             ccPickers.spec = ui
         end
         local popup, gridScroll, gridChild = ui.popup, ui.scroll, ui.child
-        local stBg, mtBg, itBg = ui.stBg, ui.mtBg, ui.itBg
         -- Right edge flush with left edge of right sidebar, centered vertically on the add button
         local btnMidY = select(2, addSpecBtn:GetCenter()) or 0
         local sidebarMidY = select(2, rightOuter:GetCenter()) or 0
@@ -4024,12 +4287,9 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
         popup:SetPoint("RIGHT", rightOuter, "LEFT", 0, offsetY)
 
         ns._ccSpecPopup = popup
-        StyleFont(ui.stLbl, 12, 1, 1, 1, 0.9)
-        StyleFont(ui.mtLbl, 12, 1, 1, 1, 0.9)
-        StyleFont(ui.itLbl, 12, 1, 1, 1, 0.9)
         gridScroll:SetVerticalScroll(0)
 
-        local toggleMode = "spell"
+        ui.mode = "spell"
 
         local GC2 = 5
         local ISZ2 = 32
@@ -4079,7 +4339,7 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
                 end
 
                 local dimmed = (item.id and ns.CC_IsSpellBound(boundSpells, item.id, item.name, item.lowRank))
-                    or (item.macroName and boundMacros[item.macroName])
+                    or (item.macroName and boundMacros[MacroBoundKey(item.macroName, item.macroChar)])
                     or (item.itemSlot and boundItems[item.itemSlot])
                 -- A WoW Forever lower rank labels itself by its rank.
                 local cell, iconBdr2, cellLbl2 = DressPickerCell(gridChild, i, cx, cy, CW2, rH2[r],
@@ -4104,13 +4364,10 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
         end
 
         local function UpdateToggle()
-            local selA = accentColor.r and { accentColor.r, accentColor.g, accentColor.b, 0.25 } or { 0.05, 0.82, 0.62, 0.25 }
-            local offA = { 1, 1, 1, 0.05 }
-            stBg:SetColorTexture(toggleMode == "spell" and selA[1] or offA[1], toggleMode == "spell" and selA[2] or offA[2], toggleMode == "spell" and selA[3] or offA[3], toggleMode == "spell" and selA[4] or offA[4])
-            mtBg:SetColorTexture(toggleMode == "macro" and selA[1] or offA[1], toggleMode == "macro" and selA[2] or offA[2], toggleMode == "macro" and selA[3] or offA[3], toggleMode == "macro" and selA[4] or offA[4])
-            itBg:SetColorTexture(toggleMode == "item" and selA[1] or offA[1], toggleMode == "item" and selA[2] or offA[2], toggleMode == "item" and selA[3] or offA[3], toggleMode == "item" and selA[4] or offA[4])
+            ui.tabsRefresh()
+            gridScroll:SetVerticalScroll(0)
 
-            if toggleMode == "spell" then
+            if ui.mode == "spell" then
                 local spells = ns.CC_GetClassSpells()
                 PopulateGrid(spells, function(item)
                     ns.CC_AddSpecBinding({
@@ -4122,23 +4379,24 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
                     })
                     ns._ccSelSide = "spec"; ns._ccSelIndex = #(GetSpecBindings()); RebuildPage()
                 end)
-            elseif toggleMode == "macro" then
+            elseif ui.mode == "macro" then
                 local macros = ns.CC_GetAllMacros()
                 local mItems = {}
                 for _, m in ipairs(macros) do
                     local prefix = m.isGlobal and "" or "(C) "
-                    mItems[#mItems + 1] = { name = prefix .. m.name, icon = m.icon, macroName = m.name }
+                    mItems[#mItems + 1] = { name = prefix .. m.name, icon = m.icon, macroName = m.name,
+                        macroChar = not m.isGlobal }
                 end
                 PopulateGrid(mItems, function(item)
                     ns.CC_AddSpecBinding({
-                        type = "macro", macroName = item.macroName, icon = item.icon,
+                        type = "macro", macroName = item.macroName, macroChar = item.macroChar, icon = item.icon,
                         enabled = true, oocOnly = false, hovercast = false,
                         -- Both reactions: see the global macro add above.
                         hoverFriendly = true, hoverEnemy = true,
                     })
                     ns._ccSelSide = "spec"; ns._ccSelIndex = #(GetSpecBindings()); RebuildPage()
                 end)
-            else -- "item"
+            elseif ui.mode == "item" then
                 local eqItems = ns.CC_GetEquippedItems()
                 PopulateGrid(eqItems, function(item)
                     ns.CC_AddSpecBinding({
@@ -4148,13 +4406,18 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
                     })
                     ns._ccSelSide = "spec"; ns._ccSelIndex = #(GetSpecBindings()); RebuildPage()
                 end)
+            else -- "action"
+                PopulateGrid(CC_GetActionItems(), function(item)
+                    ns.CC_AddSpecBinding({
+                        type = item.type, enabled = true, oocOnly = false, hovercast = false,
+                    })
+                    ns._ccSelSide = "spec"; ns._ccSelIndex = #(GetSpecBindings()); RebuildPage()
+                end)
             end
         end
         UpdateToggle()
 
-        ui.spellToggle:SetScript("OnClick", function() toggleMode = "spell"; UpdateToggle() end)
-        ui.macroToggle:SetScript("OnClick", function() toggleMode = "macro"; UpdateToggle() end)
-        ui.itemToggle:SetScript("OnClick", function() toggleMode = "item"; UpdateToggle() end)
+        ui.onTab = function(key) ui.mode = key; UpdateToggle() end
 
         -- Auto-close on click outside (dropdown pattern: poll IsMouseButtonDown)
         popup:SetScript("OnShow", function(p)
@@ -4187,6 +4450,7 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
     stickySpecBtn:SetFrameLevel(rightOuter:GetFrameLevel() + 5)
     local ssBg = stickySpecBtn:CreateTexture(nil, "BACKGROUND")
     ssBg:SetAllPoints(); ssBg:SetColorTexture(accentColor.r, accentColor.g, accentColor.b, 0.8)
+    EllesmereUI.RoundBody(stickySpecBtn, ssBg)
     local ssLbl = MakeFont(stickySpecBtn, 11, 1, 1, 1, 1)
     ssLbl:SetPoint("CENTER"); ssLbl:SetText(EllesmereUI.L("Add New"))
     stickySpecBtn:SetScript("OnEnter", function() ssBg:SetColorTexture(accentColor.r, accentColor.g, accentColor.b, 1) end)
@@ -4202,6 +4466,7 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
     stickyQBBtn:SetFrameLevel(rightOuter:GetFrameLevel() + 5)
     local sqBg = stickyQBBtn:CreateTexture(nil, "BACKGROUND")
     sqBg:SetAllPoints(); sqBg:SetColorTexture(0.25, 0.25, 0.25, 0.6)
+    EllesmereUI.RoundBody(stickyQBBtn, sqBg)
     local sqLbl = MakeFont(stickyQBBtn, 11, 1, 1, 1, 0.5)
     sqLbl:SetPoint("CENTER"); sqLbl:SetText(EllesmereUI.L("Quickbind"))
     stickyQBBtn:SetScript("OnEnter", function() sqBg:SetColorTexture(0.35, 0.35, 0.35, 0.8); sqLbl:SetAlpha(0.9) end)
@@ -4271,24 +4536,35 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
         pill:SetSize(toggleW, toggleH)
         PP.Point(pill, "RIGHT", row, "RIGHT", -SIDE_PAD, 0)
         pill:SetFrameLevel(row:GetFrameLevel() + 2)
-        local pillBg = pill:CreateTexture(nil, "BACKGROUND"); pillBg:SetAllPoints()
-        local knob = pill:CreateTexture(nil, "OVERLAY")
-        knob:SetSize(toggleH - 4, toggleH - 4)
+        -- Pill and knob on a pixel layer, as the settings toggle draws them.
+        local L = EllesmereUI.MakePixelLayer(pill, EllesmereUI.TogglePillFit)
+        local pillBg = L._frame:CreateTexture(nil, "BACKGROUND"); pillBg:SetAllPoints(L._frame)
+        local knob = L._frame:CreateTexture(nil, "OVERLAY")
+        L.track, L.knob, L.pad = pillBg, knob, 2
         local function Refresh()
-            if getValue() then
-                pillBg:SetColorTexture(accentColor.r, accentColor.g, accentColor.b, 1)
-                knob:SetColorTexture(1, 1, 1, 1)
-                knob:ClearAllPoints(); knob:SetPoint("RIGHT", pill, "RIGHT", -2, 0)
+            local on = getValue()
+            if on then
+                pillBg:SetVertexColor(accentColor.r, accentColor.g, accentColor.b, 1)
+                knob:SetVertexColor(1, 1, 1, 1)
             else
-                pillBg:SetColorTexture(0.25, 0.25, 0.25, 1)
-                knob:SetColorTexture(0.5, 0.5, 0.5, 1)
-                knob:ClearAllPoints(); knob:SetPoint("LEFT", pill, "LEFT", 2, 0)
+                pillBg:SetVertexColor(0.25, 0.25, 0.25, 1)
+                knob:SetVertexColor(0.5, 0.5, 0.5, 1)
+            end
+            local pad = L.padPx
+            if pad then
+                knob:ClearAllPoints()
+                knob:SetPoint("TOPLEFT", L._frame, "TOPLEFT", on and (L.wp - pad - L.d) or pad, -pad)
             end
         end
+        L.apply = Refresh
+        L:Fit()
         Refresh()
         pill:SetScript("OnClick", function()
+            local gen = PoolGen(pill)
             setValue(not getValue())
-            Refresh()
+            -- A setter that renders the page again dressed this pill again
+            -- (maybe as another row's): that render painted it.
+            if PoolGen(pill) == gen then Refresh() end
         end)
         return pill, Refresh
     end
@@ -4373,10 +4649,10 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
     do
         local row = MakeRow(centerY)
         RowLabel(row, "Mouseover Frames")
-        local mfValues = { all = "All Unit Frames", rf = "EUI Raid Frames" }
+        local mfValues = { all = "All Unit Frames", rf = "EUI Raid & Party Frames" }
         local mfOrder = { "all", "rf" }
         local ddCtrl = EllesmereUI.BuildDropdownControl(
-            row, 160, row:GetFrameLevel() + 2,
+            row, 190, row:GetFrameLevel() + 2,
             mfValues, mfOrder,
             function() return cc.allFrames and "all" or "rf" end,
             function(v) ns.CC_SetAllFrames(v == "all") end)
@@ -4552,7 +4828,7 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
                     if n == #CC_CTX_ORDER then selectedBinding.groupCtx = nil end
                     ns.CC_ApplyBindings()
                 end,
-                nil, #CC_CTX_ORDER)
+                nil, #CC_CTX_ORDER, nil, nil, nil, { undoDeep = function() return selectedBinding end, undoAfter = function() if ns.CC_ApplyBindings then ns.CC_ApplyBindings() end end })
             PP.Point(cbDD, "RIGHT", row, "RIGHT", -SIDE_PAD, 0)
             centerY = centerY - ROW_H
         end
@@ -4661,6 +4937,9 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
         local stripOuter = ns._ccSpellStrip
         if not stripOuter then
             stripOuter = CreateFrame("Frame", nil, host)
+            -- Held across renders: never handed out again by the options page
+            -- pool should it be made on a pool host (a no-op on the panel).
+            POOL.Keep(stripOuter)
             stripOuter:SetFrameLevel(host:GetFrameLevel() + 10)
             local stripBg = stripOuter:CreateTexture(nil, "BACKGROUND")
             stripBg:SetAllPoints(); stripBg:SetColorTexture(0, 0, 0, 0.6)
@@ -4828,5 +5107,6 @@ function ns.CC_BuildPage(pageName, parent, yOffset)
         blocker:SetScript("OnMouseWheel", function() end)
     end
 
+    EllesmereUI._EndRootRender("rf.cc")
     return 0  -- bypass framework scroll (custom root)
 end

@@ -31,7 +31,7 @@ local _skinned = setmetatable({}, { __mode = "k" })
 -- stand down and only the behaviour (visibility, click sinks, click-anywhere
 -- headers, QoL) runs. Both stock styles draw the tracker the same way
 -- (Blizzard's header bars included); CLASSIC only keeps its gold header
--- colour for any remaining GetHeaderRGB reader.
+-- color for any remaining GetHeaderRGB reader.
 local STOCK, CLASSIC = false, false
 
 -- Blizzard's native quest POI icons instead of our classified icons: the
@@ -95,6 +95,7 @@ local function GetHeaderSize() return EQT.Cfg("headerFontSize")    or 13 end
 local _hookedTrackers    = setmetatable({}, { __mode = "k" })
 local _hookedBlocks      = setmetatable({}, { __mode = "k" })
 local _blockIcons        = setmetatable({}, { __mode = "k" })  -- block -> our icon texture
+EQT.BlockIcons = _blockIcons  -- read only by Click to Edit Anything (the quest icon parts)
 
 -- External weak-keyed flag tables. Every "am I in a state?" bool / number
 -- we used to write directly onto Blizzard-owned frames (block, tracker,
@@ -146,6 +147,16 @@ local function GetLineRGB()
     if c.lineShowClassColor then return GetClassColorRGB() end
     if c.lineUseAccent ~= false then return GetAccent() end
     return c.lineR or 1.0, c.lineG or 1.0, c.lineB or 1.0
+end
+
+-- The header line's opacity (Header Line's cog: lineAlpha 0..100, unset =
+-- 100), 0..1. Blizzard's tracker draws its top line and its section
+-- dividers with it, the custom tracker its header line.
+local function GetLineAlpha()
+    local a = tonumber(EQT.DB().lineAlpha)
+    if not a then return 1 end
+    if a < 0 then a = 0 elseif a > 100 then a = 100 end
+    return a / 100
 end
 
 local function GetFont()
@@ -244,6 +255,7 @@ end
 -- (Quests, Professions, etc). Follows the canonical border pattern: DisablePixelSnap +
 -- SetHeight via PP.perfect / effectiveScale.
 local _headerDividers = setmetatable({}, { __mode = "k" })
+EQT.HeaderDividers = _headerDividers  -- read only by Click to Edit Anything (the divider parts)
 local function EnsureAccentDivider(header)
     if STOCK or not header or not header.CreateTexture then return nil end
     local otf = _G.ObjectiveTrackerFrame
@@ -316,7 +328,7 @@ local function EnsureAccentDivider(header)
     local onePixel = (es and es > 0) and (perfect / es) or (PP_SEC and PP_SEC.mult) or 1
     tex:SetHeight(onePixel)
     local r, g, b = GetLineRGB()
-    tex:SetColorTexture(r, g, b, 1)
+    tex:SetColorTexture(r, g, b, GetLineAlpha())
     tex:Show()
     return tex
 end
@@ -437,6 +449,13 @@ local function SkinHeader(header, knownCollapsed)
                 if rg:GetObjectType() == "Texture" then tint(rg) end
             end
         end
+        -- WoW Forever's filter toggle beside it (nil on retail).
+        local toggle = EQT.FilterToggle
+        if toggle and toggle:GetParent() == header then
+            tint(toggle:GetNormalTexture())
+            tint(toggle:GetPushedTexture())
+            tint(toggle:GetHighlightTexture())
+        end
     end
 
     if not STOCK then
@@ -500,6 +519,8 @@ local function SkinHeader(header, knownCollapsed)
         end
     end
 end
+-- The Forever filter toggle re-skins its header once built.
+EQT.SkinHeader = SkinHeader
 
 -------------------------------------------------------------------------------
 -- Block skin: color quest title gold, objectives gray, completed green.
@@ -734,7 +755,7 @@ do
     sf:RegisterEvent("SUPER_TRACKING_CHANGED")
     sf:RegisterEvent("PLAYER_ENTERING_WORLD")
     sf:SetScript("OnEvent", function(_, event)
-        -- The cached ID only colours our focus highlight, which the stock
+        -- The cached ID only colors our focus highlight, which the stock
         -- styles never paint.
         if not STOCK and C_SuperTrack and C_SuperTrack.GetSuperTrackedQuestID then
             local id = C_SuperTrack.GetSuperTrackedQuestID()
@@ -779,6 +800,32 @@ local function SetupTitleLayout(block)
     if fs.SetWidth then fs:SetWidth(220) end
 end
 
+-- WoW Forever wraps tracker titles in a difficulty color code while the
+-- showQuestDifficultyColor CVar is on, and an inline code beats SetTextColor.
+-- The focused title drops it; Blizzard sets every title again on the next
+-- update, so the color comes back once the focus moves on.
+local IS_FOREVER = EllesmereUI.IS_FOREVER
+local function StripTitleColorCodes(fs)
+    local text = fs:GetText()
+    if not text or issecretvalue(text) or not text:find("|c", 1, true) then return end
+    local plain = text:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|cn[^:]*:", ""):gsub("|r", "")
+    if plain ~= text then fs:SetText(plain) end
+end
+
+-- Title Difficulty Colors (WoW Forever; the Colors section's toggle) is the
+-- game's own showQuestDifficultyColor option, which Blizzard's tracker and
+-- quest log follow; the skin and the custom tracker read it here. Retail has
+-- no quest title difficulty colors.
+local function TitleDifficultyOn()
+    if not IS_FOREVER then return false end
+    return C_CVar.GetCVarBool("showQuestDifficultyColor") == true
+end
+-- A quest's difficulty color for the player's level, or nil.
+local function QuestDifficultyRGB(questID)
+    local c = GetDifficultyColor(C_PlayerInfo.GetContentDifficultyQuestForPlayer(questID))
+    if c then return c.r, c.g, c.b end
+end
+
 -- Lightweight color-only refresh. Called on hover (OnEnter/OnLeave) and
 -- from the stamped fast-path in SkinBlock.
 local function ApplyFocusHighlight(block)
@@ -789,16 +836,29 @@ local function ApplyFocusHighlight(block)
     local isFocus = qID and (qID == GetSuperTrackedIDCached())
     local isDone  = qID and C_QuestLog and C_QuestLog.IsComplete
                     and C_QuestLog.IsComplete(qID)
+    -- With Title Difficulty Colors off, a code Blizzard wrote while it was on
+    -- stays in the title until Blizzard sets it again: it goes here too.
+    local diff = TitleDifficultyOn()
+    if IS_FOREVER and (isFocus or not diff) then StripTitleColorCodes(fs) end
     local r, g, b
     if isFocus then
         r, g, b = GetFocusRGB()
     elseif isDone then
         r, g, b = GetCompletedRGB()
     else
-        r, g, b = GetTitleRGB()
+        -- On: the quest's difficulty color, for a title Blizzard has not set
+        -- again since the option came on (it carries no code yet).
+        if diff and qID then r, g, b = QuestDifficultyRGB(qID) end
+        if not r then r, g, b = GetTitleRGB() end
     end
     fs:SetTextColor(r, g, b)
 end
+
+-- Shared with the custom tracker (Custom.lua) and the options.
+EQT.GetFont = GetFont
+EQT.GetTitleRGB, EQT.GetCompletedRGB, EQT.GetFocusRGB = GetTitleRGB, GetCompletedRGB, GetFocusRGB
+EQT.TitleDifficultyOn, EQT.QuestDifficultyRGB = TitleDifficultyOn, QuestDifficultyRGB
+EQT.GetHeaderRGB, EQT.GetLineRGB, EQT.GetLineAlpha = GetHeaderRGB, GetLineRGB, GetLineAlpha
 
 -- Skip all skinning work when the tracker is force-hidden (M+, raid, arena).
 -- Uses the cached suppression flag only (set by ApplySuppression /
@@ -818,6 +878,10 @@ local function HookBlockLineMethods(block)
     -- gold/focus color we chose is what the player sees.
     local function reassertTitle()
         ApplyFocusHighlight(block)
+        -- Hover highlight swaps line colors too (WoW Forever's objective
+        -- colors; nil on retail).
+        local paint = EQT.ColorObjectiveLines
+        if paint then paint(block) end
     end
     if block.HookScript then
         block:HookScript("OnEnter", reassertTitle)
@@ -938,24 +1002,69 @@ local function QueuePOIRepair(pb)
     end)
 end
 
+-- The fanfare fades the button in when a quest is put on the tracker
+-- (accepted, or returned by the quest filter) and keeps the final alpha, so the
+-- icon showed until the repair above. Its Alpha animation is given a target of
+-- 0 instead: the fanfare still plays, invisibly, and ends hidden. A method
+-- call on the animation, no hook and no script; once per button (weak table),
+-- and back to 1 where the native icons are put back.
+local _poiAnimMuted = setmetatable({}, { __mode = "k" })
+local function SetPOIFanfareAlpha(anim, toAlpha)
+    local anims = { anim:GetAnimations() }
+    for i = 1, #anims do
+        local a = anims[i]
+        if a:GetObjectType() == "Alpha" then a:SetToAlpha(toAlpha) end
+    end
+end
+
+-- A quest put on the tracker gets its POI button in the block's OnLayout,
+-- after AddBlock, and that same pass draws the button and plays its fanfare,
+-- so the AddBlock hook and the deferred sweep came too late for it (the
+-- icon flashed). The block's GetPOIButton is the moment it takes the button:
+-- suppressed there too, before either. Post-hook, once per block.
+local _poiBlockHooked = setmetatable({}, { __mode = "k" })
+local OnBlockGetPOIButton
+
 local function SuppressPOI(block)
-    local pb = block and block.poiButton
-    if not pb then return end
+    if not block then return end
 
     if NativeIcons() then
         -- Restore buttons we suppressed earlier in this session so flipping the
         -- setting on takes effect without waiting for the reload prompt.
-        if _suppressedPOIs[pb] then
+        local pb = block.poiButton
+        if pb and _suppressedPOIs[pb] then
             _suppressedPOIs[pb] = nil
             pb:SetAlpha(1)
             pb:EnableMouse(true)
+            local anim = pb.AddAnim
+            if anim and _poiAnimMuted[anim] then
+                _poiAnimMuted[anim] = nil
+                SetPOIFanfareAlpha(anim, 1)
+            end
         end
         return
     end
 
+    if not _poiBlockHooked[block] and block.GetPOIButton then
+        _poiBlockHooked[block] = true
+        hooksecurefunc(block, "GetPOIButton", OnBlockGetPOIButton)
+    end
+    local pb = block.poiButton
+    if not pb then return end
+
     _suppressedPOIs[pb] = true
     ApplyPOISuppression(pb)
+    local anim = pb.AddAnim
+    if anim and not _poiAnimMuted[anim] then
+        _poiAnimMuted[anim] = true
+        SetPOIFanfareAlpha(anim, 0)
+    end
     QueuePOIRepair(pb)
+end
+
+OnBlockGetPOIButton = function(block)
+    if STOCK or ShouldSkipSkin() then return end
+    SuppressPOI(block)
 end
 
 -------------------------------------------------------------------------------
@@ -989,6 +1098,8 @@ local function MouseOff(f)
     _mouseOffSet[f] = mode
     f:EnableMouse(false)
 end
+-- For frames built while the tracker is hidden (the Forever filter toggle).
+EQT.MouseOff = MouseOff
 
 -- One block's click sinks: the block frame itself (bonus blocks), the header
 -- button (the quest log click), the item, group-finder and POI buttons, the
@@ -1186,13 +1297,15 @@ local function SkinExistingBlocks(tracker)
             SkinBlock(block)
         end
 
-        -- Style objective lines.
+        -- Style objective lines (and WoW Forever's objective colors).
+        local paint = EQT.ColorObjectiveLines
         for _, block in ipairs(ordered) do
             if block.lines then
                 for _, line in pairs(block.lines) do
                     StyleObjectiveLine(line)
                 end
             end
+            if paint then paint(block) end
         end
     end
 end
@@ -1349,6 +1462,9 @@ local function HookTracker(tracker)
                 _updateDirty = false
                 local skip = STOCK or ShouldSkipSkin()
                 local mouseOff = EQT._trackerMouseOff
+                -- WoW Forever's objective colors (nil on retail).
+                local paint = EQT.ColorObjectiveLines
+                local colorLines = paint and EQT.ObjColorsWanted()
                 if skip and not mouseOff then return end
                 if not skip then
                     if tracker.Header then EnsureAccentDivider(tracker.Header) end
@@ -1359,7 +1475,10 @@ local function HookTracker(tracker)
                         if type(byTemplate) == "table" then
                             for _, block in pairs(byTemplate) do
                                 if type(block) == "table" then
-                                    if not skip then SuppressPOI(block) end
+                                    if not skip then
+                                        SuppressPOI(block)
+                                        if colorLines then paint(block) end
+                                    end
                                     -- Blizzard's own Update re-enables bonus
                                     -- blocks; this lands after it.
                                     if mouseOff then ApplyBlockMouse(block) end
@@ -1496,6 +1615,40 @@ EQT.ApplyTrackerMouse = function(on)
     if master then
         MouseOff(master.MinimizeButton)
         MouseOff(master.FilterButton)
+    end
+    -- WoW Forever's filter toggle (nil on retail).
+    MouseOff(EQT.FilterToggle)
+end
+
+-- Custom tracker (WoW Forever): Blizzard's tracker stays shown but alpha 0 and
+-- click-through, never skinned. No Hide(): its OnHide relayouts the right
+-- managed frame container from our execution. Blocks are laid out before
+-- AddBlock, so the hook catches their lines and right-edge buttons too.
+function EQT.MuteBlizzardTracker()
+    local otf = _G.ObjectiveTrackerFrame
+    if not otf then return end
+    otf:SetAlpha(0)
+    -- Blizzard (Edit Mode, managed frames) and unlock mode set alpha back.
+    hooksecurefunc(otf, "SetAlpha", function(self, a)
+        if a ~= 0 then self:SetAlpha(0) end
+    end)
+    EQT.ApplyTrackerMouse(false)
+    local function hook(tracker)
+        if _hookedTrackers[tracker] or SharesWidgetPool(tracker) or not tracker.AddBlock then return end
+        _hookedTrackers[tracker] = true
+        hooksecurefunc(tracker, "AddBlock", function(_, block)
+            if block then ApplyBlockMouse(block) end
+        end)
+    end
+    EachTracker(hook)
+    if otf.AddModule then
+        hooksecurefunc(otf, "AddModule", function(_, module)
+            if not module then return end
+            C_Timer.After(0, function()
+                hook(module)
+                TrackerMouseOff(module)
+            end)
+        end)
     end
 end
 

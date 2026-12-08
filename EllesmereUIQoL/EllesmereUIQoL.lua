@@ -14,10 +14,44 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 --  shared with Cursor/BattleRes/Bloodlust: each NewDB merges its own defaults
 --  into the SAME profile table, repointed by the profile system on swap.
 -------------------------------------------------------------------------------
-if not (EllesmereUI and EllesmereUI._ModuleNS and EllesmereUI.NewCombatQueue and EllesmereUI.SetFramePlacer) then EUI_CLIENT_BLOCKED = true; return end -- stale-parent guard: a partially updated install (old parent, new child) goes dormant via the line-1 failsafe instead of erroring (the Shifter's loot windows use the parent's frame placer)
+if not (EllesmereUI and EllesmereUI._ModuleNS and EllesmereUI.NewCombatQueue and EllesmereUI.SetFramePlacer and EllesmereUI.RAID_PREP_IDS and EllesmereUI.SetFontFamily and EllesmereUI.CharData and EllesmereUI.IsZeroValue and EllesmereUI.PlainString and EllesmereUI.IsSecret and EllesmereUI.Gradient and EllesmereUI.GetBorderGradientPainter and EllesmereUI.GradientEndColor and EllesmereUI.CropHeight and EllesmereUI.CropTexCoords and EllesmereUI.RoundAuraCorners and EllesmereUI.TrackRoundedBorderColor and EllesmereUI.RoundCorners and EllesmereUI.RoundedStyleOK and EllesmereUI.MakeTooltipLook and EllesmereUI.ShowTooltipFrame and EllesmereUI.HideTooltipFrame and EllesmereUI.TooltipFontScale and EllesmereUI.Motion and EllesmereUI.Motion.Toast and EllesmereUI.CloseWindow) then EUI_CLIENT_BLOCKED = true; return end -- stale-parent guard (the Raid Tools tip takes the tooltip look and its show and hide through MakeTooltipLook, ShowTooltipFrame, HideTooltipFrame and TooltipFontScale; the Upgrade Calculator's close fades it out through CloseWindow, and its toggle and opens ask Motion whether it is fading out; the level-up toast animates through Motion.Toast):a partially updated install (old parent, new child) goes dormant via the line-1 failsafe instead of erroring (the Shifter's loot windows use the parent's frame placer; Raid Buff Check reads the parent's buff lists; the group death alert, /keys and Raid Buff Check names take the parent's font families; its per-character data is in the parent's roster: CharData; Self Combat Text's power gains read the parent's secret helpers: IsZeroValue, PlainString, IsSecret; the loot roll timer bar's fill and the Battle Res and Bloodlust shape outlines paint their Gradients through the parent's Gradient painter, their edge borders through its GetBorderGradientPainter, their End modes through its GradientEndColor; the Battle Res and Bloodlust icons take their Adjust Crop from its CropHeight and CropTexCoords and their Corner Radius from its RoundAuraCorners and TrackRoundedBorderColor; the loot roll bars round through its RoundCorners and RoundedStyleOK)
 local ns = select(2, ...)
 EllesmereUI._ModuleNS["EllesmereUIQoL"] = ns  -- LOD options files read this module ns via the registry
 ns.CombatQueue = EllesmereUI.NewCombatQueue(CreateFrame("Frame"))
+-- Relaxed Animations: the Loot Roll rows (EllesmereUIQoL_LootRolls.lua) read the
+-- engine from ns._motion (nil while off).
+EllesmereUI.Motion.setters[#EllesmereUI.Motion.setters + 1] = function(v) ns._motion = v end
+
+-- Ends the event toast in the top banner slot (TopBannerMgr's current banner),
+-- as its own fade-out would, when it is one that hides by itself; eventType
+-- limits it to that Enum.EventToastEventType (nil = any). True when it ends
+-- one. Shared by Hide Top Screen Banners and the Level Up Toast
+-- (EllesmereUIQoL_LevelUp.lua); called only from their post-hooks.
+-- No Blizzard code runs from here: the toast's own hide animation starts at its
+-- last hundredth of a second (widget calls only), so on the next frame the
+-- engine runs that animation's XML OnFinished, Blizzard's OnAnimatedOut, which
+-- finishes the banner and moves the toast queue on untainted. Calling Reset and
+-- OnAnimatedOut here ran Blizzard's banner queue inside our hook and left
+-- TopBannerMgr's state written by us (the 10.0 audit, owner 2026-12-01).
+function ns.EndEventToast(eventType)
+    local current = TopBannerMgr and TopBannerMgr.currentBanner
+    local f = current and current.frame
+    if not f or f:GetParent() ~= EventToastManagerFrame or not f.hideAutomatically
+        or f:ShouldSuppressAnimOut() then
+        return false
+    end
+    if eventType ~= nil then
+        local info = f.toastInfo
+        if not (info and info.eventType == eventType) then return false end
+    end
+    local hide, show = f.hideAnim, f.showAnim
+    if not hide then return false end
+    if hide:IsPlaying() then return true end   -- already on its way out
+    if show then show:Stop() end
+    local dur = hide:GetDuration() or 0
+    hide:Play(false, dur > 0.02 and (dur - 0.01) or 0)
+    return true
+end
 
 -- Unlock-mode loadPos/clearPos for a QoL element whose slice (P()) stores pos as a
 -- center offset (Battle Res, Bloodlust).
@@ -72,8 +106,14 @@ qolFrame:SetScript("OnEvent", function(self)
     -- Environment Ping keybind (EllesmereUI._applyEnvPing, further down):
     -- nothing is built unless a key is saved.
     if EllesmereUIDB.envPingKey then EllesmereUI._applyEnvPing() end
+    -- Transparent World Map Sidebars (EllesmereUI._applyMapSidebars, further down;
+    -- not on WoW Forever): nothing is built while off.
+    if EllesmereUIDB.mapSidebarsClear and EllesmereUI._applyMapSidebars then EllesmereUI._applyMapSidebars() end
     -- Self Combat Text (EllesmereUIQoL_SelfCombatText.lua): nothing is built while off.
     ns.SCT_Refresh()
+    if EllesmereUI._applyUpgradeTooltips then EllesmereUI._applyUpgradeTooltips() end
+    -- Dialog Keys (EllesmereUIQoL_DialogKeys.lua): nothing is built while off.
+    if EllesmereUIDB.dialogKeys and EllesmereUI._applyDialogKeys then EllesmereUI._applyDialogKeys() end
 
     ---------------------------------------------------------------------------
     -- Bonus roll confirmation. Addon-owned overlays intercept Roll/Pass clicks;
@@ -120,8 +160,18 @@ qolFrame:SetScript("OnEvent", function(self)
                 and (not request.isRoll or request.specID == LootSpec())
         end
 
-        local function Click(isRoll, button, mouseButton, down)
+        -- The confirm's secure click does nothing in combat (Blizzard's
+        -- template skips it there): say so instead of opening, or silently
+        -- closing, a prompt that cannot act. The roll stays for after combat.
+        local function CombatRefused()
+            if not InCombatLockdown() then return false end
+            EllesmereUI.PrintError(EllesmereUI.L("A bonus roll can only be confirmed out of combat."))
+            return true
+        end
+
+        local function Click(isRoll, button)
             if not active or not Enabled() then return end
+            if CombatRefused() then return end
             Invalidate()
             local frame = BonusRollFrame
             if not frame then return end
@@ -144,11 +194,15 @@ qolFrame:SetScript("OnEvent", function(self)
                 confirmText = isRoll and ROLL or PASS,
                 cancelText = CANCEL,
                 onCancel = request.cancel,
+                -- Blizzard's button is clicked by the popup's secure overlay:
+                -- a Click() from here taints AcceptSpellConfirmationPrompt.
+                confirmClick = button,
+                confirmGate = function()
+                    return pending == request and IsCurrent(request)
+                end,
                 onConfirm = function()
-                    if pending ~= request then return end
-                    local valid = IsCurrent(request)
                     Invalidate()
-                    if valid then button:Click(mouseButton, down) end
+                    CombatRefused()
                 end,
             })
         end
@@ -166,8 +220,8 @@ qolFrame:SetScript("OnEvent", function(self)
             overlay:SetAllPoints(button)
             overlay:SetFrameLevel(button:GetFrameLevel() + 1)
             overlay:RegisterForClicks("LeftButtonUp")
-            overlay:SetScript("OnClick", function(_, mouseButton, down)
-                Click(isRoll, button, mouseButton, down)
+            overlay:SetScript("OnClick", function()
+                Click(isRoll, button)
             end)
             overlay:SetScript("OnEnter", function(self)
                 EllesmereUI.ShowWidgetTooltip(self, isRoll and ROLL or PASS)
@@ -245,27 +299,19 @@ qolFrame:SetScript("OnEvent", function(self)
     do
         local busy = false
 
-        -- Clears pending mount fanfare: narrows the journal filter to
-        -- collected-only for the sweep, then restores the snapshot.
+        -- Walks all mount IDs so journal filters cannot hide a pending mount.
         local function AckMountAlerts()
             if not C_MountJournal then return false end
             local pending = C_MountJournal.GetNumMountsNeedingFanfare
                 and C_MountJournal.GetNumMountsNeedingFanfare()
             if not pending or pending <= 0 then return false end
 
-            local snapshot = {}
-            for i = LE_MOUNT_JOURNAL_FILTER_COLLECTED, LE_MOUNT_JOURNAL_FILTER_UNUSABLE do
-                snapshot[i] = C_MountJournal.GetCollectedFilterSetting(i) and true or false
-                C_MountJournal.SetCollectedFilterSetting(i, i == LE_MOUNT_JOURNAL_FILTER_COLLECTED)
-            end
-            for i = 1, C_MountJournal.GetNumDisplayedMounts() do
-                local id = C_MountJournal.GetDisplayedMountID(i)
-                if id and C_MountJournal.NeedsFanfare(id) then
+            for _, id in ipairs(C_MountJournal.GetMountIDs()) do
+                if C_MountJournal.NeedsFanfare(id) then
                     C_MountJournal.ClearFanfare(id)
+                    pending = pending - 1
+                    if pending == 0 then break end
                 end
-            end
-            for i = LE_MOUNT_JOURNAL_FILTER_COLLECTED, LE_MOUNT_JOURNAL_FILTER_UNUSABLE do
-                C_MountJournal.SetCollectedFilterSetting(i, snapshot[i])
             end
             return true
         end
@@ -311,21 +357,22 @@ qolFrame:SetScript("OnEvent", function(self)
             if not (EllesmereUIDB and EllesmereUIDB.autoUnwrapCollections) then return end
             if busy then return end
             busy = true
+            -- Fanfare only: calling the micro button alert functions from here
+            -- taints them and blocks SetAvatarTexture in the Communities list.
             C_Timer.After(0.2, function()
                 busy = false
-                local changed = AckMountAlerts() or AckPetAlerts() or AckToyAlerts()
-                if changed then
-                    if CollectionsMicroButton and MainMenuMicroButton_HideAlert then
-                        MainMenuMicroButton_HideAlert(CollectionsMicroButton)
-                    end
-                    if CollectionsMicroButton_SetAlertShown then
-                        CollectionsMicroButton_SetAlertShown(false)
-                    end
-                end
+                local mounts = AckMountAlerts()
+                local pets = AckPetAlerts()
+                if not (mounts or pets) then AckToyAlerts() end
             end)
         end
 
-        EllesmereUI._applyAutoUnwrap = function() end
+        -- Runs during PLAYER_LOGIN, before Blizzard's PLAYER_ENTERING_WORLD
+        -- check, so the Collections button does not raise the unopened alert.
+        if EllesmereUIDB and EllesmereUIDB.autoUnwrapCollections then
+            AckMountAlerts()
+            AckPetAlerts()
+        end
 
         hooksecurefunc("MainMenuMicroButton_ShowAlert", function(_, text)
             if not (EllesmereUIDB and EllesmereUIDB.autoUnwrapCollections) then return end
@@ -334,11 +381,26 @@ qolFrame:SetScript("OnEvent", function(self)
             end
         end)
 
+        -- The collection events are registered only while the option is on.
         local f = CreateFrame("Frame")
-        f:RegisterEvent("PLAYER_LOGIN")
-        f:RegisterEvent("NEW_MOUNT_ADDED")
-        f:RegisterEvent("NEW_PET_ADDED")
-        f:RegisterEvent("NEW_TOY_ADDED")
+        local function SyncUnwrapEvents()
+            local on = EllesmereUIDB and EllesmereUIDB.autoUnwrapCollections
+            if on then
+                f:RegisterEvent("NEW_MOUNT_ADDED")
+                f:RegisterEvent("NEW_PET_ADDED")
+                f:RegisterEvent("NEW_TOY_ADDED")
+            else
+                f:UnregisterEvent("NEW_MOUNT_ADDED")
+                f:UnregisterEvent("NEW_PET_ADDED")
+                f:UnregisterEvent("NEW_TOY_ADDED")
+            end
+            return on
+        end
+        -- The options toggle: switching on also unwraps what is already pending.
+        EllesmereUI._applyAutoUnwrap = function()
+            if SyncUnwrapEvents() then DismissCollectionAlerts() end
+        end
+        if SyncUnwrapEvents() then f:RegisterEvent("PLAYER_LOGIN") end
         f:SetScript("OnEvent", function(self, event)
             if event == "PLAYER_LOGIN" then
                 self:UnregisterEvent("PLAYER_LOGIN")
@@ -425,8 +487,10 @@ qolFrame:SetScript("OnEvent", function(self)
         local function BankOpen()
             if not (C_PlayerInteractionManager and C_PlayerInteractionManager.IsInteractingWithNpcOfType) then return false end
             -- Both bank types: character banker and the warband (account) bank.
-            return (C_PlayerInteractionManager.IsInteractingWithNpcOfType(Enum.PlayerInteractionType.Banker)
-                or C_PlayerInteractionManager.IsInteractingWithNpcOfType(Enum.PlayerInteractionType.AccountBanker)) and true or false
+            local PIT, IsAt = Enum.PlayerInteractionType, C_PlayerInteractionManager.IsInteractingWithNpcOfType
+            -- some bankers open the character bank as CharacterBanker
+            return (IsAt(PIT.Banker) or (PIT.CharacterBanker and IsAt(PIT.CharacterBanker))
+                or IsAt(PIT.AccountBanker)) and true or false
         end
         -- "Exclude Warbound Containers": checks the item's own bind type
         -- instead of asking the bank if it would accept a deposit right now --
@@ -450,6 +514,8 @@ qolFrame:SetScript("OnEvent", function(self)
             -- opened just because its bind type was not known yet.
             if not bindType then return true end
             if WARBOUND_BIND_TYPES[bindType] == true then return true end
+            -- Some warbound containers report OnAcquire and carry an account-bind flag instead.
+            if C_Item.IsItemBindToAccount and C_Item.IsItemBindToAccount(info.hyperlink or info.itemID) then return true end
             -- Warbound Until Equipped containers report bindType == OnEquip, same as
             -- an ordinary BoE item (no dedicated GetItemInfo enum value -- see
             -- EUI_Bags.SetBindTypeText's "WuE items report bindType == OnEquip"), so
@@ -634,7 +700,10 @@ qolFrame:SetScript("OnEvent", function(self)
                         if _openableCache[info.itemID] == nil then
                             IsOpenableByID(info.itemID, bag, slot)
                         end
-                        if _openableCache[info.itemID] and not _failedItems[info.itemID] then
+                        -- An excluded warbound container stays off the list, so one kept in the
+                        -- bags starts no cycle on every bag update (step() still re-checks).
+                        if _openableCache[info.itemID] and not _failedItems[info.itemID]
+                            and not IsWarboundExcluded(bag, slot) then
                             toOpen[#toOpen + 1] = { bag = bag, slot = slot }
                         end
                     end
@@ -817,6 +886,7 @@ qolFrame:SetScript("OnEvent", function(self)
                     -- The event that actually fires on retail; mail's own delivery can still unlock slots just after close, so settle first like LOOT_CLOSED.
                     C_Timer.After(0.5, function() ScanAndOpen(false, true, false) end)
                 elseif interactionType == Enum.PlayerInteractionType.Banker
+                    or interactionType == Enum.PlayerInteractionType.CharacterBanker
                     or interactionType == Enum.PlayerInteractionType.AccountBanker then
                     -- AccountBanker: the warband bank signals its own type, and
                     -- BankOpen() gates both (same BankFrame).
@@ -897,9 +967,15 @@ qolFrame:SetScript("OnEvent", function(self)
             return n, gold
         end
 
+        -- Forever pet trainer (Beast Training): purchase is protected for addons.
+        local function IsPetTrainer()
+            return C_Trainer and C_Trainer.GetTrainerType and Enum.TrainerType
+                and C_Trainer.GetTrainerType() == Enum.TrainerType.Pet
+        end
+
         local function RefreshButton()
             if not trainBtn then return end
-            if not (EllesmereUIDB and EllesmereUIDB.trainAllButton) then
+            if not (EllesmereUIDB and EllesmereUIDB.trainAllButton) or IsPetTrainer() then
                 trainBtn:Hide(); return
             end
             local n = TrainableSummary()
@@ -919,6 +995,7 @@ qolFrame:SetScript("OnEvent", function(self)
             trainBtn:SetPoint("RIGHT", ClassTrainerTrainButton, "LEFT", -2, 0)
 
             trainBtn:SetScript("OnClick", function()
+                if IsPetTrainer() then return end
                 local wallet = GetMoney and GetMoney() or 0
                 local slots  = FreeProfessionSlots()
                 -- Descending: a purchase reindexes the list, so only already-
@@ -1145,6 +1222,11 @@ qolFrame:SetScript("OnEvent", function(self)
             if bags and bags.SellJunk and cats and cats:IsJunkMarkerEnabled() then
                 return bags:SellJunk(merchantOpen)
             end
+            -- Bags' Protected Items: Blizzard's sweep would sell a protected
+            -- grey, so Bags sells the other greys one by one.
+            if bags and bags.HasProtectedJunk and bags:HasProtectedJunk() then
+                return bags:SellJunk(merchantOpen, true)
+            end
             if not (C_MerchantFrame and C_MerchantFrame.SellAllJunkItems) then return end
             StopJunkSweep()
             passes, lastCount, stalls, warned = 0, math.huge, 0, false
@@ -1366,6 +1448,8 @@ qolFrame:SetScript("OnEvent", function(self)
                     lootFrame = CreateFrame("Frame")
                     lootFrame:SetScript("OnEvent", function()
                         if IsShiftKeyDown() then return end
+                        -- Nothing to take: no slot empties, so the window would never close by itself.
+                        if GetNumLootItems() == 0 then CloseLoot() return end
                         for i = 1, GetNumLootItems() do
                             local index = i
                             C_Timer.After(0.05 * index, function()
@@ -1607,301 +1691,10 @@ qolFrame:SetScript("OnEvent", function(self)
     end
 
     ---------------------------------------------------------------------------
-    --  Quick Signup (double-click to sign up; not on WoW Forever: Blizzard's
-    --  premade-group list does not load there, so the block and its options
-    --  row do not exist)
+    --  Quick Signup and Persistent Signup Note -- implemented in the parent
+    --  (EllesmereUI_SignupHelpers.lua) so Group Finder shares them; the QoL
+    --  toggles drive them via EllesmereUI._applyQuickSignup / _applyPersistSignupNote.
     ---------------------------------------------------------------------------
-    if not EllesmereUI.IS_FOREVER then
-        local lastClickTime  = 0
-        local lastClickEntry = nil
-        local DOUBLE_CLICK_THRESHOLD = 0.4
-        local installed = false   -- hooks are installed ONCE, on first enable
-        local roleFrame           -- classic role-check listener (created on install)
-
-        -- Hooks install only on enable, so nothing touches LFG unless in use.
-        -- hooksecurefunc/HookScript can't be undone, so bodies keep a setting
-        -- guard for toggle-off; the role-check event alone registers/unregisters live for true zero cost when off.
-        local function InstallQuickSignupHooks()
-            if installed then return end
-            installed = true
-
-            hooksecurefunc("LFGListSearchEntry_OnClick", function(entry, button)
-                if not (EllesmereUIDB and EllesmereUIDB.quickSignup) then return end
-                if button == "RightButton" then return end
-
-                local panel = LFGListFrame and LFGListFrame.SearchPanel
-                if not panel then return end
-                if not LFGListSearchPanelUtil_CanSelectResult(entry.resultID) then return end
-                if not panel.SignUpButton or not panel.SignUpButton:IsEnabled() then return end
-
-                local now = GetTime()
-                if lastClickEntry == entry.resultID and (now - lastClickTime) < DOUBLE_CLICK_THRESHOLD then
-                    if panel.selectedResult ~= entry.resultID then
-                        LFGListSearchPanel_SelectResult(panel, entry.resultID)
-                    end
-                    LFGListSearchPanel_SignUp(panel)
-                    lastClickEntry = nil
-                    lastClickTime  = 0
-                else
-                    lastClickEntry = entry.resultID
-                    lastClickTime  = now
-                end
-            end)
-
-            -- Auto-accept role check; Holding Shift skips it so the dialog stays open (e.g. to type a signup note).
-            if LFGListApplicationDialog then
-                LFGListApplicationDialog:HookScript("OnShow", function(self)
-                    if not (EllesmereUIDB and EllesmereUIDB.quickSignup) then return end
-                    if self.SignUpButton:IsEnabled() and not IsShiftKeyDown() then
-                        self.SignUpButton:Click()
-                    end
-                end)
-            end
-
-            -- Classic Dungeon Finder role check
-            roleFrame = CreateFrame("Frame")
-            roleFrame:SetScript("OnEvent", function()
-                if not (EllesmereUIDB and EllesmereUIDB.quickSignup) then return end
-                if not UnitInParty("player") then return end
-                -- Holding Shift skips the auto role-check accept
-                if IsShiftKeyDown() then return end
-                local leader, tank, healer, dps = GetLFGRoles()
-                if LFDRoleCheckPopupRoleButtonTank.checkButton:IsEnabled() then
-                    LFDRoleCheckPopupRoleButtonTank.checkButton:SetChecked(tank)
-                end
-                if LFDRoleCheckPopupRoleButtonHealer.checkButton:IsEnabled() then
-                    LFDRoleCheckPopupRoleButtonHealer.checkButton:SetChecked(healer)
-                end
-                if LFDRoleCheckPopupRoleButtonDPS.checkButton:IsEnabled() then
-                    LFDRoleCheckPopupRoleButtonDPS.checkButton:SetChecked(dps)
-                end
-                LFDRoleCheckPopupAcceptButton:Enable()
-                LFDRoleCheckPopupAcceptButton:Click()
-            end)
-        end
-
-        -- Called at load and from the options toggle: installs hooks on first enable and matches role-check event registration.
-        EllesmereUI._applyQuickSignup = function()
-            local on = EllesmereUIDB and EllesmereUIDB.quickSignup
-            if on then InstallQuickSignupHooks() end
-            if roleFrame then
-                if on then
-                    roleFrame:RegisterEvent("LFG_ROLE_CHECK_SHOW")
-                else
-                    roleFrame:UnregisterEvent("LFG_ROLE_CHECK_SHOW")
-                end
-            end
-        end
-
-        EllesmereUI._applyQuickSignup()
-    end
-
-    ---------------------------------------------------------------------------
-    --  Persistent LFG Signup Note (not on WoW Forever: no premade Sign Up dialog
-    --  there, so the block and its options row do not exist)
-    ---------------------------------------------------------------------------
-    if not EllesmereUI.IS_FOREVER then
-        local vanilla = LFGListApplicationDialog_Show
-        local patched = false
-        local copyHooked = false
-        local copyHelper
-        local hidingCopyField = false
-
-        local function LimitNote(text)
-            if type(text) ~= "string" then return "" end
-            text = text:gsub("[\r\n]+", " ")
-            local bytes, position, count, last = #text, 1, 0, 0
-            while position <= bytes and count < 63 do
-                local byte = text:byte(position)
-                local width = byte < 128 and 1 or byte < 224 and 2 or byte < 240 and 3 or 4
-                if position + width - 1 > bytes then break end
-                last = position + width - 1
-                position = last + 1
-                count = count + 1
-            end
-            return text:sub(1, last)
-        end
-
-        local function SavedNote()
-            return LimitNote(EllesmereUIDB and EllesmereUIDB.signupNote)
-        end
-
-        local function Enabled()
-            return EllesmereUIDB and EllesmereUIDB.persistSignupNote
-        end
-
-        local function HideCopyField(focusTarget)
-            if not copyHelper then return end
-            copyHelper.buttonText:SetText(EllesmereUI.L("Copy"))
-            if copyHelper.copyBox:IsShown() then
-                hidingCopyField = true
-                copyHelper.copyBox:Hide()
-                copyHelper.copyBox:ClearFocus()
-                hidingCopyField = false
-            end
-            if focusTarget and copyHelper.targetEditBox then
-                copyHelper.targetEditBox:SetFocus()
-            end
-        end
-
-        local function RefreshCopyHelper(dialog)
-            if not Enabled() or not dialog or not dialog:IsShown() then return end
-            local description = dialog and dialog.Description
-            local editBox = description and description.EditBox
-            if not editBox then return end
-            if SavedNote() == "" then
-                if copyHelper then copyHelper:Hide() end
-                return
-            end
-
-            if not copyHelper then
-                local EG = EllesmereUI.ELLESMERE_GREEN or { r = 0.05, g = 0.82, b = 0.62 }
-                local FONT = EllesmereUI.GetFontPath("main")
-                    or EllesmereUI.EXPRESSWAY or "Fonts\\FRIZQT__.TTF"
-                local PP = EllesmereUI.PP
-
-                local helper = CreateFrame("Frame", nil, dialog)
-                helper:SetAllPoints(dialog)
-                helper:EnableMouse(false)
-
-                local button = CreateFrame("Button", nil, helper)
-                button:SetSize(42, 20)
-                button:SetPoint("LEFT", description, "RIGHT", 4, 0)
-                button:EnableMouse(true)
-
-                local buttonBg = button:CreateTexture(nil, "BACKGROUND")
-                buttonBg:SetAllPoints()
-                buttonBg:SetColorTexture(0.030, 0.023, 0.018, 0.92)
-                local buttonBorder = EllesmereUI.MakeBorder(button, EG.r, EG.g, EG.b, 0.72, PP)
-
-                local buttonText = button:CreateFontString(nil, "OVERLAY")
-                buttonText:SetFont(FONT, 9, "")
-                buttonText:SetPoint("CENTER", 0, 0)
-                buttonText:SetText(EllesmereUI.L("Copy"))
-                buttonText:SetTextColor(EG.r, EG.g, EG.b, 0.92)
-
-                local copyBox = CreateFrame("EditBox", nil, helper)
-                copyBox:SetPoint("TOPLEFT", description, "TOPLEFT", 0, 0)
-                copyBox:SetPoint("BOTTOMRIGHT", description, "BOTTOMRIGHT", 0, 0)
-                copyBox:SetAutoFocus(false)
-                copyBox:SetFont(FONT, 11, "")
-                copyBox:SetTextColor(1, 1, 1, 0.96)
-                copyBox:SetTextInsets(5, 5, 0, 0)
-                copyBox:SetJustifyH("LEFT")
-                copyBox:SetHighlightColor(EG.r, EG.g, EG.b, 0.45)
-                copyBox:EnableMouse(true)
-                local copyBg = copyBox:CreateTexture(nil, "BACKGROUND")
-                copyBg:SetAllPoints()
-                copyBg:SetColorTexture(0.030, 0.023, 0.018, 1)
-                EllesmereUI.MakeBorder(copyBox, EG.r, EG.g, EG.b, 0.9, PP)
-                copyBox:Hide()
-
-                copyBox:SetScript("OnEditFocusLost", function()
-                    if not hidingCopyField and not button:IsMouseOver() then
-                        HideCopyField(false)
-                    end
-                end)
-                copyBox:SetScript("OnKeyUp", function(_, key)
-                    if key == "C" and IsControlKeyDown() then
-                        HideCopyField(true)
-                    end
-                end)
-
-                button:SetScript("OnEnter", function()
-                    buttonBorder:SetColor(EG.r, EG.g, EG.b, 1)
-                    buttonText:SetTextColor(EG.r, EG.g, EG.b, 1)
-                end)
-                button:SetScript("OnLeave", function()
-                    buttonBorder:SetColor(EG.r, EG.g, EG.b, 0.72)
-                    buttonText:SetTextColor(EG.r, EG.g, EG.b, 0.92)
-                end)
-                button:SetScript("OnClick", function()
-                    if copyBox:IsShown() then
-                        HideCopyField(false)
-                        return
-                    end
-                    local note = SavedNote()
-                    if note == "" then return end
-                    copyBox:SetText(note)
-                    copyBox:Show()
-                    copyBox:SetFocus()
-                    copyBox:HighlightText()
-                    buttonText:SetText("Ctrl+C")
-                end)
-
-                helper.button = button
-                helper.buttonText = buttonText
-                helper.copyBox = copyBox
-                copyHelper = helper
-            end
-
-            copyHelper.targetEditBox = editBox
-            copyHelper:SetFrameLevel(dialog:GetFrameLevel() + 20)
-            copyHelper.button:SetFrameLevel(copyHelper:GetFrameLevel() + 1)
-            copyHelper.copyBox:SetFrameLevel(copyHelper:GetFrameLevel() + 2)
-            HideCopyField()
-            copyHelper:Show()
-        end
-
-        local function PatchedShow(self, resultID)
-            if resultID then
-                self.resultID = resultID
-                -- Apply-phase search result is SECRET: activityID can be secret and
-                -- activityIDs a secret table whose indexing throws. Guard every read; degrade to nil rather than erroring the dialog.
-                pcall(function()
-                    -- Cleared up-front so a mid-read throw can't leave a stale activityID from a previous dialog open.
-                    self.activityID = nil
-                    local info = C_LFGList.GetSearchResultInfo(resultID)
-                    if type(info) ~= "table" then return end
-                    local aid = info.activityID
-                    if issecretvalue(aid) then aid = nil end
-                    if aid == nil and info.activityIDs and not issecretvalue(info.activityIDs) then
-                        aid = info.activityIDs[1]
-                        if issecretvalue(aid) then aid = nil end
-                    end
-                    self.activityID = aid
-                end)
-            end
-            LFGListApplicationDialog_UpdateRoles(self)
-            StaticPopupSpecial_Show(self)
-        end
-
-        EllesmereUI.GetPersistentSignupNote = function()
-            return SavedNote()
-        end
-
-        local function SyncPatch()
-            if Enabled() then
-                if not patched then
-                    LFGListApplicationDialog_Show = PatchedShow
-                    patched = true
-                end
-                -- PGF can replace the show function after login; the dialog hook survives it.
-                if LFGListApplicationDialog and not copyHooked then
-                    LFGListApplicationDialog:HookScript("OnShow", RefreshCopyHelper)
-                    copyHooked = true
-                end
-                RefreshCopyHelper(LFGListApplicationDialog)
-            else
-                if patched then
-                    if LFGListApplicationDialog_Show == PatchedShow then
-                        LFGListApplicationDialog_Show = vanilla
-                    end
-                    patched = false
-                end
-                if copyHelper then copyHelper:Hide() end
-            end
-        end
-
-        EllesmereUI.SetPersistentSignupNote = function(note)
-            if not EllesmereUIDB then EllesmereUIDB = {} end
-            EllesmereUIDB.signupNote = LimitNote(note)
-            SyncPatch()
-        end
-
-        EllesmereUI._applyPersistSignupNote = SyncPatch
-        SyncPatch()
-    end
 
     ---------------------------------------------------------------------------
     --  Hide Blizzard Party / Raid Manager frame -- implemented in the parent
@@ -1910,32 +1703,115 @@ qolFrame:SetScript("OnEvent", function(self)
     ---------------------------------------------------------------------------
 
     ---------------------------------------------------------------------------
-    --  Hide Talking Head Frame (the NPC dialogue rectangle during quests/dungeons;
-    --  not on WoW Forever: the block, its hook and its options row do not exist there)
+    --  Hide Talking Head Frame (the NPC dialogue rectangle during quests/dungeons)
+    --  and Talking Head Audio (its voice lines), each on its own; not on WoW
+    --  Forever: the block, its hooks and its options rows do not exist there.
+    --
+    --  The frame stays shown but invisible: alpha 0 and no mouse on the frame
+    --  itself and on its close button, its one mouse-enabled child. A Hide()
+    --  from here would run the bottom managed column's layout under our taint,
+    --  and would leave the line half-closed (the close fade never runs on a
+    --  hidden frame), so Blizzard showed it again on its next pass. Shown, the
+    --  line closes through Blizzard's own fade. Edit Mode still shows the frame.
+    --  The 3D portrait model draws past its parents' alpha, so it is hidden
+    --  itself while suppressed (Blizzard never shows or hides it) and shown
+    --  again only if this block hid it.
     ---------------------------------------------------------------------------
     if not EllesmereUI.IS_FOREVER then
-        local function HookTalkingHead()
-            local thf = _G.TalkingHeadFrame
-            if not thf or EllesmereUI._GetFFD(thf).hooked then return end
-            EllesmereUI._GetFFD(thf).hooked = true
+        local hooked, suppressed = false, false
+        local frameMouse, closeMouse  -- mouse states found when suppression began
+        local modelHidden = false     -- the portrait model was hidden here
+
+        local function Wanted()
+            local db = EllesmereUIDB
+            return db and (db.hideTalkingHead or db.muteTalkingHead)
+        end
+
+        local function ApplyTalkingHead(thf)
+            local close, model = thf.MainFrame.CloseButton, thf.MainFrame.Model
+            if EllesmereUIDB and EllesmereUIDB.hideTalkingHead and not thf.isInEditMode then
+                if not suppressed then
+                    suppressed = true
+                    frameMouse, closeMouse = thf:IsMouseEnabled(), close:IsMouseEnabled()
+                    thf:EnableMouse(false)
+                    close:EnableMouse(false)
+                end
+                if thf:GetAlpha() ~= 0 then thf:SetAlpha(0) end
+                if model:IsShown() then
+                    model:Hide()
+                    modelHidden = true
+                end
+            elseif suppressed then
+                suppressed = false
+                thf:SetAlpha(1)
+                thf:EnableMouse(frameMouse)
+                close:EnableMouse(closeMouse)
+                if modelHidden then
+                    modelHidden = false
+                    model:Show()
+                end
+            end
+        end
+
+        local function Install(thf)
+            if hooked then return end
+            hooked = true
+            -- Every show and hide runs through UpdateShownState: each line, its
+            -- close, a loading screen, Edit Mode coming and going.
+            hooksecurefunc(thf, "UpdateShownState", ApplyTalkingHead)
+            -- The bottom managed column sets the frame's alpha back to 1 when
+            -- the UI returns from Alt-Z.
+            hooksecurefunc(thf, "SetAlpha", function(self, alpha)
+                if suppressed and alpha ~= 0 then ApplyTalkingHead(self) end
+            end)
+            -- Audio: PlayCurrent keeps the line's sound handle in voHandle.
             hooksecurefunc(thf, "PlayCurrent", function(self)
-                if EllesmereUIDB and EllesmereUIDB.hideTalkingHead then
-                    self:Hide()
+                if EllesmereUIDB and EllesmereUIDB.muteTalkingHead and self.voHandle then
+                    StopSound(self.voHandle)
                 end
             end)
         end
-        -- TalkingHeadFrame is load-on-demand; hook when it becomes available
-        if _G.TalkingHeadFrame then
-            HookTalkingHead()
-        else
-            local hookFrame = CreateFrame("Frame")
-            hookFrame:RegisterEvent("ADDON_LOADED")
-            hookFrame:SetScript("OnEvent", function(self, _, addon)
+
+        -- Install now, or arm ONE waiter for the frame's addon (shared by the
+        -- login install and a mid-session enable).
+        local waiterArmed = false
+        local function EnsureInstalled()
+            local thf = _G.TalkingHeadFrame
+            if thf then
+                Install(thf)
+                ApplyTalkingHead(thf)
+                return
+            end
+            if waiterArmed then return end
+            waiterArmed = true
+            local waiter = CreateFrame("Frame")
+            waiter:RegisterEvent("ADDON_LOADED")
+            waiter:SetScript("OnEvent", function(self)
                 if _G.TalkingHeadFrame then
-                    HookTalkingHead()
                     self:UnregisterAllEvents()
+                    EnsureInstalled()
                 end
             end)
+        end
+
+        -- Options-side apply (both options): a change bites at once, mid-line
+        -- included.
+        EllesmereUI._applyHideTalkingHead = function()
+            if Wanted() then
+                EnsureInstalled()
+                local thf = _G.TalkingHeadFrame
+                if EllesmereUIDB.muteTalkingHead and thf and thf.voHandle then
+                    StopSound(thf.voHandle)
+                end
+            elseif hooked then
+                ApplyTalkingHead(_G.TalkingHeadFrame)
+            end
+        end
+
+        -- Login install only with an option on (nothing is hooked otherwise;
+        -- a later enable installs through _applyHideTalkingHead above).
+        if Wanted() then
+            EnsureInstalled()
         end
     end
 
@@ -2043,6 +1919,100 @@ qolFrame:SetScript("OnEvent", function(self)
         end
     end
 
+    if not EllesmereUI.IS_FOREVER then
+        local function EndHiddenBanner()
+            if not (EllesmereUIDB and EllesmereUIDB.hideBanners) then return end
+            local current = TopBannerMgr.currentBanner
+            local f = current and current.frame
+            if not f then return end
+            if f == BossBanner then
+                -- The banner's own right-click dismiss: its state stays mid-show, so
+                -- no loot banner (or its sound) starts for this encounter; the next
+                -- boss kill starts it fresh.
+                BossBanner_Stop(f)
+                TopBannerManager_BannerFinished()
+            else
+                ns.EndEventToast()
+            end
+        end
+
+        local bannerHooks = false
+        EllesmereUI._applyHideBanners = function()
+            if not (EllesmereUIDB and EllesmereUIDB.hideBanners) then return end
+            if not bannerHooks then
+                bannerHooks = true
+                hooksecurefunc("TopBannerManager_Show", EndHiddenBanner)
+                hooksecurefunc("TopBannerManager_BannerFinished", EndHiddenBanner)
+            end
+            EndHiddenBanner()
+        end
+
+        local TOAST_KINDS = {
+            { key = "hideAlertToastsLoot", default = true, systems = {
+                LootAlertSystem, LootUpgradeAlertSystem, MoneyWonAlertSystem,
+                HonorAwardedAlertSystem, LegendaryItemAlertSystem,
+            } },
+            { key = "hideAlertToastsAchievements", systems = {
+                AchievementAlertSystem, CriteriaAlertSystem,
+            } },
+            { key = "hideAlertToastsHousing", systems = {
+                HousingItemEarnedAlertFrameSystem, InitiativeTaskCompleteAlertFrameSystem,
+            } },
+        }
+        local kindOf = {}
+        for i = 1, #TOAST_KINDS do
+            local kind = TOAST_KINDS[i]
+            for j = 1, #kind.systems do kindOf[kind.systems[j]] = kind end
+        end
+
+        local function KindHidden(kind)
+            local db = EllesmereUIDB
+            if not (db and db.hideAlertToasts) then return false end
+            local v = db[kind.key]
+            if v == nil then return kind.default or false end
+            return v
+        end
+
+        local hidingToasts = false
+
+        local function FirstShownToast(system)
+            for frame in system.alertFramePool:EnumerateActive() do
+                if frame:IsShown() then return frame end
+            end
+        end
+
+        local function HideAlertToasts(system)
+            if hidingToasts or not KindHidden(kindOf[system]) then return end
+            hidingToasts = true
+            local frame = FirstShownToast(system)
+            while frame do
+                frame:Hide()
+                frame = FirstShownToast(system)
+            end
+            hidingToasts = false
+        end
+
+        local hooked = {}
+        EllesmereUI._applyHideAlertToasts = function()
+            for i = 1, #TOAST_KINDS do
+                local kind = TOAST_KINDS[i]
+                if KindHidden(kind) then
+                    for j = 1, #kind.systems do
+                        local system = kind.systems[j]
+                        if not hooked[system] then
+                            hooked[system] = true
+                            hooksecurefunc(system, "ShowAlert", HideAlertToasts)
+                        end
+                        HideAlertToasts(system)
+                    end
+                end
+            end
+        end
+
+        EllesmereUI._applyHideBanners()
+        EllesmereUI._applyHideAlertToasts()
+    end
+
     ---------------------------------------------------------------------------
     --  Instance Reset Announce -- after a successful /reset, posts to instance
     --  chat so the group knows it's ready to re-enter.
@@ -2123,7 +2093,7 @@ qolFrame:SetScript("OnEvent", function(self)
                                        EllesmereUIDB.instanceResetAnnounceMsg ~= "")
                                       and EllesmereUIDB.instanceResetAnnounceMsg
                                       or "Instance has been reset - you can re-enter now!"
-                    SendChatMessage("[EUI] " .. customMsg, channel)
+                    C_ChatInfo.SendChatMessage("[EUI] " .. customMsg, channel)
                 end)
             elseif MatchesAny(msg, FAIL_PATTERNS) then
                 if resetFailPending then return end
@@ -2131,7 +2101,7 @@ qolFrame:SetScript("OnEvent", function(self)
                 C_Timer.After(0.3, function()
                     resetFailPending = false
                     local channel = IsInRaid() and "RAID" or "PARTY"
-                    SendChatMessage("[EUI] Reset failed - there are still players inside the instance.", channel)
+                    C_ChatInfo.SendChatMessage("[EUI] Reset failed - there are still players inside the instance.", channel)
                 end)
             end
         end)
@@ -2196,25 +2166,41 @@ end)
 -------------------------------------------------------------------------------
 --  Guild Chat Privacy
 --  Streamer feature: overlay on CommunitiesFrame guild chat, click to reveal.
+--  While covered the chat text itself is hidden (the message frame's own
+--  alpha at 0) and the cover hangs from the chat panel, so a window fade
+--  (Relaxed Animations) never shows the chat through the half-faded cover.
 -------------------------------------------------------------------------------
 do
     local overlay
+    local hiddenMF, hiddenAlpha
+    local function Reveal()
+        if overlay then overlay:Hide() end
+        if hiddenMF then
+            hiddenMF:SetAlpha(hiddenAlpha)
+            hiddenMF, hiddenAlpha = nil, nil
+        end
+    end
+
     local function ShowOverlay()
         if not overlay then return end
         if not (EllesmereUIDB and EllesmereUIDB.guildChatPrivacy) then return end
         local cf = CommunitiesFrame
         if not cf or not cf.Chat or not cf.Chat.MessageFrame then return end
         local mf = cf.Chat.MessageFrame
-        overlay:SetParent(mf)
+        overlay:SetParent(cf.Chat)
         overlay:SetAllPoints(mf)
         overlay:SetFrameLevel(mf:GetFrameLevel() + 20)
         overlay:Show()
+        if hiddenMF ~= mf then
+            hiddenMF, hiddenAlpha = mf, mf:GetAlpha()
+            mf:SetAlpha(0)
+        end
     end
 
     local function ApplyGuildChatPrivacy()
         local enabled = EllesmereUIDB and EllesmereUIDB.guildChatPrivacy
         if not enabled then
-            if overlay then overlay:Hide() end
+            Reveal()
             return
         end
 
@@ -2229,9 +2215,7 @@ do
             txt:SetPoint("CENTER")
             txt:SetText("Click to Show")
             txt:SetTextColor(0.7, 0.7, 0.7, 1)
-            overlay:SetScript("OnClick", function(self)
-                self:Hide()
-            end)
+            overlay:SetScript("OnClick", Reveal)
         end
 
         if CommunitiesFrame then
@@ -2264,6 +2248,51 @@ do
     f:SetScript("OnEvent", function(self)
         self:UnregisterAllEvents()
         ApplyGuildChatPrivacy()
+    end)
+end
+
+-------------------------------------------------------------------------------
+--  Auto-Accept Resurrection
+--  Accepts res requests automatically. A res from a caster in combat (a
+--  battle res) is left to the player unless the combat option is on.
+-------------------------------------------------------------------------------
+do
+    local IsSecret = EllesmereUI.IsSecret
+    local frame
+
+    -- A secret or unreadable answer counts as in combat.
+    local function CasterInCombat(caster)
+        if not caster then return false end
+        local ok, v = pcall(UnitAffectingCombat, caster)
+        if not ok or IsSecret(v) then return true end
+        return v and true or false
+    end
+
+    local function OnEvent(_, _, caster)
+        if not EllesmereUIDB.autoAcceptResCombat and CasterInCombat(caster) then return end
+        AcceptResurrect()
+    end
+
+    local function ApplyAutoAcceptRes()
+        local on = EllesmereUIDB and EllesmereUIDB.autoAcceptRes
+        if on and not frame then
+            frame = CreateFrame("Frame")
+            frame:SetScript("OnEvent", OnEvent)
+        end
+        if not frame then return end
+        if on then
+            frame:RegisterEvent("RESURRECT_REQUEST")
+        else
+            frame:UnregisterEvent("RESURRECT_REQUEST")
+        end
+    end
+    EllesmereUI._applyAutoAcceptRes = ApplyAutoAcceptRes
+
+    local f = CreateFrame("Frame")
+    f:RegisterEvent("PLAYER_LOGIN")
+    f:SetScript("OnEvent", function(self)
+        self:UnregisterAllEvents()
+        if EllesmereUIDB and EllesmereUIDB.autoAcceptRes then ApplyAutoAcceptRes() end
     end)
 end
 
@@ -2425,6 +2454,7 @@ do
     function UpdateSecondaryStats()
         if not statsFrame or not statsFrame:IsShown() then return end
         statUnreadable = false
+        if FV then FV.missing = nil end
         if not statsFrame._classHex then
             -- Cache ONLY a resolved class color: caching the white fallback
             -- here left class-colored labels white for the whole session
@@ -2666,7 +2696,7 @@ do
         -- anySecret deliberately does NOT arm it: that clears on
         -- PLAYER_REGEN_ENABLED, and spending the budget on a whole fight would
         -- leave none for the settle that actually needs it.
-        if statUnreadable or staleSize then
+        if statUnreadable or staleSize or (FV and FV.missing) then
             ArmSecretHeal()
         else
             statsFrame._secretHeals = nil
@@ -3205,6 +3235,7 @@ end
 
 -------------------------------------------------------------------------------
 --  Durability Warning
+--  Its settings are per profile (EllesmereUI.QoLExtrasGet / QoLExtrasSet).
 -------------------------------------------------------------------------------
 do
     local durWarnOverlay
@@ -3226,20 +3257,20 @@ do
 
         local function ApplySettings()
             durWarnOverlay:ClearAllPoints()
-            local pos = EllesmereUIDB and EllesmereUIDB.durWarnPos
+            local pos = EllesmereUI.QoLExtrasGet("durWarnPos")
             if pos and pos.point then
                 durWarnOverlay:SetPoint(pos.point, UIParent, pos.relPoint or pos.point, pos.x or 0, pos.y or 250)
             else
-                local yOff = EllesmereUIDB and EllesmereUIDB.durWarnYOffset or 250
+                local yOff = EllesmereUI.QoLExtrasGet("durWarnYOffset") or 250
                 durWarnOverlay:SetPoint("CENTER", UIParent, "CENTER", 0, yOff)
             end
             durWarnOverlay:SetScale(1)
 
             local fontPath = EllesmereUI.GetFontPath("extras")
-            local durSz = (EllesmereUIDB and EllesmereUIDB.durWarnTextSize) or 30
+            local durSz = EllesmereUI.QoLExtrasGet("durWarnTextSize") or 30
             fs:SetFont(fontPath, durSz, EllesmereUI.GetFontOutlineFlag("extras"))
 
-            local c = EllesmereUIDB and EllesmereUIDB.durWarnColor
+            local c = EllesmereUI.QoLExtrasGet("durWarnColor")
             if c then
                 fs:SetTextColor(c.r, c.g, c.b, 1)
             else
@@ -3295,22 +3326,37 @@ do
 
     local function CheckDurabilityAndShow()
         if not EllesmereUIDB then return end
-        if EllesmereUIDB.repairWarning == false then
+        if EllesmereUI.QoLExtrasGet("repairWarning") == false then
             if durWarnOverlay then durWarnOverlay:Hide() end
             return
         end
         if InCombatLockdown() then return end
 
+        -- WoW Forever: each throw spends one point of a thrown weapon's
+        -- durability, so it counts remaining throws rather than wear.
+        -- Skipped unless the player turned Ignore Thrown Weapons off.
+        local thrownSlot
+        if EllesmereUI.IS_FOREVER and EllesmereUI.QoLExtrasGet("durWarnIgnoreThrown") ~= false then
+            local rangedSlot = GetInventorySlotInfo("RangedSlot")
+            local itemID = rangedSlot and GetInventoryItemID("player", rangedSlot)
+            if itemID then
+                local _, _, _, _, _, classID, subclassID = C_Item.GetItemInfoInstant(itemID)
+                if classID == Enum.ItemClass.Weapon and subclassID == Enum.ItemWeaponSubclass.Thrown then
+                    thrownSlot = rangedSlot
+                end
+            end
+        end
+
         local lowestDur = 100
         for slot = 1, 18 do
             local cur, mx = GetInventoryItemDurability(slot)
-            if cur and mx and mx > 0 then
+            if cur and mx and mx > 0 and slot ~= thrownSlot then
                 local pct = (cur / mx) * 100
                 if pct < lowestDur then lowestDur = pct end
             end
         end
 
-        if lowestDur < (EllesmereUIDB.durWarnThreshold or 40) then
+        if lowestDur < (EllesmereUI.QoLExtrasGet("durWarnThreshold") or 40) then
             CreateDurabilityWarning()
             durWarnOverlay._show(lowestDur)
         elseif durWarnOverlay then
@@ -3338,7 +3384,7 @@ do
 
     -- Events registered only while enabled; toggle re-syncs live, and one immediate check on enable surfaces an already-low item.
     EllesmereUI._syncDurWarnEvents = function()
-        if EllesmereUIDB and EllesmereUIDB.repairWarning == false then
+        if EllesmereUI.QoLExtrasGet("repairWarning") == false then
             repairWarnFrame:UnregisterAllEvents()
             if durWarnOverlay then durWarnOverlay:Hide() end
         else
@@ -3351,7 +3397,14 @@ do
             CheckDurabilityAndShow()
         end
     end
-    EllesmereUI._syncDurWarnEvents()
+    -- At login, once the profile is readable: the switch follows profiles.
+    local boot = CreateFrame("Frame")
+    boot:RegisterEvent("PLAYER_LOGIN")
+    boot:SetScript("OnEvent", function(self)
+        self:UnregisterAllEvents()
+        self:SetScript("OnEvent", nil)
+        EllesmereUI._syncDurWarnEvents()
+    end)
 end
 
 -------------------------------------------------------------------------------
@@ -3769,11 +3822,11 @@ do
         vBar:SetPoint("CENTER", crosshairFrame, "CENTER", 0, 0)
         vBar:SetColorTexture(cr, cg, cb, ca)
 
-        -- Base colour for out-of-range recolor; melee state resets so OnUpdate re-applies the range colour next tick if still needed.
+        -- Base color for out-of-range recolor; melee state resets so OnUpdate re-applies the range color next tick if still needed.
         crosshairFrame._normalColor = { r = cr, g = cg, b = cb, a = ca }
         crosshairFrame._meleeActive = false
 
-        -- Pixel border: a slightly larger bar of border colour behind each arm.
+        -- Pixel border: a slightly larger bar of border color behind each arm.
         if bSize and bSize > 0 then
             local bp = PP.Scale(bSize)
             local br, bg, bb, ba = bc.r or 0, bc.g or 0, bc.b or 0, bc.a or 1
@@ -3943,6 +3996,60 @@ do
                 end
             end)
         end
+    end
+end
+
+-------------------------------------------------------------------------------
+--  Transparent World Map Sidebars: the black beside the maximized world map goes
+--  to the chosen opacity (clear by default) and, with Click Through on
+--  (mapSidebarsClickThrough, on by default), lets the mouse through to the
+--  world. Blizzard only shows and hides BlackoutFrame, so the change holds
+--  until turned off. Not offered on WoW Forever: Forever Essentials has its
+--  own map background option there.
+-------------------------------------------------------------------------------
+if not EllesmereUI.IS_FOREVER then
+    local loader
+    local applied = false
+    local mouseHeld = false
+    local mouseWas
+
+    function EllesmereUI._applyMapSidebars()
+        local on = EllesmereUIDB and EllesmereUIDB.mapSidebarsClear == true
+        if not (on or applied or mouseHeld or loader) then return end
+        -- The world map loads on demand.
+        if not C_AddOns.IsAddOnLoaded("Blizzard_WorldMap") then
+            if on and not loader then
+                loader = CreateFrame("Frame")
+                loader:SetScript("OnEvent", function(self, _, name)
+                    if name ~= "Blizzard_WorldMap" then return end
+                    self:UnregisterEvent("ADDON_LOADED")
+                    EllesmereUI._applyMapSidebars()
+                end)
+            end
+            if on then loader:RegisterEvent("ADDON_LOADED") else loader:UnregisterEvent("ADDON_LOADED") end
+            return
+        end
+        if not (on or applied or mouseHeld) then return end
+        local b = WorldMapFrame.BlackoutFrame
+        if not (b and b.Blackout) then return end
+        -- The opacity applies at once, in combat too.
+        b.Blackout:SetAlpha(on and (EllesmereUIDB.mapSidebarsOpacity or 0) / 100 or 1)
+        applied = on
+        local through = (on and EllesmereUIDB.mapSidebarsClickThrough ~= false) or false
+        if through == mouseHeld then return end
+        -- The frame's mouse changes hands out of combat only. The wheel already
+        -- passes through: the frame never takes it.
+        if InCombatLockdown() then
+            ns.CombatQueue.Defer("MapSidebars", EllesmereUI._applyMapSidebars)
+            return
+        end
+        if through then
+            mouseWas = b:IsMouseEnabled()
+            b:EnableMouse(false)
+        else
+            b:EnableMouse(mouseWas)
+        end
+        mouseHeld = through
     end
 end
 
@@ -4193,24 +4300,44 @@ do
     end
 
     local HideButtonsUnder
-    local function ScanChildren(...)
+    local function ScanChildren(depth, ...)
         for i = 1, select("#", ...) do
-            HideButtonsUnder((select(i, ...)))
+            HideButtonsUnder((select(i, ...)), depth)
         end
     end
     -- Some Blizzard frame trees refuse GetChildren from insecure code with a usage
     -- error (house editor list rows do). This walk runs inside a ShowUIPanel hooksecurefunc, so an uncaught
     -- error would abort the panel's caller. pcall per node: a refusing frame
     -- skips only its subtree, siblings still get scanned; ScanFrame is hoisted so pcall allocates nothing per node.
-    local function ScanFrame(root)
-        ScanChildren(root:GetChildren())
+    local function ScanFrame(root, depth)
+        ScanChildren(depth + 1, root:GetChildren())
     end
-    function HideButtonsUnder(root)
+    -- scanCap: the deepest level a walk enters below its window (nil: the whole tree).
+    local scanCap
+    function HideButtonsUnder(root, depth)
         if not root then return end
         local fp = GetFingerprint()
         if not fp then return end
+        depth = depth or 0
         if root.ShowTooltip == fp then HideButton(root) end
-        if root.GetChildren then pcall(ScanFrame, root) end
+        if root.GetChildren and not (scanCap and depth >= scanCap) then pcall(ScanFrame, root, depth) end
+    end
+
+    -- A window's whole tree is walked on its first open only (the talent tree and
+    -- the friends list hold thousands of frames, and the walk ran on every open).
+    -- Blizzard declares each "i" button in its window's XML, built with the window,
+    -- one or two levels below it; a later open walks those two levels alone.
+    local SHALLOW = 2
+    local scannedRoots = setmetatable({}, { __mode = "k" })
+    local function ScanPanel(frame)
+        if scannedRoots[frame] then
+            scanCap = SHALLOW
+            HideButtonsUnder(frame)
+            scanCap = nil
+        else
+            scannedRoots[frame] = true
+            HideButtonsUnder(frame)
+        end
     end
 
     local function RestoreButtons()
@@ -4219,6 +4346,8 @@ do
             btn:EnableMouse(true)
             hiddenByUs[btn] = nil
         end
+        -- Turned on again, every window is walked whole at its next open.
+        wipe(scannedRoots)
     end
 
     -- Core hooks (HelpTip + ShowUIPanel) install once, only via ApplyHideTutorials; each body also gates on Enabled().
@@ -4234,7 +4363,7 @@ do
         if ShowUIPanel then
             hooksecurefunc("ShowUIPanel", function(frame)
                 if Enabled() and frame then
-                    HideButtonsUnder(frame)
+                    ScanPanel(frame)
                     HideOpenTips()
                 end
             end)
@@ -4298,6 +4427,7 @@ end
 --  Group Death Announcer -- shows a center-screen "<name> DIED!" alert on a
 --  party/raid death. Midnight has no combat log, so deaths are detected by polling
 --  group units for an alive->dead transition (feign/own death excluded). No ticker runs while off or solo.
+--  Its settings and spot are per profile (EllesmereUI.QoLExtrasGet / QoLExtrasSet).
 -------------------------------------------------------------------------------
 do
     local POLL_INTERVAL = 0.35
@@ -4309,6 +4439,43 @@ do
 
     local DEFAULT_TEXT_SIZE = 34
 
+    local ROLE_ICON_ATLAS = {
+        TANK    = "UI-LFG-RoleIcon-Tank",
+        HEALER  = "UI-LFG-RoleIcon-Healer",
+        DAMAGER = "UI-LFG-RoleIcon-DPS",
+    }
+    local SKULL_ICON_MARKUP = "|TInterface\\TargetingFrame\\UI-RaidTargetingIcon_8:0|t"
+
+    local function RoleIconEnabled()
+        return EllesmereUI.QoLExtrasGet("groupDeathRoleIcon") and true or false
+    end
+
+    -- A missing, unknown or secret role keeps the skull.
+    local function RoleIconMarkup(role, size)
+        if not RoleIconEnabled() then return SKULL_ICON_MARKUP end
+        role = EllesmereUI.PlainString(role)
+        local atlas = role and ROLE_ICON_ATLAS[role]
+        if not atlas then return SKULL_ICON_MARKUP end
+        local px = math.floor(size * 0.5 + 0.5)
+        return CreateAtlasMarkup(atlas, px, px)
+    end
+
+    -- The player's own role for the options previews: the assigned one, else
+    -- (retail) the spec's. WoW Forever has no specs, so there only an
+    -- assigned role shows, as in a real alert.
+    local function PlayerRole()
+        if not RoleIconEnabled() then return nil end
+        local role = EllesmereUI.PlainString(UnitGroupRolesAssigned("player"))
+        if (not role or role == "NONE") and not EllesmereUI.IS_FOREVER then
+            local spec = C_SpecializationInfo.GetSpecialization()
+            if spec then
+                local _, _, _, _, specRole = C_SpecializationInfo.GetSpecializationInfo(spec)
+                role = EllesmereUI.PlainString(specRole) or role
+            end
+        end
+        return role
+    end
+
     -- Configured font size + saved position (default center-top).
     local function ApplyOverlaySettings()
         if not alertOverlay then return end
@@ -4319,13 +4486,14 @@ do
         if not outline:find("OUTLINE") then
             outline = (outline == "") and "OUTLINE" or (outline .. ", OUTLINE")
         end
-        local size = (EllesmereUIDB and EllesmereUIDB.groupDeathTextSize) or DEFAULT_TEXT_SIZE
-        alertOverlay._text:SetFont(fontPath, size, outline)
+        local size = EllesmereUI.QoLExtrasGet("groupDeathTextSize") or DEFAULT_TEXT_SIZE
+        -- A font family: the alert shows a group member's name, in any script
+        EllesmereUI.SetFontFamily(alertOverlay._text, fontPath, size, outline, false)
         -- Keep the frame (and unlock-mode mover) sized to the alert text, not a fixed wide box.
         alertOverlay:SetSize(size * 7, size + 14)
 
         alertOverlay:ClearAllPoints()
-        local pos = EllesmereUIDB and EllesmereUIDB.groupDeathAlertPos
+        local pos = EllesmereUI.QoLExtrasGet("groupDeathAlertPos")
         if pos and pos.point then
             alertOverlay:SetPoint(pos.point, UIParent, pos.relPoint or pos.point, pos.x or 0, pos.y or 0)
         else
@@ -4363,7 +4531,7 @@ do
         alertOverlay:Hide()
     end
 
-    local function ShowAlert(name, classToken)
+    local function ShowAlert(name, classToken, role)
         if not name then return end
         CreateAlertOverlay()
         ApplyOverlaySettings()
@@ -4373,8 +4541,9 @@ do
         if c then
             colored = "|c" .. (c.colorStr or "ffffffff") .. name .. "|r"
         end
-        local skull = "|TInterface\\TargetingFrame\\UI-RaidTargetingIcon_8:0|t"
-        alertOverlay._text:SetText(skull .. " " .. colored .. " |cffff2020DIED!|r")
+        local size = EllesmereUI.QoLExtrasGet("groupDeathTextSize") or DEFAULT_TEXT_SIZE
+        local icon = RoleIconMarkup(role, size)
+        alertOverlay._text:SetText(icon .. " " .. EllesmereUI.Lf("%1$s |cffff2020DIED!|r", colored))
 
         alertOverlay._ag:Stop()
         alertOverlay:SetAlpha(1)
@@ -4395,7 +4564,7 @@ do
     EllesmereUI._groupDeathSoundOrder = GROUP_DEATH_SOUND_ORDER
 
     local function PlayDeathSound()
-        local key = EllesmereUIDB and EllesmereUIDB.groupDeathSoundKey
+        local key = EllesmereUI.QoLExtrasGet("groupDeathSoundKey")
         if not key or key == "none" then return end
         local path = GROUP_DEATH_SOUND_PATHS[key]
         if path then PlaySoundFile(path, "Master") end
@@ -4432,9 +4601,9 @@ do
     end
 
     local function Poll()
-        if not (EllesmereUIDB and EllesmereUIDB.announceGroupDeaths) then return end
+        if not EllesmereUI.QoLExtrasGet("announceGroupDeaths") then return end
         local seen = {}
-        local newlyDeadName, newlyDeadClass, newlyDeadCount
+        local newlyDeadName, newlyDeadClass, newlyDeadUnit, newlyDeadCount
         ForEachGroupUnit(function(u)
             local guid = UnitGUID(u)
             if not guid then return end
@@ -4447,6 +4616,7 @@ do
                 local _, classToken = UnitClass(u)
                 newlyDeadName = UnitName(u)
                 newlyDeadClass = classToken
+                newlyDeadUnit = u
                 newlyDeadCount = (newlyDeadCount or 0) + 1
             end
             deadState[guid] = dead
@@ -4456,7 +4626,9 @@ do
         end
         -- One alert per poll (extra ShowAlert calls would just clobber each other) and at most one throttled sound.
         if newlyDeadCount then
-            ShowAlert(newlyDeadName, newlyDeadClass)
+            -- The role is read only for the death that shows, and only with Role Icon on.
+            local role = RoleIconEnabled() and UnitGroupRolesAssigned(newlyDeadUnit) or nil
+            ShowAlert(newlyDeadName, newlyDeadClass, role)
             TryPlayDeathSound()
         end
     end
@@ -4475,7 +4647,7 @@ do
     end
 
     local function UpdateActive()
-        if EllesmereUIDB and EllesmereUIDB.announceGroupDeaths and IsInGroup() then
+        if EllesmereUI.QoLExtrasGet("announceGroupDeaths") and IsInGroup() then
             StartTicker()
         else
             StopTicker()
@@ -4483,7 +4655,7 @@ do
     end
 
     local function ApplyAnnounceGroupDeaths()
-        local on = EllesmereUIDB and EllesmereUIDB.announceGroupDeaths
+        local on = EllesmereUI.QoLExtrasGet("announceGroupDeaths")
         if on and not installed then
             watcher:RegisterEvent("GROUP_ROSTER_UPDATE")
             watcher:RegisterEvent("PLAYER_ENTERING_WORLD")
@@ -4499,23 +4671,21 @@ do
     -- Fires a sample alert (with sound) so the look/sound can be checked without a real death; uses your own name/class as preview text.
     EllesmereUI._announceGroupDeathsPreview = function()
         local _, classToken = UnitClass("player")
-        ShowAlert(UnitName("player"), classToken)
+        ShowAlert(UnitName("player"), classToken, PlayerRole())
         PlayDeathSound()
     end
 
     -- Visual-only preview (used by the Text Size slider so dragging it doesn't repeatedly fire the sound).
     EllesmereUI._groupDeathShowVisual = function()
         local _, classToken = UnitClass("player")
-        ShowAlert(UnitName("player"), classToken)
+        ShowAlert(UnitName("player"), classToken, PlayerRole())
     end
 
     EllesmereUI._groupDeathPlaySound = PlayDeathSound
 
-    -- Re-apply font size/position (called from the Text Size slider and from unlock mode on saved-position change).
-    EllesmereUI._applyGroupDeathAlert = function()
-        CreateAlertOverlay()
-        ApplyOverlaySettings()
-    end
+    -- Re-apply font size and position to an alert that has been built (the Text Size sliders, a
+    -- profile switch). One never shown is not built here: it takes its settings as it first shows.
+    EllesmereUI._applyGroupDeathAlert = ApplyOverlaySettings
 
     -- Register the alert with Unlock Mode so its position can be dragged.
     C_Timer.After(2, function()
@@ -4530,31 +4700,30 @@ do
                 order    = 720,
                 noResize = true,
                 isHidden = function()
-                    return not (EllesmereUIDB and EllesmereUIDB.announceGroupDeaths)
+                    return not EllesmereUI.QoLExtrasGet("announceGroupDeaths")
                 end,
                 getFrame = function()
                     CreateAlertOverlay()
                     return alertOverlay
                 end,
                 getSize = function()
-                    local size = (EllesmereUIDB and EllesmereUIDB.groupDeathTextSize) or DEFAULT_TEXT_SIZE
+                    local size = EllesmereUI.QoLExtrasGet("groupDeathTextSize") or DEFAULT_TEXT_SIZE
                     return size * 7, size + 14
                 end,
                 savePos = function(_, point, relPoint, x, y)
                     if not point then return end
-                    if not EllesmereUIDB then EllesmereUIDB = {} end
-                    EllesmereUIDB.groupDeathAlertPos = { point = point, relPoint = relPoint, x = x, y = y }
+                    EllesmereUI.QoLExtrasSet("groupDeathAlertPos", { point = point, relPoint = relPoint, x = x, y = y })
                     if alertOverlay and not EllesmereUI._unlockActive then
                         ApplyOverlaySettings()
                     end
                 end,
                 loadPos = function()
-                    local pos = EllesmereUIDB and EllesmereUIDB.groupDeathAlertPos
+                    local pos = EllesmereUI.QoLExtrasGet("groupDeathAlertPos")
                     if pos and pos.point then return pos end
                     return { point = "CENTER", relPoint = "CENTER", x = 0, y = 180 }
                 end,
                 clearPos = function()
-                    if EllesmereUIDB then EllesmereUIDB.groupDeathAlertPos = nil end
+                    EllesmereUI.QoLExtrasSet("groupDeathAlertPos", false)
                     if alertOverlay then ApplyOverlaySettings() end
                 end,
                 applyPos = function()
@@ -4577,7 +4746,7 @@ do
         -- already present; the tables are the same ones options and PlayDeathSound read.
         EllesmereUI.AppendSharedMediaSounds(
             GROUP_DEATH_SOUND_PATHS, GROUP_DEATH_SOUND_NAMES, GROUP_DEATH_SOUND_ORDER)
-        if EllesmereUIDB and EllesmereUIDB.announceGroupDeaths then
+        if EllesmereUI.QoLExtrasGet("announceGroupDeaths") then
             ApplyAnnounceGroupDeaths()
         end
     end)
@@ -4588,7 +4757,8 @@ end
 --  transition has its own text/color (custom or class color); one Text Size
 --  applies to both. "Show On" selects enter/leave/both. The text is drawn by
 --  the shared alert anchor (EllesmereUIQoL_Alerts.lua), which also owns the
---  Unlock Mode position. No events registered unless enabled.
+--  Unlock Mode position. No events registered unless enabled. Its settings are
+--  per profile (EllesmereUI.QoLExtrasGet / QoLExtrasSet), as every alert's are.
 -------------------------------------------------------------------------------
 do
     local watcher
@@ -4603,24 +4773,23 @@ do
 
     -- Effective color for a transition: player's class color when the class-color toggle is on, else the stored custom color.
     local function ResolveColor(which)
-        local db = EllesmereUIDB
-        local useClass = db and db[which == "leave" and "combatAlertLeaveUseClassColor" or "combatAlertEnterUseClassColor"]
+        local Get = EllesmereUI.QoLExtrasGet
+        local useClass = Get(which == "leave" and "combatAlertLeaveUseClassColor" or "combatAlertEnterUseClassColor")
         if useClass then
             local _, classToken = UnitClass("player")
             local c = classToken and RAID_CLASS_COLORS and RAID_CLASS_COLORS[classToken]
             if c then return c.r, c.g, c.b end
         end
-        local c = (db and db[which == "leave" and "combatAlertLeaveColor" or "combatAlertEnterColor"])
+        local c = Get(which == "leave" and "combatAlertLeaveColor" or "combatAlertEnterColor")
             or (which == "leave" and DEFAULTS.leaveColor or DEFAULTS.enterColor)
         return c.r, c.g, c.b
     end
 
     local function AlertText(which)
-        local db = EllesmereUIDB
         if which == "leave" then
-            return (db and db.combatAlertLeaveText) or DEFAULTS.leaveText
+            return EllesmereUI.QoLExtrasGet("combatAlertLeaveText") or DEFAULTS.leaveText
         end
-        return (db and db.combatAlertEnterText) or DEFAULTS.enterText
+        return EllesmereUI.QoLExtrasGet("combatAlertEnterText") or DEFAULTS.enterText
     end
 
     local function ShowAlert(which, preview)
@@ -4629,9 +4798,8 @@ do
     end
 
     local function OnCombatEvent(_, event)
-        local db = EllesmereUIDB
-        if not (db and db.combatAlertEnabled) then return end
-        local mode = db.combatAlertMode or "both"
+        if not EllesmereUI.QoLExtrasGet("combatAlertEnabled") then return end
+        local mode = EllesmereUI.QoLExtrasGet("combatAlertMode") or "both"
         if event == "PLAYER_REGEN_DISABLED" then
             if mode ~= "leave" then ShowAlert("enter") end
         elseif event == "PLAYER_REGEN_ENABLED" then
@@ -4640,7 +4808,7 @@ do
     end
 
     local function ApplyCombatAlert()
-        local on = EllesmereUIDB and EllesmereUIDB.combatAlertEnabled
+        local on = EllesmereUI.QoLExtrasGet("combatAlertEnabled")
         if on and not installed then
             watcher:RegisterEvent("PLAYER_REGEN_DISABLED")
             watcher:RegisterEvent("PLAYER_REGEN_ENABLED")
@@ -4667,7 +4835,7 @@ do
     boot:RegisterEvent("PLAYER_LOGIN")
     boot:SetScript("OnEvent", function(self)
         self:UnregisterAllEvents()
-        if EllesmereUIDB and EllesmereUIDB.combatAlertEnabled then
+        if EllesmereUI.QoLExtrasGet("combatAlertEnabled") then
             ApplyCombatAlert()
         end
     end)
@@ -4678,8 +4846,12 @@ end
 --  Unlock Mode. Default format is the item-ladder bracket ("30-35"); optional
 --  "30+" (spell-ladder lower bound) or "30" (minimum yards). Answers come from
 --  the shared engine (EllesmereUI_Range.lua), activated only while enabled. Color by yard bracket. Off by default.
+--  Its settings (the switch, format, alignment, size, strata and position) are per profile,
+--  through the extras store the FPS counter and Secondary Stats use: a profile that never
+--  set a key reads the account-wide value saved before the text followed profiles.
 -------------------------------------------------------------------------------
 do
+    local Get, Set = EllesmereUI.QoLExtrasGet, EllesmereUI.QoLExtrasSet
     local distFrame
     local drv
     local evt
@@ -4691,13 +4863,13 @@ do
     local DEFAULT_POS = { point = "CENTER", relPoint = "CENTER", x = 0, y = 120 }
 
     local function GetFormat()
-        local f = EllesmereUIDB and EllesmereUIDB.targetDistanceFormat
+        local f = Get("targetDistanceFormat")
         if f == "plus" or f == "min" or f == "range" then return f end
         return DEFAULT_FORMAT
     end
 
     local function GetAlign()
-        local a = EllesmereUIDB and EllesmereUIDB.targetDistanceAlign
+        local a = Get("targetDistanceAlign")
         if a == "LEFT" or a == "CENTER" or a == "RIGHT" then return a end
         return DEFAULT_ALIGN
     end
@@ -4770,10 +4942,10 @@ do
         if not outline:find("OUTLINE") then
             outline = (outline == "") and "OUTLINE" or (outline .. ", OUTLINE")
         end
-        local size = (EllesmereUIDB and EllesmereUIDB.targetDistanceTextSize) or DEFAULT_TEXT_SIZE
+        local size = Get("targetDistanceTextSize") or DEFAULT_TEXT_SIZE
         -- HIGH = the pre-setting strata, so existing installs keep their look; the
         -- setting is the opt-in to sit lower (e.g. under the bank window).
-        local strata = (EllesmereUIDB and EllesmereUIDB.targetDistanceStrata) or "HIGH"
+        local strata = Get("targetDistanceStrata") or "HIGH"
         local align = GetAlign()
         distFrame._text:SetFont(fontPath, size, outline)
         distFrame._text:SetJustifyH(align)
@@ -4789,7 +4961,7 @@ do
         end
 
         distFrame:ClearAllPoints()
-        local pos = EllesmereUIDB and EllesmereUIDB.targetDistancePos
+        local pos = Get("targetDistancePos")
         if pos and pos.point then
             distFrame:SetPoint(pos.point, UIParent, pos.relPoint or pos.point, pos.x or 0, pos.y or 0)
         else
@@ -4822,8 +4994,15 @@ do
         distFrame:Show()
     end
 
+    -- The switch as last read (ReadEnabled: login, the options, a profile switch, the
+    -- module reset), so the driver's per-frame gate never asks the settings store.
+    local enabled = false
+    local function ReadEnabled()
+        enabled = Get("targetDistanceEnabled") and true or false
+        return enabled
+    end
     local function IsEnabled()
-        return EllesmereUIDB and EllesmereUIDB.targetDistanceEnabled
+        return enabled
     end
 
     local Tick -- forward decl for StartDriver closures
@@ -4889,7 +5068,7 @@ do
     end
 
     local function ApplyTargetDistance()
-        if IsEnabled() then
+        if ReadEnabled() then
             if not installed then StartDriver() end
             Tick()
             if distFrame then ApplyFrameSettings() end
@@ -4927,24 +5106,24 @@ do
                     return distFrame
                 end,
                 getSize = function()
-                    local size = (EllesmereUIDB and EllesmereUIDB.targetDistanceTextSize) or DEFAULT_TEXT_SIZE
+                    local size = Get("targetDistanceTextSize") or DEFAULT_TEXT_SIZE
                     return size * 5, size + 10
                 end,
                 savePos = function(_, point, relPoint, x, y)
                     if not point then return end
-                    if not EllesmereUIDB then EllesmereUIDB = {} end
-                    EllesmereUIDB.targetDistancePos = { point = point, relPoint = relPoint, x = x, y = y }
+                    Set("targetDistancePos", { point = point, relPoint = relPoint, x = x, y = y })
                     if distFrame and not EllesmereUI._unlockActive then
                         ApplyFrameSettings()
                     end
                 end,
                 loadPos = function()
-                    local pos = EllesmereUIDB and EllesmereUIDB.targetDistancePos
+                    local pos = Get("targetDistancePos")
                     if pos and pos.point then return pos end
                     return { point = DEFAULT_POS.point, relPoint = DEFAULT_POS.relPoint, x = DEFAULT_POS.x, y = DEFAULT_POS.y }
                 end,
                 clearPos = function()
-                    if EllesmereUIDB then EllesmereUIDB.targetDistancePos = nil end
+                    -- false, not nil: an unset key would read the old account-wide spot.
+                    Set("targetDistancePos", false)
                     if distFrame then ApplyFrameSettings() end
                 end,
                 applyPos = function()
@@ -4963,7 +5142,7 @@ do
     boot:SetScript("OnEvent", function(self)
         self:UnregisterAllEvents()
         self:SetScript("OnEvent", nil)
-        if IsEnabled() then ApplyTargetDistance() end
+        if ReadEnabled() then ApplyTargetDistance() end
     end)
 end
 
@@ -5176,7 +5355,7 @@ end
 -------------------------------------------------------------------------------
 --  Equipment Flyout item levels -- Blizzard's gear flyout (hover a character-
 --  sheet slot -> popup of same-slot bag/equipped items) only shows icons; when
---  enabled, overlays each button with the item's level, coloured by quality. Hooks
+--  enabled, overlays each button with the item's level, colored by quality. Hooks
 --  EquipmentFlyout_UpdateItems (after every flyout shape is populated) and reads EllesmereUIDB
 --  live, so the toggle applies to the next flyout with no reload. Toggle: EllesmereUIDB.flyoutItemLevels (Quality of Life -> UI).
 --  EllesmereUIDB.flyoutItemStats adds the stat letters (EllesmereUI.GetItemStatLetters)
@@ -5255,7 +5434,7 @@ do
         local fs = _flyoutFS[button]
         if not fs then
             local font = EllesmereUI._font
-                or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\Expressway.ttf"
+                or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\EUI Highway.ttf"
             local flag = EllesmereUI.SlugFlag("OUTLINE, SLUG")
             fs = button:CreateFontString(nil, "OVERLAY", nil, 7)
             fs:SetFont(font, 12, flag)
@@ -5275,7 +5454,7 @@ do
         local fs = _flyoutStatFS[button]
         if not fs then
             local font = EllesmereUI._font
-                or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\Expressway.ttf"
+                or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\EUI Highway.ttf"
             local flag = EllesmereUI.SlugFlag("OUTLINE, SLUG")
             fs = button:CreateFontString(nil, "OVERLAY", nil, 7)
             fs:SetFont(font, 11, flag)

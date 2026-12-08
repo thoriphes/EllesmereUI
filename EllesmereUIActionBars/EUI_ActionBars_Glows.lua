@@ -25,6 +25,12 @@ local I = ns._internals
 local BAR_CONFIG, buttonToBar, barBaseSize = I.BAR_CONFIG, I.buttonToBar, I.barBaseSize
 local SHAPE_EDGE_SCALES = I.SHAPE_EDGE_SCALES
 local GetButtonActionSlot, MaskFrameTextures = I.GetButtonActionSlot, I.MaskFrameTextures
+-- 12.2 ACCESS [ActionButtonSpellAlertTemplate]: Blizzard's proc alert
+-- (btn.SpellActivationAlert) refuses every call of ours while auras are secret;
+-- each write to it below (UpdateFlipbook, HideGlow, the ShowAlert hook; tagged
+-- the same) skips it then.
+local IS_122 = EllesmereUI.IS_122 == true
+local CanAccessObject = EllesmereUI.CanAccessObject
 
 -------------------------------------------------------------------------------
 --  Custom Proc Glow (FlipBook-based, no LibCustomGlow)
@@ -35,6 +41,7 @@ local GetButtonActionSlot, MaskFrameTextures = I.GetButtonActionSlot, I.MaskFram
 -- Loop glow types: the shared glow styles in their shared order (saved procGlowType
 -- values are shared indices).
 local LOOP_GLOW_TYPES = EllesmereUI.Glows.MakeView({ 1, 2, 3, 4, 5, 6, 7 }).list
+ns.LOOP_GLOW_TYPES = LOOP_GLOW_TYPES
 
 -- Proc start types: the initial burst animation
 local PROC_START_TYPES = {
@@ -58,6 +65,10 @@ local _procState = { hooked = false, active = {} }
 
 local function UpdateFlipbook(btn)
     local region = btn.SpellActivationAlert
+    -- 12.2 ACCESS [ActionButtonSpellAlertTemplate]: an alert that refuses our
+    -- calls is left alone this pass (its alpha 0
+    -- from an earlier pass stays: Blizzard shows the alert but never sets it).
+    if IS_122 and region and not CanAccessObject(region) then region = nil end
     local fd = EFD(btn)
     if region and fd.shapeMask and fd.shapeApplied and not EFD(region).shapeMasked then
         for _, tex in ipairs({region:GetRegions()}) do
@@ -96,7 +107,7 @@ local function UpdateFlipbook(btn)
                 h = h + SHAPE_BTN_EXPAND
             end
             if shape == "cropped" then
-                h = h * 0.80
+                h = h * ns.AB_CropFactor(s)
             end
             _ufBtnW, _ufBtnH = w, h
             resolved = true
@@ -257,6 +268,8 @@ _procState.GetButtonSpellID = function(btn)
     end
     return nil
 end
+-- The Swing Timer swipe (EUI_ActionBars_ForeverSwingSweep.lua) reads it too.
+I.GetButtonSpellID = _procState.GetButtonSpellID
 
 -- Proc glow via SPELL_ACTIVATION_OVERLAY_GLOW_SHOW/HIDE events.
 -- Loops all buttons to find matches by spellID.
@@ -282,7 +295,19 @@ function EAB:HookProcGlow()
             gw:Hide()
         end
         local sa = btn.SpellActivationAlert
-        if sa then sa:SetAlpha(1); sa:Hide() end
+        -- 12.2 ACCESS [ActionButtonSpellAlertTemplate]
+        if IS_122 then
+            -- 12.2: skipped while the alert refuses our calls. On our own art it
+            -- also keeps alpha 0 between procs (the ShowAlert hook below parks it
+            -- on every show anyway), so a proc while auras are secret, when
+            -- nothing of ours can park it, never shows it beside our glow.
+            if sa and CanAccessObject(sa) then
+                if not (EFD(btn).squared and not IsBlizzStyle()) then sa:SetAlpha(1) end
+                sa:Hide()
+            end
+        else
+            if sa then sa:SetAlpha(1); sa:Hide() end
+        end
     end
     local GetButtonSpellID = _procState.GetButtonSpellID
 
@@ -410,7 +435,9 @@ function EAB:HookProcGlow()
         hooksecurefunc(ActionButtonSpellAlertManager, "ShowAlert", function(_, btn)
             if btn and EFD(btn).squared and not IsBlizzStyle()
                and not _procState.active[btn]
-               and btn.SpellActivationAlert then
+               -- 12.2 ACCESS [ActionButtonSpellAlertTemplate]
+               and btn.SpellActivationAlert
+               and (not IS_122 or CanAccessObject(btn.SpellActivationAlert)) then
                 btn.SpellActivationAlert:SetAlpha(0)
             end
         end)
@@ -464,6 +491,70 @@ do
         end
         hf:Hide()
         return hf
+    end
+
+    -- The custom Assisted Highlight glows run on the shared glow engines with
+    -- settings of their own (assistGlow*), never the Custom Proc Glow's.
+    -- Their color: the palette's class color or the picked one; the one
+    -- reader for the live buttons and the Animations page preview.
+    ns._AssistCustomGlowColor = function()
+        local p = EAB.db and EAB.db.profile
+        local c = p and p.assistGlowColor
+        return _G_Glows.ResolveColor(_G_Glows.DeriveColorMode(nil, p and p.assistGlowUseClassColor),
+            c and c.r, c and c.g, c and c.b, 0.15, 0.5, 1)
+    end
+
+    ns._AssistCustomGlowStop = function(btn)
+        local fd = EFD(btn)
+        local wrapper = fd.assistGlowWrapper
+        if wrapper then
+            _G_Glows.StopAllGlows(wrapper)
+            wrapper:Hide()
+        end
+    end
+
+    ns._AssistCustomGlowStart = function(btn, loopIdx, cr, cg, cb, bW, bH)
+        local loopEntry = LOOP_GLOW_TYPES[loopIdx]
+        if not loopEntry then
+            ns._AssistCustomGlowStop(btn)
+            return false
+        end
+
+        local fd = EFD(btn)
+        if not fd.assistGlowWrapper then
+            local wrapper = CreateFrame("Frame", nil, btn)
+            wrapper:SetAllPoints(btn)
+            fd.assistGlowWrapper = wrapper
+        end
+
+        local wrapper = fd.assistGlowWrapper
+        wrapper:SetAllPoints(btn)
+        wrapper:SetFrameLevel(btn:GetFrameLevel() + 15)
+        wrapper:SetAlpha(1)
+
+        local wfd = EFD(wrapper)
+        if fd.shapeMask and fd.shapeApplied and fd.shapeMaskPath then
+            if not wfd.ownMask then wfd.ownMask = wrapper:CreateMaskTexture() end
+            wfd.ownMask:ClearAllPoints()
+            PP.Point(wfd.ownMask, "TOPLEFT", btn, "TOPLEFT", 1, -1)
+            PP.Point(wfd.ownMask, "BOTTOMRIGHT", btn, "BOTTOMRIGHT", -1, 1)
+            wfd.ownMask:SetTexture(fd.shapeMaskPath, "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+            wfd.ownMask:Show()
+        elseif wfd.ownMask then
+            wfd.ownMask:Hide()
+        end
+
+        _G_Glows.StopAllGlows(wrapper)
+        wrapper:Show()
+
+        _G_Glows.StartSpecGlow(wrapper,
+            { style = loopIdx, r = cr, g = cg, b = cb }, bW, bH, "icon", {
+                maskWith = wfd.ownMask and wfd.ownMask:IsShown() and wfd.ownMask or nil,
+                maskPath = fd.shapeMaskPath or SHAPE_MASKS[fd.shapeName or ""],
+                borderPath = SHAPE_BORDERS[fd.shapeName or ""],
+                shapeMask = fd.shapeMask, anchorFrame = btn,
+            })
+        return true
     end
 
     -- Ring teardown alone. Split out of AssistHide because AssistShow also
@@ -552,6 +643,16 @@ do
     -- button that stops being the suggestion (or the CVar going off) must not
     -- leave it invisible for whoever shows it next.
     local function AssistHide(btn)
+        local fd = EFD(btn)
+        if fd.assistCustomActive then
+            ns._AssistCustomGlowStop(btn)
+            fd.assistCustomActive = nil
+            fd.assistCustomType = nil
+            fd.assistCustomMask = nil
+            fd.assistCustomShapeMask = nil
+            fd.assistCustomW, fd.assistCustomH = nil, nil
+            fd.assistCustomR, fd.assistCustomG, fd.assistCustomB = nil, nil, nil
+        end
         ns._AssistRingHide(btn)
         ns._AssistOverlay(btn)
         local bf = btn.AssistedCombatHighlightFrame
@@ -633,9 +734,64 @@ do
     local function AssistShow(btn)
         local fd = EFD(btn)
         local p = EAB.db and EAB.db.profile
-        local style = (p and p.assistGlowStyle) or 1
+        local customType = (p and p.assistGlowType) or 0
+        if customType < 1 or customType > #LOOP_GLOW_TYPES or not LOOP_GLOW_TYPES[customType] then
+            customType = 0
+        end
 
-        -- Tint: always ours, Blizzard never paints one.
+        if customType > 0 and _assistInCombat then
+            if fd.shapeMask and fd.shapeApplied then
+                for si, entry in ipairs(LOOP_GLOW_TYPES) do
+                    if entry.shapeGlow then customType = si; break end
+                end
+            end
+            local ov = fd.assistOverlay
+            if ov and ov:IsShown() then ns._AssistOverlay(btn) end
+            local hf = fd.assistHL
+            if hf and hf:IsShown() then ns._AssistRingHide(btn) end
+
+            local bf = btn.AssistedCombatHighlightFrame
+            if bf then bf:SetAlpha(0) end
+
+            local cr, cg, cb = ns._AssistCustomGlowColor()
+            local bW, bH = btn:GetWidth() or 45, btn:GetHeight() or 45
+            if fd.assistCustomActive
+               and fd.assistCustomType == customType
+               and fd.assistCustomW == bW and fd.assistCustomH == bH
+               and fd.assistCustomMask == fd.shapeMaskPath
+               and fd.assistCustomShapeMask == fd.shapeMask
+               and fd.assistCustomR == cr and fd.assistCustomG == cg and fd.assistCustomB == cb
+               and fd.assistGlowWrapper and fd.assistGlowWrapper:IsShown() then
+                return
+            end
+
+            if ns._AssistCustomGlowStart(btn, customType, cr, cg, cb, bW, bH) then
+                fd.assistCustomActive = true
+                fd.assistCustomType = customType
+                fd.assistCustomW, fd.assistCustomH = bW, bH
+                fd.assistCustomMask = fd.shapeMaskPath
+                fd.assistCustomShapeMask = fd.shapeMask
+                fd.assistCustomR, fd.assistCustomG, fd.assistCustomB = cr, cg, cb
+            end
+            return
+        end
+
+        if fd.assistCustomActive then
+            ns._AssistCustomGlowStop(btn)
+            fd.assistCustomActive = nil
+            fd.assistCustomType = nil
+            fd.assistCustomMask = nil
+            fd.assistCustomShapeMask = nil
+            fd.assistCustomW, fd.assistCustomH = nil, nil
+            fd.assistCustomR, fd.assistCustomG, fd.assistCustomB = nil, nil, nil
+            local bf = btn.AssistedCombatHighlightFrame
+            if bf then bf:SetAlpha(1) end
+        end
+
+        local style = (p and p.assistGlowStyle) or 1
+        -- A custom glow runs in combat only: outside it, Blizzard's frozen ring.
+        if customType > 0 or style == 0 then style = 1 end
+
         ns._AssistOverlay(btn, style)
 
         -- Blizzard may show its own ring on a hovered button (candidate
@@ -767,11 +923,19 @@ do
     ns.QueueAssistRescan = QueueAssistRescan
 
     local function SyncAssistCombat()
-        _assistInCombat = (InCombatLockdown() or UnitAffectingCombat("player")) and true or false
+        local inCombat = (InCombatLockdown() or UnitAffectingCombat("player")) and true or false
+        local changed = _assistInCombat ~= inCombat
+        _assistInCombat = inCombat
         -- Exposed for the per-button rotation hook (different scope), which
         -- re-freezes Blizzard's swirl after its UpdateState calls.
         ns._assistCombatState = _assistInCombat
+        -- A custom glow runs in combat only (the frozen ring stands in outside
+        -- it), so its buttons are painted again on the edge; the stock styles
+        -- only start or stop their flipbook below.
+        local p = EAB.db and EAB.db.profile
+        local repaint = changed and ((p and p.assistGlowType) or 0) > 0
         for btn in pairs(_assistGlowed) do
+            if repaint then AssistShow(btn) end
             local hf = EFD(btn).assistHL
             if hf and hf:IsShown() and hf.Flipbook and hf.Flipbook.Anim then
                 if _assistInCombat then
@@ -937,7 +1101,6 @@ end
 
 -- Per-button hooks avoid tainting the secure execution path.
 local _cdEdge = {
-    hooked = false,
     pending = {},       -- reusable { [cdFrame] = btn, ... }
     pendingCount = 0,
     timerScheduled = false,
@@ -1053,25 +1216,11 @@ function EAB_VTABLE.CooldownFonts.HookButton(btn)
     -- queues the font patch. If it has not run yet, it picks fonts up when it does.
 end
 
-local function HookCooldownEdge()
-    if _cdEdge.hooked then return end
-    _cdEdge.hooked = true
-    for _, info in ipairs(BAR_CONFIG) do
-        local buttons = barButtons[info.key]
-        if buttons then
-            for i = 1, #buttons do
-                local btn = buttons[i]
-                if btn and EFD(btn).squared then
-                    HookButtonCooldownEdge(btn)
-                end
-            end
-        end
-    end
-end
-
+-- Every squared button is hooked here, once each (HookButtonCooldownEdge keeps
+-- a mark per button), so a button built or squared after an earlier pass is
+-- hooked by the next one.
 function EAB:ApplyCooldownEdge()
     if not self.db.profile.squareIcons then return end
-    HookCooldownEdge()
     local p = self.db.profile
     local cr, cg, cb, ca = ResolveCooldownEdgeColor(p)
     local sz = p.cooldownEdgeSize or 2.1
@@ -1081,6 +1230,7 @@ function EAB:ApplyCooldownEdge()
             for i = 1, #buttons do
                 local btn = buttons[i]
                 if btn and EFD(btn).squared then
+                    HookButtonCooldownEdge(btn)
                     -- Clear edge cache so the hook re-applies on next cooldown
                     if btn.cooldown then EFD(btn.cooldown).edgeDone = nil end
                     if btn.chargeCooldown then EFD(btn.chargeCooldown).edgeDone = nil end
@@ -1133,8 +1283,8 @@ function EAB:ApplyMiscTextures()
         end
     end
 
-    -- ActionBarActionEventsFrame is killed at file-load time (top of
-    -- EllesmereUIActionBars.lua).
+    -- ActionBarActionEventsFrame is killed at file-load time
+    -- (EUI_ActionBars_Disposal.lua's ns.QuietBroadcasters).
     -- Spellcast events are no longer re-registered here -- our central
     -- dispatcher + ACTIONBAR_UPDATE_COOLDOWN handles cooldown/GCD swipes.
 end

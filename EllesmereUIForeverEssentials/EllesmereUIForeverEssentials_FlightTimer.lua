@@ -5,9 +5,12 @@ if not (EllesmereUI and EllesmereUI.IS_FOREVER) then return end
 --  Route display with an ETA for flight-master flights: a thin track between
 --  the two ends, stops scrolling past a "you" marker. Route lengths come from
 --  the game's TaxiPath data (EllesmereUIForeverEssentials_FlightTimerData.lua);
---  the client exposes no flight duration, so time is length / speed, with the
---  speed corrected by every flight that lands normally. The options page shows
---  the same display flying a sample route on a loop.
+--  the client exposes no flight duration, so a route never flown reads length /
+--  speed, with the speed corrected by every flight that lands normally, and a
+--  route flown once reads its own measured time (the server speeds some routes
+--  up partway). The options page shows the same display flying a sample route
+--  on a loop. Flight Time on the Map (always on, whatever the timer's setting)
+--  puts the same estimate in a destination's tooltip on the flight map.
 --
 --  Known issue: a reload, relog or crash mid-flight drops the bar for the rest
 --  of that flight. The client gives no destination or progress for a flight
@@ -15,6 +18,10 @@ if not (EllesmereUI and EllesmereUI.IS_FOREVER) then return end
 --  so the bar returns with the next takeoff instead.
 -------------------------------------------------------------------------------
 local _, module = ...
+-- The options page pool's table (made by the core, filled in place when the
+-- options addon loads): the settings preview reads a dress generation from
+-- it at call time.
+local POOL = EllesmereUI._Pool
 
 local DEFAULT_SPEED = 30.4 -- yards per second; fitted to measured Classic flight times
 local PREVIEW_SECONDS = 20
@@ -41,10 +48,16 @@ local DEFAULTS = {
     enabled = true,
     -- trackHeight: its own key; the retired bar style's `height` stays unread.
     width = 300, trackHeight = TRACK_HEIGHT, showEndCaps = true,
-    texture = "none",
+    texture = "none", bgTexture = "none",
     fillOpacity = 100, classColored = false,
-    bgA = 0.8,
+    showSpark = false, sparkR = 1, sparkG = 1, sparkB = 1,
+    bgR = 0.1, bgG = 0.1, bgB = 0.1, bgA = 0.8,
     borderSize = 1, borderR = 0, borderG = 0, borderB = 0,
+    borderTexture = "solid", borderBehind = false,
+    exitBorderCustom = false,
+    -- Visibility controls retain the plain button border and white route marker.
+    exitBorder = true,
+    showSeparator = true, separatorHeight = PIN_SIZE + 4, customSeparator = false,
     -- destText / timeText: "none" hides; any other value (older saves hold a
     -- side from the retired bar style) shows.
     destText = "show", destSize = 12, destX = 0, destY = 0,
@@ -56,6 +69,7 @@ local BAR_TEXTURES, BAR_TEXTURE_NAMES, BAR_TEXTURE_ORDER = EllesmereUI.BuildBarT
 
 local routes = EllesmereUI._FlightTimerRoutes
 local bar, events, ticker, hooked
+module.FT_Bar = function() return bar end -- read only: Click to Edit Anything's time and exit elements
 local pending   -- destination picked on the flight map, waiting for takeoff
 local flight    -- the flight in progress
 
@@ -65,7 +79,8 @@ local Get, Cfg, Read, Enabled = F.Get, F.Cfg, F.Read, F.Enabled
 -- The display's full height, centred on the track: end names above it, stop
 -- icons and names below (the same room the stop strip clips to).
 local function BoxHeight()
-    return math.max(PIN_SIZE, Get("trackHeight")) + 2 * (Get("destSize") + 8)
+    local separator = Get("showSeparator") and Get("separatorHeight") or 0
+    return math.max(PIN_SIZE, Get("trackHeight"), separator - 4) + 2 * (Get("destSize") + 8)
 end
 
 -- How much further a label must sit from a mark of this height, centred on
@@ -93,6 +108,16 @@ local function FormatTime(sec)
     return string.format("%d:%02d", math.floor(sec / 60), sec % 60)
 end
 
+-- A route's own flight time, in seconds for this character (mult: its
+-- Frequent Flier factor): saved at every normal landing under the route's key
+-- (RouteInfo) in the settings table's `times`, as the seconds it takes without
+-- the perk, so every character shares it. nil for a route never flown.
+local function LearnedTime(key, mult)
+    local times = key and Read().times
+    local secs = times and times[key]
+    return secs and secs / mult
+end
+
 -- The time text of flight fl at elapsed seconds: the time left, plus the
 -- full time with Show Total Time.
 local function TimeLeft(fl, elapsed)
@@ -103,7 +128,7 @@ end
 local function FillColor()
     if Get("classColored") then
         local _, classFile = UnitClass("player")
-        local cc = classFile and (CUSTOM_CLASS_COLORS or RAID_CLASS_COLORS)[classFile]
+        local cc = classFile and EllesmereUI.GetClassColor(classFile)
         if cc then return cc.r, cc.g, cc.b end
     end
     local c = Read()
@@ -115,7 +140,8 @@ end
 -- Sums the stored length of every hop on the way to slot; nil when any hop
 -- is missing from the data, which leaves the bar showing elapsed time only.
 -- Also returns every node on the way, start first, each with the yards flown
--- to reach it (nil once a hop is missing).
+-- to reach it (nil once a hop is missing), and the route's key: its node ids
+-- in order ("80:25:30"), nil when one is unknown.
 local function RouteInfo(slot)
     local hops = GetNumRoutes(slot)
     if hops < 1 then return nil end
@@ -127,16 +153,19 @@ local function RouteInfo(slot)
         idBySlot[node.slotIndex] = node.nodeID
     end
     local yards = 0
+    local key
     local points = { { name = TaxiNodeName(TaxiGetNodeSlot(slot, 1, true)), yards = 0 } }
     for hop = 1, hops do
         local toSlot = TaxiGetNodeSlot(slot, hop, false)
         local from = idBySlot[TaxiGetNodeSlot(slot, hop, true)]
         local to = idBySlot[toSlot]
+        if hop == 1 then key = from end
+        key = key and to and (key .. ":" .. to)
         local hopYards = from and to and routes[from * 10000 + to]
         yards = yards and hopYards and yards + hopYards
         points[#points + 1] = { name = TaxiNodeName(toSlot), yards = yards }
     end
-    return yards and yards > 0 and yards or nil, points
+    return yards and yards > 0 and yards or nil, points, key
 end
 
 -- Text in Forever Essentials' font and outline (Fonts page, else the global font).
@@ -209,11 +238,11 @@ local function LayoutRoute(b, fl)
     local n = points and #points or 0
     local names = Get("destText") ~= "none"
     local dx, dy = Get("destX"), Get("destY")
-    local level = b.track:GetFrameLevel() + 2
+    local level = b.track:GetFrameLevel() + 3
     b.over:SetFrameLevel(level)
     b.clip:SetFrameLevel(level)
 
-    -- The ends: a dot in the fill colour (Show End Caps) with the node's name
+    -- The ends: a dot in the fill color (Show End Caps) with the node's name
     -- above it; a hidden dot still places its name.
     local caps = Get("showEndCaps")
     for i = 1, 2 do
@@ -270,11 +299,81 @@ local function LayoutRoute(b, fl)
     -- "You are here": a white post at the centre, where each stop is reached;
     -- a direct flight has no stops to reach, so none.
     ShowMark(b.you, MarkText(scroll, EllesmereUI.L("You"), names))
+    local icon = b.you.icon
+    local height = Get("separatorHeight")
+    local tex, size = Get("borderTexture"), Get("borderSize")
+    if scroll and Get("showSeparator") and Get("customSeparator") and size > 0
+            and EllesmereUI.GetBorderCompanion(tex, "sepV") then
+        if not b.separatorAnchor then
+            b.separatorAnchor = CreateFrame("Frame", nil, b.over)
+        end
+        local anchor = b.separatorAnchor
+        anchor:ClearAllPoints()
+        anchor:SetPoint("TOPLEFT", b, "CENTER", 0, height / 2)
+        anchor:SetSize(1, height)
+        EllesmereUI.PlaceBorderDividerV(icon, anchor, false, false, tex, size,
+            EllesmereUI.BorderPx(Get("borderSizePx"), size, tex), b.over:GetEffectiveScale())
+        icon:SetVertexColor(Get("borderR"), Get("borderG"), Get("borderB"), 1)
+    else
+        icon:SetTexture(WHITE)
+        icon:SetTexCoord(0, 1, 0, 1)
+        icon:SetVertexColor(1, 1, 1, 1)
+        icon:ClearAllPoints()
+        icon:SetPoint("CENTER", b, "CENTER")
+        icon:SetSize(2, height)
+        icon:SetShown(scroll and Get("showSeparator"))
+    end
     b.you.label:ClearAllPoints()
-    b.you.label:SetPoint("BOTTOM", b.you.icon, "TOP", 0, 2 + Rise(PIN_SIZE + 4))
+    b.you.label:SetPoint("BOTTOM", b, "CENTER", 0, math.max(height, Get("trackHeight")) / 2 + 2)
 end
 
 local RequestLanding -- the early exit button's click; defined with the flight code
+
+-- Separate hosts let size 0 hide the border without hiding the track or button.
+local function StyleBorder(owner, isExit)
+    local PP = EllesmereUI.PP
+    local host = owner.travelBorder
+    if isExit and not Get("exitBorder") then
+        PP.HideBorder(owner)
+        if host then EllesmereUI.HideBorderStyle(host); host:Hide() end
+        return
+    end
+    -- A saved style (including Solid) opts into exact sizing; old sizes stay capped.
+    local custom
+    if isExit then
+        custom = Get("exitBorderCustom")
+    else
+        custom = Read().borderTexture ~= nil or Get("borderSizePx")
+    end
+    if not custom then
+        if host then EllesmereUI.HideBorderStyle(host); host:Hide() end
+        local size, r, g, b = 1, 0, 0, 0
+        if not isExit then
+            local cap = math.floor((Get("trackHeight") / (PP.mult or 1) - 1) / 2)
+            size = math.max(0, math.min(Get("borderSize"), cap))
+            r, g, b = Get("borderR"), Get("borderG"), Get("borderB")
+        end
+        if PP.GetBorders(owner) then
+            PP.UpdateBorder(owner, size, r, g, b, 1)
+        else
+            PP.CreateBorder(owner, r, g, b, 1, size, "OVERLAY", 2)
+        end
+        if size > 0 then PP.ShowBorder(owner) else PP.HideBorder(owner) end
+        return
+    end
+    PP.HideBorder(owner)
+    if not host then
+        host = CreateFrame("Frame", nil, owner)
+        host:SetAllPoints(owner)
+        owner.travelBorder = host
+    end
+    host:SetFrameLevel(Get("borderBehind") and math.max(0, owner:GetFrameLevel() - 1) or owner:GetFrameLevel() + 1)
+    local size, tex = Get("borderSize"), Get("borderTexture")
+    local prefix = isExit and "exitBorder" or "borderTexture"
+    EllesmereUI.ApplyBorderStyle(host, size, Get("borderR"), Get("borderG"), Get("borderB"), 1, tex,
+        Get(prefix .. "Offset"), Get(prefix .. "OffsetY"), Get("borderTextureShiftX"), Get("borderTextureShiftY"),
+        nil, nil, nil, EllesmereUI.BorderPx(Get("borderSizePx"), size, tex))
+end
 
 -- Early exit button right of the bar, built on first enable. Greyed out once a
 -- landing is requested, as Blizzard's leave button does.
@@ -291,7 +390,6 @@ local function StyleExit(b, fl)
         btn:SetNormalTexture(EXIT_ICON)
         btn:GetNormalTexture():SetTexCoord(0.08, 0.92, 0.08, 0.92) -- trim the icon frame
         btn:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
-        EllesmereUI.PP.CreateBorder(btn, 0, 0, 0, 1, 1, "OVERLAY", 2)
         btn:SetScript("OnClick", function() RequestLanding(b) end)
         btn:SetScript("OnEnter", function(self)
             EllesmereUI.ShowWidgetTooltip(self, EllesmereUI.L("Land at the next flight point"))
@@ -299,6 +397,7 @@ local function StyleExit(b, fl)
         btn:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
         b.exit = btn
     end
+    StyleBorder(btn, true)
     local done = fl and fl.early
     btn:SetEnabled(not done)
     btn:SetAlpha(done and 0.4 or 1)
@@ -306,27 +405,18 @@ local function StyleExit(b, fl)
 end
 
 local function StyleBar(b, fl)
-    local PP = EllesmereUI.PP
     local track = b.track
     b:SetSize(Get("width"), BoxHeight())
     track:SetHeight(Get("trackHeight"))
     track:SetStatusBarTexture(EllesmereUI.ResolveTexturePath(BAR_TEXTURES, Get("texture"), WHITE))
-    -- The fill's one alpha owner: a texture's SetAlpha and its colour alpha
+    -- The fill's one alpha owner: a texture's SetAlpha and its color alpha
     -- are the same channel. A plain SetValue does not reliably take the fill
     -- back from an armed SetTimerDuration, so an elapsed-only flight hides it.
     local cr, cg, cb = FillColor()
     track:SetStatusBarColor(cr, cg, cb, (fl and not fl.eta) and 0 or Get("fillOpacity") / 100)
-    track.bg:SetColorTexture(0.1, 0.1, 0.1, Get("bgA"))
-    -- The border draws inside the track: kept under half its height in pixels,
-    -- so at least a pixel of fill always shows (the saved size is kept).
-    local cap = math.floor((Get("trackHeight") / (PP.mult or 1) - 1) / 2)
-    local bs = math.max(0, math.min(Get("borderSize"), cap))
-    if bs > 0 then
-        PP.UpdateBorder(track, bs, Get("borderR"), Get("borderG"), Get("borderB"), 1)
-        PP.ShowBorder(track)
-    else
-        PP.HideBorder(track)
-    end
+    track.bg:SetTexture(EllesmereUI.ResolveTexturePath(BAR_TEXTURES, Get("bgTexture"), WHITE))
+    track.bg:SetVertexColor(Get("bgR"), Get("bgG"), Get("bgB"), Get("bgA"))
+    StyleBorder(track)
     -- The time sits left of the track, mirroring the early exit button on the
     -- right; under the track is the stop names' lane.
     b.time:SetShown(Get("timeText") ~= "none")
@@ -334,6 +424,23 @@ local function StyleBar(b, fl)
     b.time:ClearAllPoints()
     b.time:SetPoint("RIGHT", b, "LEFT", -PIN_SIZE / 2 - 6 + Get("timeX"), Get("timeY"))
     LayoutRoute(b, fl)
+    local spark = b.spark
+    if Get("showSpark") and fl and fl.eta and Get("fillOpacity") > 0 then
+        if not spark then
+            spark = track:CreateTexture(nil, "OVERLAY")
+            spark:SetTexture("Interface\\AddOns\\EllesmereUI\\media\\textures\\shields\\pixels-glowline.tga")
+            spark:SetBlendMode("ADD")
+            b.spark = spark
+        end
+        -- The fill texture's edge moves with the native timer, without polling.
+        spark:ClearAllPoints()
+        spark:SetPoint("CENTER", track:GetStatusBarTexture(), "RIGHT", 0, 0)
+        spark:SetSize(5, Get("trackHeight"))
+        spark:SetVertexColor(Get("sparkR"), Get("sparkG"), Get("sparkB"), Get("fillOpacity") / 100)
+        spark:Show()
+    elseif spark then
+        spark:Hide()
+    end
     StyleExit(b, fl)
 end
 
@@ -349,12 +456,10 @@ local function BuildBar(parent)
     track:SetValue(0)
     track.bg = track:CreateTexture(nil, "BACKGROUND")
     track.bg:SetAllPoints()
-    EllesmereUI.PP.CreateBorder(track, 0, 0, 0, 1, 1, "OVERLAY", 2)
     b.track = track
     b.time = b:CreateFontString(nil, "OVERLAY")
     b.time:SetJustifyH("RIGHT")
-    -- PP.CreateBorder draws on its own frame one level above the bar, so the
-    -- marks sit on frames two levels up (set in LayoutRoute) to stay on top.
+    -- Border hosts and their PP children sit above the track; marks stay on top.
     b.over = CreateFrame("Frame", nil, b)
     b.over:SetAllPoints()
     b.ends = { NewMark(b.over, WHITE, PIN_SIZE / 2), NewMark(b.over, WHITE, PIN_SIZE / 2) }
@@ -431,18 +536,21 @@ end
 
 local Land
 
+local Repace
+
 local function UpdateText()
-    local elapsed = GetTime() - flight.start
-    if elapsed > 2 and not UnitOnTaxi("player") then
+    if GetTime() - flight.takeoff > 2 and not UnitOnTaxi("player") then
         -- Landing edge missed (PLAYER_CONTROL_GAINED is the precise one): end the
         -- flight here instead of running on, but learn nothing from a late read.
         flight.early = true
         Land()
     elseif flight.eta then
+        Repace(flight)
+        local elapsed = GetTime() - flight.start
         bar.time:SetText(TimeLeft(flight, elapsed))
         ScrollStrip(bar, flight, elapsed)
     else
-        bar.time:SetText(FormatTime(elapsed))
+        bar.time:SetText(FormatTime(GetTime() - flight.start))
     end
 end
 
@@ -453,12 +561,59 @@ local function ArmTimer(b, fl)
     b.track:SetTimerDuration(dur,Enum.StatusBarInterpolation.Immediate, Enum.StatusBarTimerDirection.ElapsedTime)
 end
 
--- points: every node on the way, start first (see RouteInfo).
-local function StartFlight(yards, points)
-    flight = { yards = yards, start = GetTime(), points = points }
-    if yards then
-        flight.mult = SpeedMultiplier()
-        flight.eta = yards / (Speed() * flight.mult)
+-- The taxi's speed right now: nil off the taxi and while the game withholds
+-- it (unit stats restricted).
+local function LiveSpeed()
+    if not UnitOnTaxi("player") then return nil end
+    local live = GetUnitSpeed("player")
+    if not live or EllesmereUI.IsSecret(live) or live <= 0 then return nil end
+    return live
+end
+
+-- Follows the flight's real pace, once a tick. The server can speed a flight
+-- up mid-route (30 -> 50 yd/s seen): the yards flown are summed from the live
+-- speed, and the rest is re-paced at it (start becomes when a flight at that
+-- speed would have left). A flight counts as boosted once its speed moves a
+-- tenth off its own first reading, taken a moment after takeoff. A learned
+-- time is the route's own, speed-ups included, so it stands until the flight
+-- outlasts it in the air or gets well ahead of it; then the live speed takes
+-- over for the rest.
+Repace = function(fl)
+    local live = fl.yards and LiveSpeed()
+    if not live then return end
+    local now = GetTime()
+    local first = fl.first
+    if not first and now - fl.takeoff >= 3 then first = live; fl.first = live end
+    if first and math.abs(live - first) > first * 0.1 then fl.boosted = true end
+    -- A tick with no reading is flown at the last speed read.
+    fl.flown = math.min(fl.flown + (fl.pace or live) * (now - fl.at), fl.yards)
+    fl.at, fl.pace = now, live
+    if fl.learned then
+        local left = fl.eta - (now - fl.start)
+        local leftLive = (fl.yards - fl.flown) / live
+        if left > 0 and leftLive > left - math.max(5, fl.eta * 0.03) then return end
+        fl.learned = nil
+    else
+        local cur = fl.yards / fl.eta
+        if math.abs(live - cur) < cur * 0.02 then return end
+    end
+    fl.eta = fl.yards / live
+    fl.start = now - fl.flown / live
+    ArmTimer(bar, fl)
+    LayoutRoute(bar, fl)
+end
+
+-- points: every node on the way, start first; key: the route's (see RouteInfo).
+local function StartFlight(yards, points, key)
+    local now = GetTime()
+    local mult = SpeedMultiplier()
+    flight = { yards = yards, start = now, takeoff = now, points = points, key = key, mult = mult,
+        flown = 0, at = now }
+    local learned = LearnedTime(key, mult)
+    if learned then
+        flight.eta, flight.learned = learned, true
+    elseif yards then
+        flight.eta = yards / (Speed() * mult)
     end
     CreateBar()
     ArmTimer(bar, flight)
@@ -474,9 +629,12 @@ end
 -- of one may land at the node after, and the bar then ends early.
 local function Retarget(b, fl)
     fl.early = true
+    -- A learned time is the whole route's: the live speed paces the rest.
+    fl.learned = nil
     local points = fl.points
     if points and fl.yards and fl.eta then
-        local flown = (GetTime() - fl.start) / fl.eta * fl.yards
+        -- The yards flown: summed from the live speed on a real flight, by the clock in the preview.
+        local flown = fl.flown or (GetTime() - fl.start) / fl.eta * fl.yards
         for i, p in ipairs(points) do
             if p.yards and p.yards > flown then
                 for j = #points, i + 1, -1 do points[j] = nil end
@@ -490,16 +648,39 @@ local function Retarget(b, fl)
     StyleBar(b, fl)
 end
 
--- Moves the stored speed a quarter of the way toward what this flight measured.
--- A flight more than a third off the estimate is treated as bad data, not a speed.
--- The stored speed excludes Frequent Flier so every character can share it.
+-- Saves a route's time (secs: without Frequent Flier). The first flight is
+-- taken as it is; a later one within a tenth of the saved time moves it
+-- halfway (a landing edge jitters by a second), and one further off replaces
+-- it (the route's pace changed). A time no taxi covers its length in is
+-- dropped.
+local function LearnRoute(key, secs, yards)
+    if not key or secs < 5 then return end
+    if yards and (yards / secs < 10 or yards / secs > 150) then return end
+    local c = Cfg()
+    local times = c.times
+    if not times then times = {}; c.times = times end
+    local old = times[key]
+    if old and math.abs(secs - old) < old * 0.1 then secs = old + (secs - old) * 0.5 end
+    times[key] = math.floor(secs * 10 + 0.5) / 10
+end
+
+-- A flight that lands normally teaches two things. The route's own time
+-- (LearnRoute). And the shared speed, moved a quarter of the way toward what
+-- the flight measured: a flight more than a third off the estimate is treated
+-- as bad data, not a speed, and a server-boosted one is not a normal speed.
+-- Both exclude Frequent Flier so every character can share them.
 Land = function()
-    if flight.yards and not flight.early then
-        local measured = flight.yards / (GetTime() - flight.start) / flight.mult
-        local speed = Speed()
-        if measured > speed * 0.75 and measured < speed * 1.33 then
-            Cfg().speed = speed + (measured - speed) * 0.25
+    local fl = flight
+    local secs = GetTime() - fl.takeoff
+    if not fl.early and secs > 1 then
+        if fl.yards and not fl.boosted then
+            local measured = fl.yards / secs / fl.mult
+            local speed = Speed()
+            if measured > speed * 0.75 and measured < speed * 1.33 then
+                Cfg().speed = speed + (measured - speed) * 0.25
+            end
         end
+        LearnRoute(fl.key, secs * fl.mult, fl.yards)
     end
     EndFlight()
 end
@@ -512,7 +693,7 @@ local function OnEvent(_, event)
         -- it. A stun right after a refused click is ended by UpdateText's
         -- not-on-taxi check two seconds in.
         if pending and GetTime() - pending.clicked < 5 then
-            StartFlight(pending.yards, pending.points)
+            StartFlight(pending.yards, pending.points, pending.key)
         end
         pending = nil
     elseif event == "PLAYER_CONTROL_GAINED" then
@@ -522,11 +703,37 @@ end
 
 local function OnTakeTaxiNode(slot)
     if not Enabled() then return end
-    local yards, points = RouteInfo(slot)
-    pending = { yards = yards, points = points, clicked = GetTime() }
+    local yards, points, key = RouteInfo(slot)
+    pending = { yards = yards, points = points, key = key, clicked = GetTime() }
+end
+
+-------------------------------------------------------------------------------
+--  Flight Time on the Map (always on, no setting; owner 2026-11-17): a
+--  destination's tooltip on the flight map shows how long the flight takes,
+--  from the same data as the bar (the route's own time once flown, else its
+--  length at the shared speed), whether or not the timer is on (both are
+--  learned only from flights the timer follows; until then the speed is the
+--  built-in one). The line goes in the Taxi frame, the flight map
+--  WoW Forever's flight masters open (Blizzard_FlightMap is not covered).
+--  The hook is set up once at login and runs only on a destination's hover.
+-------------------------------------------------------------------------------
+local tipHooked = false
+
+local function AddFlightTime(button)
+    -- The current node and an unreachable one have no route: no line.
+    local yards, _, key = RouteInfo(button:GetID())
+    local mult = SpeedMultiplier()
+    local secs = LearnedTime(key, mult) or (yards and yards / (Speed() * mult))
+    if not secs then return end
+    GameTooltip:AddLine(EllesmereUI.Lf("Flight time: %s", FormatTime(secs)), 1, 1, 1)
+    GameTooltip:Show()
 end
 
 local function Apply()
+    if not tipHooked then
+        hooksecurefunc("TaxiNodeOnButtonEnter", AddFlightTime)
+        tipHooked = true
+    end
     if Enabled() then
         if not hooked then
             hooksecurefunc("TakeTaxiNode", OnTakeTaxiNode)
@@ -641,6 +848,10 @@ RefreshPreviewNow = function()
     if v.onHeightChanged then v.onHeightChanged(v.previewHeight) end
 end
 
+-- parent -> the dress its size hook was made for: the options page pool
+-- (EllesmereUI_FramePool.lua) resets a kept header root before each build,
+-- which drops the hook, so a new dress (Pool.Gen) hooks again; a plain frame
+-- (no Gen) is hooked once.
 local hookedParents = {}
 local function CreateSettingsPreview(parent, availableWidth, onHeightChanged)
     local v = preview
@@ -665,8 +876,9 @@ local function CreateSettingsPreview(parent, availableWidth, onHeightChanged)
     v.view:ClearAllPoints()
     v.view:SetPoint("TOPLEFT")
     v.view:SetPoint("TOPRIGHT")
-    if not hookedParents[parent] then
-        hookedParents[parent] = true
+    local dress = POOL.Gen and POOL.Gen(parent) or true
+    if hookedParents[parent] ~= dress then
+        hookedParents[parent] = dress
         local lastWidth
         parent:HookScript("OnSizeChanged", function(_, width)
             if width == lastWidth then return end

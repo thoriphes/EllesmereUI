@@ -4,7 +4,7 @@ if not (EllesmereUI and EllesmereUI.IS_FOREVER) then return end
 --  EllesmereUIForeverEssentials_ThreatFeed.lua  (WoW Forever only)
 --  The threat list for the Damage Meters "Threat" meter type: the threat
 --  meter's data and settings (tracked unit, pets, pull aggro line, displayed
---  value, highlight colours) handed over as rows a Damage Meters window paints
+--  value, highlight colors) handed over as rows a Damage Meters window paints
 --  in its own style. Damage Meters starts it while one of its windows shows
 --  the list and stops it when none does, whatever the threat meter window's
 --  own state. The two read through separate collectors, so neither rewrites
@@ -27,6 +27,7 @@ local session = { combatSources = sources }   -- what a window paints
 local events, active, notify
 local pending, threatOn, flagsUnit, mobUnit, followTicker, titleName
 local units = false   -- Force English Units, the Damage Meters setting the value text follows
+local fmtGen = 0      -- bumped on a Number Format change, so the value texts rebuild
 local cfg             -- the list's settings, resolved once per settings change
 local RequestUpdate
 
@@ -90,13 +91,14 @@ local function FillRow(r, e, rank, c)
     r.threatPet = e.isPet == true
     r.isLocalPlayer = e.own == true
     r.totalAmount = e.raw
+    r.threatScaled = e.scaled
     local raw = c.showValue and e.raw or nil
     local pct
     if c.showPercent and not (e.pull and raw) then
         if c.pullPercent then pct = e.scaled else pct = e.rawPct end
     end
-    if r.threatText == nil or r._raw ~= raw or r._pct ~= pct or r._units ~= units then
-        r._raw, r._pct, r._units = raw, pct, units
+    if r.threatText == nil or r._raw ~= raw or r._pct ~= pct or r._units ~= units or r._fmt ~= fmtGen then
+        r._raw, r._pct, r._units, r._fmt = raw, pct, units, fmtGen
         if raw and pct then
             r.threatText = format("%s  %.0f%%", EUI.AbbreviateNumber(raw, units), pct)
         elseif raw then
@@ -272,6 +274,11 @@ function ns.FeedChanged()
     cfg = nil
     if active then RequestUpdate() end
 end
+
+EUI.RegisterNumberFormatCallback(function()
+    fmtGen = fmtGen + 1
+    if active then RequestUpdate() end
+end)
 
 EUI._ThreatFeed = {
     Start = Start,

@@ -24,6 +24,12 @@ local PP                     = EllesmereUI.PP
 local ipairs, pairs          = ipairs, pairs
 local floor, min, max        = math.floor, math.min, math.max
 
+local M   -- Relaxed Animations (EllesmereUI_Motion.lua); nil while the feature is off
+-- Steps on every turn on and off: the text count-up (XPCountPaint) never counts
+-- from XP painted in an earlier turn.
+local xpCntGen = 0
+EllesmereUI.Motion.setters[#EllesmereUI.Motion.setters + 1] = function(v) M = v; xpCntGen = xpCntGen + 1 end
+
 -- XP bar colors
 local XP_BAR_COLORS = {
     xpRested   = { r = 0.00, g = 0.44, b = 0.87 },  -- shaman blue (XP when rested)
@@ -34,7 +40,7 @@ local XP_BAR_COLORS = {
 }
 
 -- Fill Style's gradients (s.fillGradient = "HORIZONTAL" | "VERTICAL"; nil = a
--- flat colour): the direction and both colours (s.fillGradStart /
+-- flat color): the direction and both colors (s.fillGradStart /
 -- s.fillGradEnd, the defaults above until set). Direction nil = no gradient.
 function ns.XPBarGradient(s)
     local dir = s and s.fillGradient
@@ -44,30 +50,16 @@ function ns.XPBarGradient(s)
     return dir, a.r or 1, a.g or 1, a.b or 1, a.a or 1, b.r or 1, b.g or 1, b.b or 1, b.a or 1
 end
 
--- Paints the fill texture from the start colour to the end colour
+-- Paints the fill texture from the start color to the end color
 -- (Horizontal: left to right; Vertical: bottom to top), only when the
--- direction, a colour or the texture changed. A flat colour (the fill's
+-- direction, a color or the texture changed. A flat color (the fill's
 -- SetStatusBarColor) overwrites it and drops the memo, as does a layout pass.
-local _xpGradA, _xpGradB = CreateColor(1, 1, 1, 1), CreateColor(1, 1, 1, 1)
+-- The fill's flat color is the status bar's (the white under the gradient too).
+local function XPSetBarColor(tex, r, g, b, a) tex:GetParent():SetStatusBarColor(r, g, b, a) end
 local function XPPaintGradient(bar, dir, sr, sg, sb, sa, er, eg, eb, ea)
     local tex = bar:GetStatusBarTexture()
     if not tex then return end
-    local m = bar._xpGrad
-    if m and m.on and m.tex == tex and m.dir == dir
-            and m[1] == sr and m[2] == sg and m[3] == sb and m[4] == sa
-            and m[5] == er and m[6] == eg and m[7] == eb and m[8] == ea then
-        return
-    end
-    if not m then
-        m = {}
-        bar._xpGrad = m
-    end
-    m.on, m.tex, m.dir = true, tex, dir
-    m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8] = sr, sg, sb, sa, er, eg, eb, ea
-    bar:SetStatusBarColor(1, 1, 1, 1)
-    _xpGradA:SetRGBA(sr, sg, sb, sa)
-    _xpGradB:SetRGBA(er, eg, eb, ea)
-    tex:SetGradient(dir, _xpGradA, _xpGradB)
+    EllesmereUI.Gradient.Paint(tex, dir, sr, sg, sb, sa, er, eg, eb, ea, XPSetBarColor)
 end
 
 -------------------------------------------------------------------------------
@@ -350,7 +342,7 @@ end
 -- Damage Meters windows, so size matching and snapping are unchanged. The
 -- fill, rested bar and trough start FOREVER_BORDER.fill in from that edge
 -- (under the line's inner shadow, their square corners inside the chamfers)
--- and keep the bar's own texture and colours. Built once on its own child
+-- and keep the bar's own texture and colors. Built once on its own child
 -- above the fill (holder+1) and the ticks (holder+2).
 local function ApplyXPForeverBorder(frame, bar, bg, rb)
     local host = frame._fvRingHost
@@ -386,7 +378,7 @@ local function ApplyXPArt(frame, s)
             frame._fvOverlay:Hide()
             bg:SetTextureSliceMargins(0, 0, 0, 0)
             bg:SetTexCoord(0, 1, 0, 1)
-            bg:SetColorTexture(0.06, 0.06, 0.08, 0.85)
+            EllesmereUI.Gradient.Solid(bg, nil, 0.06, 0.06, 0.08, 0.85)
         else
             frame._fvRingHost:Hide()
         end
@@ -445,7 +437,7 @@ local function ApplyXPArt(frame, s)
 end
 
 -- The bar's background: the XP Bar tab's Background slider (s.barBgOpacity,
--- 0-100) and its colour (s.barBgColor). Unset keeps each style's own: the
+-- 0-100) and its color (s.barBgColor). Unset keeps each style's own: the
 -- dark EllesmereUI body at 85%, the Professions trough untinted at 100%.
 -- Returns r, g, b and the opacity (0-100).
 function ns.XPBarBackground(s)
@@ -464,15 +456,33 @@ function ns.XPBarBackground(s)
 end
 
 -- The Professions trough is art, so it is tinted and faded; every other
--- style's background is a flat colour.
+-- style's background is a flat color. Its Gradient (s.barBgGradientEnabled /
+-- barBgGradientDir / barBgGradientColor, off by default) runs from the
+-- background color to the Gradient color at the background's opacity,
+-- through EllesmereUI.Gradient: Solid on the flat color, the tint on the
+-- trough art. The one painter of the background besides the style switch
+-- in ApplyXPArt, which goes through Solid too.
 local function PaintXPBackground(frame, s)
     local bg = frame._bg
     local r, g, b, op = ns.XPBarBackground(s)
+    local a = op / 100
+    local dir, er, eg, eb
+    if s.barBgGradientEnabled then
+        local gc = s.barBgGradientColor
+        dir = s.barBgGradientDir == "VERTICAL" and "VERTICAL" or "HORIZONTAL"
+        er, eg, eb = gc and gc.r or 0.20, gc and gc.g or 0.20, gc and gc.b or 0.80
+    end
+    local G = EllesmereUI.Gradient
     if frame._xpArtOn == "frame" then
-        bg:SetVertexColor(r, g, b, op / 100)
+        if dir then
+            G.Repaint(bg, dir, r, g, b, a, er, eg, eb, a)
+        else
+            G.Forget(bg)
+            bg:SetVertexColor(r, g, b, a)
+        end
     else
-        bg:SetVertexColor(1, 1, 1, 1)
-        bg:SetColorTexture(r, g, b, op / 100)
+        if not dir then bg:SetVertexColor(1, 1, 1, 1) end
+        G.Solid(bg, dir, r, g, b, a, er, eg, eb, a)
     end
 end
 
@@ -491,7 +501,7 @@ end
 -- (s.questOverlayColor, gold; ARTWORK 2) under completed ones
 -- (s.questOverlayDoneColor, green; ARTWORK 3). Built on first enable; off,
 -- built ones hide.
--- A colour, its unset fields at the default (green / gold at 60%); the
+-- A color, its unset fields at the default (green / gold at 60%); the
 -- options swatches read it too.
 local QUEST_DONE = { r = 0, g = 127/255, b = 0, a = 0.6 }
 local QUEST_INC = { r = 1, g = 0.82, b = 0, a = 0.6 }
@@ -578,7 +588,7 @@ function ns.AB_DataBarDividers(holder, w, h, orient, s)
         end
     end
     -- An XP bar frame art style: the ticks sit inside its rails.
-    local fit = holder == dataBarFrames.XPBar and ns.XPArtFit(s)
+    local fit = holder._isXP and ns.XPArtFit(s)
     if fit then
         e = e + fit.tickInset * PP.mult
     end
@@ -755,9 +765,9 @@ function EllesmereUI._GetXPBarStyle()
 end
 
 -- A Blizz Default <-> EllesmereUI swap flips that switch live through
--- ns.SetUseBlizzardDataBars; the frame art applies live. Returns true while
--- our bars are wanted but were never built (a reload builds them), so the
--- caller can offer the reload.
+-- ns.SetUseBlizzardDataBars; the frame art applies live. Returns true when the
+-- swap needs a reload (our bars wanted but never built, or Blizzard's bars
+-- back after their events were dropped), so the caller can offer it.
 function EllesmereUI._SetXPBarStyle(style)
     local p = EAB.db and EAB.db.profile
     if not p then return false end
@@ -823,7 +833,7 @@ ns.AbbreviateLargeNumbers = (EllesmereUI.IS_FOREVER and EllesmereUI.ForeverAbbre
 --                      next load
 --    the minute clock  a ticker while the bar shows, for the time items
 --  The session clock, the rate and the saved level time live per character in
---  EllesmereUIDB.xpBarChars[guid] (built the first time an item needs it;
+--  the character roster, EllesmereUI.CharData("xpBar") (built the first time an item needs it;
 --  never exported). A text is set only when its string changed.
 -------------------------------------------------------------------------------
 -- The positions: the first text's point placed on the bar's point (inside:
@@ -935,7 +945,6 @@ ns.XPTextRested = XPTextRested
 -- Parse scratch for the layout pass.
 local xpScratch = {}
 
-local xpPlayerGUID   -- the store key, read once
 local xpLoginAt      -- GetTime() at this session's login (nil after a /reload)
 -- Time this level, once known: the level and the seconds played at it as of
 -- xpLvlStamp (a GetTime()). Kept for the rest of the UI session (GetTime()
@@ -965,40 +974,15 @@ local function FmtPct(v)
 end
 
 -- A duration: 3d 4h, 1h 24m, 22m.
-local function FmtDur(sec)
-    local m = floor((sec > 0 and sec or 0) / 60)
-    local h = floor(m / 60)
-    if h >= 24 then
-        local d = floor(h / 24)
-        return format(EllesmereUI.L("%dd %dh"), d, h - d * 24)
-    elseif h > 0 then
-        return format(EllesmereUI.L("%dh %dm"), h, m - h * 60)
-    end
-    return format(EllesmereUI.L("%dm"), m)
-end
+local FmtDur = EllesmereUI.FormatDuration
 
--- This character's entry in EllesmereUIDB.xpBarChars (create: build it, and
--- the store, when missing). nil while the player's GUID cannot be read.
+-- This character's XP bar entry in the roster (create: build it when
+-- missing). nil while the player's GUID cannot be read.
 local function XPCharEntry(create)
-    local db = EllesmereUIDB
-    if type(db) ~= "table" then return nil end
-    if not xpPlayerGUID then
-        local g = UnitGUID("player")
-        if not g or (issecretvalue and issecretvalue(g)) then return nil end
-        xpPlayerGUID = g
-    end
-    local all = db.xpBarChars
-    if type(all) ~= "table" then
-        if not create then return nil end
-        all = {}
-        db.xpBarChars = all
-    end
-    local e = all[xpPlayerGUID]
-    if type(e) ~= "table" then
-        if not create then return nil end
-        e = { sStart = xpLoginAt or GetTime() }
-        all[xpPlayerGUID] = e
-    end
+    local e = EllesmereUI.CharData("xpBar")
+    if e or not create then return e end
+    e = EllesmereUI.CharData("xpBar", true)
+    if e then e.sStart = xpLoginAt or GetTime() end
     return e
 end
 
@@ -1133,6 +1117,141 @@ local function XPTextString(frame, rec, cur, mx, rested, level, now)
     return table.concat(parts, " - ", 1, n)
 end
 
+-------------------------------------------------------------------------------
+--  Relaxed Animations: the texts count up on an XP gain within the level on
+--  the shown live bar (M.Count on the text host; only while the feature is
+--  on). Every paint writes the texts as always; a count then shows each text
+--  at the XP on the way (the rest of its inputs as painted), and its last
+--  write puts back the very strings the paints wrote (c.str, rec.str). The
+--  first paint, a level-up or a new max, a loss, a hidden bar, a rotated
+--  Center text (placed by its string) and the options preview land at once.
+-------------------------------------------------------------------------------
+local xpCnt   -- the count record, built at the first paint while on
+
+-- Each text in use at the XP the count stands at (force: also the ones that
+-- read as already written, after a paint wrote over them).
+local function XPCountShow(frame, r, force)
+    local v, mx, rested, level, now = floor(r.at), r.mx, r.rested, r.lvl, r.now
+    local wrote = r.wrote
+    local c = frame._xpC
+    if c and c.kind then
+        local str = XPTextString(frame, c, v, mx, rested, level, now)
+        if force or str ~= wrote[c] then
+            wrote[c] = str
+            EllesmereUI.WriteCountText(frame._text, str)
+        end
+    end
+    local recs = frame._xpAny and frame._xpRecs
+    if recs then
+        for i = 1, #recs do
+            local rec = recs[i]
+            local str = XPTextString(frame, rec, v, mx, rested, level, now)
+            if force or str ~= wrote[rec] then
+                wrote[rec] = str
+                EllesmereUI.WriteCountText(rec.fs, str)
+            end
+        end
+    end
+end
+
+-- Holds each text the XP moves, from the XP the count stands at to the string
+-- its paint wrote (EllesmereUI.HoldCountText: the Mythic+ timer's width pin,
+-- owner 2026-11-29), so the texts never jitter while they count; the count's
+-- end lets them go (XPCountRestore).
+local function XPCountHold(frame, r, at)
+    local v, mx, rested, level, now = floor(at), r.mx, r.rested, r.lvl, r.now
+    local c = frame._xpC
+    if c and c.kind and c.str then
+        local str = XPTextString(frame, c, v, mx, rested, level, now)
+        if str ~= c.str then EllesmereUI.HoldCountText(frame._text, c.str, str) end
+    end
+    local recs = frame._xpAny and frame._xpRecs
+    if recs then
+        for i = 1, #recs do
+            local rec = recs[i]
+            if rec.str then
+                local str = XPTextString(frame, rec, v, mx, rested, level, now)
+                if str ~= rec.str then EllesmereUI.HoldCountText(rec.fs, rec.str, str) end
+            end
+        end
+    end
+end
+
+-- Every text the count wrote back on the string its paint wrote.
+local function XPCountRestore(r)
+    local frame, wrote = r.frame, r.wrote
+    local c = frame._xpC
+    local center
+    for rec in pairs(wrote) do
+        if rec == c then
+            center = true
+            frame._text:SetText(c.str or "")
+            EllesmereUI.ReleaseCountText(frame._text)
+        else
+            rec.fs:SetText(rec.str or "")
+            EllesmereUI.ReleaseCountText(rec.fs)
+        end
+    end
+    wipe(wrote)
+    if center and frame._textPost and r.s then ns.DataBarPlaceText(frame, r.s) end
+end
+
+local function XPCountWrite(_, v)
+    local r = xpCnt
+    if v >= r.to then
+        XPCountRestore(r)
+        return
+    end
+    r.at = v
+    XPCountShow(r.frame, r, false)
+end
+
+-- After a paint of the texts (filter as XPPaintText's).
+local function XPCountPaint(frame, s, filter, cur, mx, rested, level)
+    if frame._preview then return end
+    local r = xpCnt
+    if not r then
+        r = { wrote = {} }
+        xpCnt = r
+    end
+    local host = frame._textHost
+    local counting = r.frame == frame and M.Counting(host)
+    r.s, r.rested, r.now = s, rested, GetTime()
+    if filter then
+        -- Some texts painted again (the clock, quests, /played): the count
+        -- goes on over them.
+        if counting then XPCountShow(frame, r, true) end
+        return
+    end
+    local prev = r.cur
+    local same = r.gen == xpCntGen and r.frame == frame and r.lvl == level and r.mx == mx
+        and type(prev) == "number" and type(cur) == "number" and not frame._textPost
+    r.gen, r.frame, r.lvl, r.mx, r.cur = xpCntGen, frame, level, mx, cur
+    if same and cur > prev then
+        local from = prev
+        if counting then from = r.at end
+        if M.Count(host, from, cur, XPCountWrite) then
+            r.at, r.to = from, cur
+            XPCountHold(frame, r, from)
+            XPCountShow(frame, r, true)
+        elseif counting then
+            -- Refused: the running count was dropped unwritten.
+            XPCountRestore(r)
+        end
+        return
+    end
+    if not counting then return end
+    if same and cur == prev then
+        -- The same XP painted again (a layout pass): the count goes on, held
+        -- again from where the layout placed the texts.
+        XPCountHold(frame, r, r.at)
+        XPCountShow(frame, r, true)
+    else
+        -- Ends on its last write: the strings just painted.
+        M.Settle(host)
+    end
+end
+
 -- Paints the texts in use (filter: nil = every one, else only those with
 -- that need, "nq" quests or "nc" the clock), each only when its string
 -- changed. A rotated Center is placed again after a new string (its
@@ -1152,7 +1271,11 @@ local function XPPaintText(frame, s, filter, cur, mx, rested, level)
         end
     end
     local recs = frame._xpAny and frame._xpRecs
-    if not recs then return end
+    if not recs then
+        -- Relaxed Animations: an XP gain counts the Center text up to the one above.
+        if M then XPCountPaint(frame, s, filter, cur, mx, rested, level) end
+        return
+    end
     for i = 1, #recs do
         local rec = recs[i]
         if not filter or rec[filter] then
@@ -1163,6 +1286,8 @@ local function XPPaintText(frame, s, filter, cur, mx, rested, level)
             end
         end
     end
+    -- Relaxed Animations: an XP gain counts the texts up to the ones above.
+    if M then XPCountPaint(frame, s, filter, cur, mx, rested, level) end
 end
 
 -- Repaints the texts showing a content in `filter` outside an XP update (the
@@ -1178,8 +1303,12 @@ end
 -- The XP of every quest in the log that is ready to hand in (the quest
 -- texts), then the Quest XP Overlay's completed and incomplete XP, filtered
 -- by Completed Quests Only (s.questOverlayCompleted) and Current Zone Only
--- (s.questOverlayZone).
+-- (s.questOverlayZone). Hidden log entries (tracking entries the quest log
+-- never lists) count for nothing; a bonus objective in progress counts.
 local GetQuestLogRewardXP = GetQuestLogRewardXP  -- missing on a client: reads 0
+-- Whether a quest's log entry is hidden, read once per quest ID: GetInfo makes
+-- a table per call, and a quest's hidden flag does not change.
+local xpQuestHidden = {}
 local function XPQuestXP(s)
     if not GetQuestLogRewardXP then return 0, 0, 0 end
     local QL = C_QuestLog
@@ -1189,12 +1318,23 @@ local function XPQuestXP(s)
     for i = 1, QL.GetNumQuestLogEntries() do
         local q = QL.GetQuestIDForLogIndex(i)
         if q and q > 0 then
-            local complete = QL.IsComplete(q)
-            if complete or all then
-                local xp = GetQuestLogRewardXP(q) or 0
-                if complete then total = total + xp end
-                if ov and (not onlyZone or QL.IsOnMap(q)) then
-                    if complete then done = done + xp else inc = inc + xp end
+            local hidden = xpQuestHidden[q]
+            if hidden == nil then
+                -- an entry whose info is not readable yet counts, and is read again next scan
+                local info = QL.GetInfo(i)
+                if info then
+                    hidden = info.isHidden and true or false
+                    xpQuestHidden[q] = hidden
+                end
+            end
+            if not hidden then
+                local complete = QL.IsComplete(q)
+                if complete or all then
+                    local xp = GetQuestLogRewardXP(q) or 0
+                    if complete then total = total + xp end
+                    if ov and (not onlyZone or QL.IsOnMap(q)) then
+                        if complete then done = done + xp else inc = inc + xp end
+                    end
                 end
             end
         end
@@ -1315,8 +1455,18 @@ end
 local function XPBarCanShow(s)
     local p = EAB.db and EAB.db.profile
     if not (p and s) or p.useBlizzardDataBars then return false end
-    if s.enabled == false or s.alwaysHidden or s.barVisibility == "never" then return false end
+    if s.enabled == false or EAB.VisibilityCompat.IsNever(s) then return false end
     return not ns.XPBarAtMaxLevel() and not (IsXPUserDisabled and IsXPUserDisabled())
+end
+
+-- The time played this level, as of now: stored, then shown.
+local function XPSetLevelTime(levelTime)
+    xpLvl, xpLvlBase, xpLvlStamp = UnitLevel("player"), levelTime, GetTime()
+    local frame = dataBarFrames.XPBar
+    if frame then
+        XPSyncLevelEvents(frame)
+        if frame:IsVisible() then XPRepaint(frame, "nc") end
+    end
 end
 
 -- /played, at most once per session: while Time This Level is in use and
@@ -1330,7 +1480,8 @@ local function XPRequestPlayed(frame)
     if xpLvlBase and xpLvl == UnitLevel("player") then return end
     if ns.XPBarAtMaxLevel() or (IsXPUserDisabled and IsXPUserDisabled()) then return end
     xpLvlAsked = true
-    if RequestTimePlayed then RequestTimePlayed() end
+    local _, levelTime = EllesmereUI.RequestTimePlayed()
+    if levelTime then XPSetLevelTime(levelTime) end
 end
 
 -- PLAYER_LEVEL_UP (the bar's own event frame): the new level starts at no
@@ -1390,10 +1541,10 @@ end
 -- Center's first text.
 function ns.XPBarTextSlots(frame, s)
     frame._xpPaintDirty = true
-    -- A layout pass (Bar Texture, style) can reset the fill's colours: the
+    -- A layout pass (Bar Texture, style) can reset the fill's colors: the
     -- update that follows repaints the gradient.
-    local gm = frame._bar and frame._bar._xpGrad
-    if gm then gm.on = nil end
+    local gtex = frame._bar and frame._bar:GetStatusBarTexture()
+    if gtex then EllesmereUI.Gradient.Forget(gtex) end
     if not frame._xpParts then frame._xpParts = {} end
     -- Center's first text: unset (or a value no longer known) is the old
     -- Default.
@@ -1483,6 +1634,9 @@ function ns.XPBarTextSlots(frame, s)
         end
     end
     frame._xpAny = (recs ~= nil and #recs > 0)
+    -- The options preview stops at its layout: what follows arms the live
+    -- bar's trackers, which are one per module (the clock, quest events).
+    if frame._preview then return end
 
     -- Wanted (the contents in use) vs armed (wanted and the bar can show):
     -- nothing is tracked, stored or requested for a bar that never shows.
@@ -1573,12 +1727,7 @@ xpTextEv:SetScript("OnEvent", function(self, event, arg1, arg2)
     if event == "TIME_PLAYED_MSG" then
         -- arg2: the time played this level, as of now.
         if type(arg2) ~= "number" then return end
-        xpLvl, xpLvlBase, xpLvlStamp = UnitLevel("player"), arg2, GetTime()
-        local frame = dataBarFrames.XPBar
-        if frame then
-            XPSyncLevelEvents(frame)
-            if frame:IsVisible() then XPRepaint(frame, "nc") end
-        end
+        XPSetLevelTime(arg2)
     elseif event == "PLAYER_LOGOUT" then
         -- Also fires on /reload, before SavedVariables are written.
         if xpLvlBase then
@@ -1595,6 +1744,53 @@ xpTextEv:SetScript("OnEvent", function(self, event, arg1, arg2)
 end)
 xpTextEv:RegisterEvent("PLAYER_ENTERING_WORLD")
 
+-- The fill at these values: the bar's value and Smart Ticks, a gradient (Fill
+-- Style) or the flat color, which overwrites a gradient painted before it,
+-- the rested overlay and the Quest XP Overlay. UpdateXPBar paints the live bar
+-- with the player's XP; the options preview paints its own frame with sample
+-- values. On ns.
+function ns.PaintXPFill(frame, s, cur, mx, rested)
+    local bar = frame._bar
+    -- Relaxed Animations: a gain within the level on the shown live bar eases;
+    -- the first paint, a reveal and a level-up (a new level or max) snap.
+    local ease = M and M.ease and not frame._preview and bar:IsVisible() and frame._xpPLvl == UnitLevel("player")
+        and select(2, bar:GetMinMaxValues()) == mx and cur >= bar:GetValue()
+    bar:SetMinMaxValues(0, mx)
+    if ease then bar:SetValue(cur, M.ease) else bar:SetValue(cur) end
+    ns.ApplyDataBarSmartTicks(frame)
+
+    local gradDir, gsr, gsg, gsb, gsa, ger, geg, geb, gea = ns.XPBarGradient(s)
+    local flat = not gradDir
+    if gradDir then
+        XPPaintGradient(bar, gradDir, gsr, gsg, gsb, gsa, ger, geg, geb, gea)
+    else
+        local gtex = bar:GetStatusBarTexture()
+        if gtex then EllesmereUI.Gradient.Forget(gtex) end
+    end
+
+    local restedBar = frame._restedBar
+    if rested > 0 then
+        if flat then
+            bar:SetStatusBarColor(ns.ResolveDataBarColor(s, XP_BAR_COLORS.xpRested.r, XP_BAR_COLORS.xpRested.g, XP_BAR_COLORS.xpRested.b))
+        end
+        restedBar:SetMinMaxValues(0, mx)
+        restedBar:SetValue(min(cur + rested, mx))
+        -- Rested Color (the XP Bar tab), else the dark blue at half opacity.
+        local rc = s.restedColor or XP_BAR_COLORS.xpRestedBG
+        restedBar:SetStatusBarColor(rc.r, rc.g, rc.b, rc.a or 0.5)
+        restedBar:Show()
+    else
+        if flat then
+            bar:SetStatusBarColor(ns.ResolveDataBarColor(s, XP_BAR_COLORS.xpNoRest.r, XP_BAR_COLORS.xpNoRest.g, XP_BAR_COLORS.xpNoRest.b))
+        end
+        restedBar:Hide()
+    end
+    XPPaintQuestOverlay(frame, cur, mx)
+end
+
+-- The texts, for the options preview (filter nil: every one).
+ns.PaintXPText = XPPaintText
+
 -- levelUp: called from PLAYER_LEVEL_UP, whose values can be half updated.
 local function UpdateXPBar(levelUp)
     -- XP per Hour counts the XP gained while the bar's visibility hides it
@@ -1609,8 +1805,6 @@ local function UpdateXPBar(levelUp)
 
     local frame, s = EAB_VTABLE.ExtraBars.BeginManagedDataBarUpdate("XPBar")
     if not frame then return end
-
-    local bar = frame._bar
 
     -- Hide at max level (or XP disabled)
     if ns.XPBarAtMaxLevel() or (IsXPUserDisabled and IsXPUserDisabled()) then
@@ -1634,39 +1828,7 @@ local function UpdateXPBar(levelUp)
         frame._lastXP, frame._lastXPLevel = currentXP, level
     end
 
-    bar:SetMinMaxValues(0, maxXP)
-    bar:SetValue(currentXP)
-    ns.ApplyDataBarSmartTicks(frame)
-
-    -- The fill: a gradient (Fill Style) or the flat colour, which overwrites a
-    -- gradient painted before it.
-    local gradDir, gsr, gsg, gsb, gsa, ger, geg, geb, gea = ns.XPBarGradient(s)
-    local flat = not gradDir
-    if gradDir then
-        XPPaintGradient(bar, gradDir, gsr, gsg, gsb, gsa, ger, geg, geb, gea)
-    elseif bar._xpGrad then
-        bar._xpGrad.on = nil
-    end
-
-    -- Rested XP overlay
-    local restedBar = frame._restedBar
-    if restedXP > 0 then
-        if flat then
-            bar:SetStatusBarColor(ns.ResolveDataBarColor(s, XP_BAR_COLORS.xpRested.r, XP_BAR_COLORS.xpRested.g, XP_BAR_COLORS.xpRested.b))
-        end
-        restedBar:SetMinMaxValues(0, maxXP)
-        restedBar:SetValue(min(currentXP + restedXP, maxXP))
-        -- Rested Color (the XP Bar tab), else the dark blue at half opacity.
-        local rc = s.restedColor or XP_BAR_COLORS.xpRestedBG
-        restedBar:SetStatusBarColor(rc.r, rc.g, rc.b, rc.a or 0.5)
-        restedBar:Show()
-    else
-        if flat then
-            bar:SetStatusBarColor(ns.ResolveDataBarColor(s, XP_BAR_COLORS.xpNoRest.r, XP_BAR_COLORS.xpNoRest.g, XP_BAR_COLORS.xpNoRest.b))
-        end
-        restedBar:Hide()
-    end
-    XPPaintQuestOverlay(frame, currentXP, maxXP)
+    ns.PaintXPFill(frame, s, currentXP, maxXP, restedXP)
 
     -- The texts (Center's "classic" is the bar's original text), only when an
     -- input changed: the XP values, a layout pass or a rate gain
@@ -1681,14 +1843,12 @@ local function UpdateXPBar(levelUp)
     EAB_VTABLE.ExtraBars.FinishManagedDataBarUpdate("XPBar", frame, s)
 end
 
--- Called by CreateManagedDataBarFrames (EUI_ActionBars_DataBars.lua) when the
--- data bars are built at enable.
-function ns.CreateXPBar()
-    local holder = CreateDataBarFrame("XPBar", UpdateXPBar)
-    holder:SetPoint("TOP", UIParent, "TOP", 0, -100)
-
-    -- Rested XP overlay bar (behind main bar)
-    local restedBar = CreateFrame("StatusBar", "EllesmereEAB_XPBar_Rested", holder)
+-- The XP bar's frame: the data bar frame plus its rested overlay bar (behind
+-- the main bar). parent: the options preview's frame (CreateDataBarFrame),
+-- nil the live bar. On ns.
+function ns.CreateXPBarFrame(updateFunc, parent)
+    local holder = CreateDataBarFrame("XPBar", updateFunc, parent)
+    local restedBar = CreateFrame("StatusBar", not parent and "EllesmereEAB_XPBar_Rested" or nil, holder)
     restedBar:SetStatusBarTexture("Interface\\BUTTONS\\WHITE8X8")
     local PP = EllesmereUI and EllesmereUI.PP
     if PP then
@@ -1702,6 +1862,14 @@ function ns.CreateXPBar()
     restedBar:GetStatusBarTexture():SetDrawLayer("ARTWORK", 1)
     restedBar:Hide()
     holder._restedBar = restedBar
+    return holder
+end
+
+-- Called by CreateManagedDataBarFrames (EUI_ActionBars_DataBars.lua) when the
+-- data bars are built at enable.
+function ns.CreateXPBar()
+    local holder = ns.CreateXPBarFrame(UpdateXPBar)
+    holder:SetPoint("TOP", UIParent, "TOP", 0, -100)
 
     -- Tooltip. Click Through suppresses it: on a mouseover bar the holder keeps mouse
     -- motion only so the hover fade can see the cursor.

@@ -4,7 +4,7 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 --  native ScrollBox and buttons: no custom DataProvider, no friend groups.
 -------------------------------------------------------------------------------
 local ADDON_NAME = ...
-if not (EllesmereUI and EllesmereUI._ModuleNS and EllesmereUI.NewCombatQueue and EllesmereUI.FriendsKit) then EUI_CLIENT_BLOCKED = true; return end -- stale-parent guard: a partially updated install (old parent, new child) goes dormant via the line-1 failsafe instead of erroring
+if not (EllesmereUI and EllesmereUI._ModuleNS and EllesmereUI.NewCombatQueue and EllesmereUI.FriendsKit and EllesmereUI.NewFrameData and EllesmereUI.SetFontFamily) then EUI_CLIENT_BLOCKED = true; return end -- stale-parent guard: a partially updated install (old parent, new child) goes dormant via the line-1 failsafe instead of erroring (friends' names and notes take the parent's font families)
 local ns = select(2, ...)
 EllesmereUI._ModuleNS[ADDON_NAME] = ns  -- LOD options files read this module ns via the registry
 ns.CombatQueue = EllesmereUI.NewCombatQueue(CreateFrame("Frame"))
@@ -16,12 +16,7 @@ local PP = EllesmereUI.PP
 local EG = EllesmereUI.ELLESMERE_GREEN
 
 -- External weak-keyed lookup table for frame state (prevents tainting Blizzard frames)
-local FFD = setmetatable({}, { __mode = "k" })
-local function GetFFD(frame)
-    local d = FFD[frame]
-    if not d then d = {}; FFD[frame] = d end
-    return d
-end
+local FFD, GetFFD = EllesmereUI.NewFrameData()
 
 -- Master kill-switch for modules held back from public release (Coming Soon), keyed by
 -- module name; overrides that module's "enabled" flag to off regardless of the user's SavedVariables.
@@ -104,7 +99,7 @@ local function StripTextures(f)
     local regions = { f:GetRegions() }
     for i = 1, #regions do
         local region = regions[i]
-        if region:IsObjectType("Texture") then
+        if region:GetObjectType() == "Texture" then
             region:SetAlpha(0)
         end
     end
@@ -128,7 +123,7 @@ local function SkinRaidTabButton(btn)
     local regions = { btn:GetRegions() }
     for i = 1, #regions do
         local region = regions[i]
-        if region and region:IsObjectType("Texture") then
+        if region and region:GetObjectType() == "Texture" then
             region:SetTexture("")
             region:SetAlpha(0)
         end
@@ -202,7 +197,7 @@ local function SkinCheckbox(checkbox)
     local regions = { checkbox:GetRegions() }
     for i = 1, #regions do
         local region = regions[i]
-        if region and region:IsObjectType("Texture") then
+        if region and region:GetObjectType() == "Texture" then
             region:SetTexture("")
         end
     end
@@ -222,7 +217,7 @@ local function SkinRaidGroup(group)
     local regions = { group:GetRegions() }
     for i = 1, #regions do
         local region = regions[i]
-        if region and region:IsObjectType("Texture") then
+        if region and region:GetObjectType() == "Texture" then
             region:SetTexture("")
         end
     end
@@ -263,7 +258,7 @@ local function SkinRaidSlot(slot)
     local regions = { slot:GetRegions() }
     for i = 1, #regions do
         local region = regions[i]
-        if region and region:IsObjectType("Texture") then
+        if region and region:GetObjectType() == "Texture" then
             region:SetTexture("")
         end
     end
@@ -299,7 +294,7 @@ local function SkinRaidGroupButton(btn)
     local regions = { btn:GetRegions() }
     for i = 1, #regions do
         local region = regions[i]
-        if region and region:IsObjectType("Texture") then
+        if region and region:GetObjectType() == "Texture" then
             region:SetTexture("")
         end
     end
@@ -313,11 +308,19 @@ local function SkinRaidGroupButton(btn)
         btn:SetBackdropColor(0.06, 0.06, 0.07, 0.95)
         btn:SetBackdropBorderColor(0.3, 0.3, 0.3, 0.9)
     end
+    -- The member's name takes the font as a font family (it draws the scripts the
+    -- font lacks), with the drop shadow its template font gives it
+    local btnName = btn.GetName and btn:GetName()
+    local nameFS = btnName and _G[btnName .. "Name"]
     local regions2 = { btn:GetRegions() }
     for i = 1, #regions2 do
         local region = regions2[i]
         if region and region:IsObjectType("FontString") then
-            region:SetFont(fontPath, 9, "")
+            if region == nameFS then
+                EllesmereUI.SetFontFamily(region, fontPath, 9, "", true)
+            else
+                region:SetFont(fontPath, 9, "")
+            end
         end
     end
     btn:HookScript("OnEnter", function()
@@ -370,7 +373,7 @@ local function SkinRaidTab()
                 local regions = { child:GetRegions() }
                 for j = 1, #regions do
                     local region = regions[j]
-                    if region and region:IsObjectType("Texture") then
+                    if region and region:GetObjectType() == "Texture" then
                         local tex = region:GetTexture()
                         if tex and type(tex) == "string" then
                             local texLower = tex:lower()
@@ -762,8 +765,14 @@ local function SkinFriendButton(button)
 
     local fontPath = EllesmereUI.GetFontPath("friends") or STANDARD_TEXT_FONT
 
-    local function ApplyFont(fs, size)
+    -- family: the friend's name and info line (place, note) show other players'
+    -- writing and take the font as a font family, which draws the scripts it lacks
+    local function ApplyFont(fs, size, family)
         if not fs or not fs.SetFont then return end
+        if family then
+            EllesmereUI.SetFontFamily(fs, fontPath, size, "", true)
+            return
+        end
         EllesmereUI.PrimeFontShadow(fs, true)
         fs:SetFont(fontPath, size, "")
     end
@@ -790,9 +799,9 @@ local function SkinFriendButton(button)
     button:HookScript("OnLeave", function() hover:Hide(); hoverFill:Hide() end)
 
     local nameText = button.name or button.Name
-    ApplyFont(nameText, 12)
+    ApplyFont(nameText, 12, true)
     local infoText = button.info or button.Info
-    ApplyFont(infoText, 9)
+    ApplyFont(infoText, 9, true)
     local statusText = button.status or button.Status
     ApplyFont(statusText, 9)
     local gameText = button.gameText or button.GameText
@@ -827,7 +836,7 @@ local function PostUpdateFriendButton(button)
     local statusIcon = button.statusIcon or button.StatusIcon
     if statusIcon then statusIcon:SetAlpha(0) end
     local statusTex = button.status
-    if statusTex and statusTex.IsObjectType and statusTex:IsObjectType("Texture") then
+    if statusTex and statusTex.IsObjectType and statusTex:GetObjectType() == "Texture" then
         statusTex:SetAlpha(0)
     end
     local gameIcon = button.gameIcon
@@ -1555,7 +1564,7 @@ local function SkinFriendsFrame()
             local regions = { tab:GetRegions() }
             for j = 1, #regions do
                 local region = regions[j]
-                if region and region:IsObjectType("Texture") then
+                if region and region:GetObjectType() == "Texture" then
                     region:SetTexture("")
                     if region.SetAtlas then region:SetAtlas("") end
                 end
@@ -1740,8 +1749,9 @@ local function SkinFriendsFrame()
     -- Above the window skin's atlas frame (+7), below the search results (+10).
     titleBtn:SetFrameLevel(frame:GetFrameLevel() + 8)
 
+    -- The player's BattleTag: a font family, which draws the scripts the font lacks
     local titleLabel = titleBtn:CreateFontString(nil, "OVERLAY")
-    titleLabel:SetFont(fontPath, 12, "")
+    EllesmereUI.SetFontFamily(titleLabel, fontPath, 12, "", false)
     titleLabel:SetTextColor(1, 1, 1, 0.75)
     titleLabel:SetPoint("CENTER", titleBtn, "CENTER", 0, 0)
     titleLabel:SetJustifyH("CENTER")
@@ -1804,7 +1814,7 @@ local function SkinFriendsFrame()
             hint:SetFont(fontPath, 8, "")
             hint:SetTextColor(1, 1, 1, 0.5)
             hint:SetPoint("TOP", copyPopup, "TOP", 0, -6)
-            hint:SetText("Ctrl+C to copy, Escape to close")
+            hint:SetText(EllesmereUI.L("Ctrl+C to copy, Escape to close"))
 
             local eb = CreateFrame("EditBox", nil, copyPopup)
             eb:SetSize(160, 16)
@@ -2100,15 +2110,15 @@ local function SkinFriendsFrame()
                 if InCombatLockdown() then return end
                 local status = GetPlayerStatusName()
                 if status == (FRIENDS_LIST_ONLINE or "Online") then
-                    SendChatMessage("", "AFK")
+                    C_ChatInfo.SendChatMessage("", "AFK")
                     if BNSetAFK then BNSetAFK(true) end
                 elseif status == (AWAY or "Away") then
-                    SendChatMessage("", "AFK")
-                    SendChatMessage("", "DND")
+                    C_ChatInfo.SendChatMessage("", "AFK")
+                    C_ChatInfo.SendChatMessage("", "DND")
                     if BNSetAFK then BNSetAFK(false) end
                     if BNSetDND then BNSetDND(true) end
                 else
-                    SendChatMessage("", "DND")
+                    C_ChatInfo.SendChatMessage("", "DND")
                     if BNSetDND then BNSetDND(false) end
                     if BNSetAFK then BNSetAFK(false) end
                 end
@@ -2131,29 +2141,34 @@ local function SkinFriendsFrame()
 
             GetFFD(frame).statusOrb = orbBtn
 
-            local bcBtn = CreateFrame("Button", nil, frame)
-            bcBtn:SetSize(20, 20)
-            bcBtn:SetFrameLevel(orbBtn:GetFrameLevel())
-            bcBtn:SetPoint("RIGHT", orbBtn, "LEFT", -2, 0)
-            local bcIcon = bcBtn:CreateTexture(nil, "ARTWORK")
-            bcIcon:SetAllPoints()
-            bcIcon:SetAtlas("voicechat-icon-textchat-silenced")
-            bcIcon:SetDesaturated(true)
-            bcIcon:SetVertexColor(1, 1, 1)
-            bcBtn:SetAlpha(0.6)
-            bcBtn:SetScript("OnEnter", function(self)
-                EllesmereUI.ShowWidgetTooltip(self, "Set Status Message")
-            end)
-            bcBtn:SetScript("OnLeave", function()
-                EllesmereUI.HideWidgetTooltip()
-            end)
-            bcBtn:SetScript("OnClick", function()
-                if InCombatLockdown() then return end
-                local bf = FriendsFrameBattlenetFrame and FriendsFrameBattlenetFrame.BroadcastFrame
-                if not bf then return end
-                if bf:IsShown() then bf:Hide() else bf:Show() end
-            end)
-            GetFFD(frame).broadcastBtn = bcBtn
+            -- 12.2 CHANGE [Battle.net broadcasts removed]:
+            -- Status message button. 12.2 removed Battle.net broadcasts (and the
+            -- Battlenet frame's BroadcastFrame), so it is not built there.
+            if EllesmereUI.IS_122 ~= true then
+                local bcBtn = CreateFrame("Button", nil, frame)
+                bcBtn:SetSize(20, 20)
+                bcBtn:SetFrameLevel(orbBtn:GetFrameLevel())
+                bcBtn:SetPoint("RIGHT", orbBtn, "LEFT", -2, 0)
+                local bcIcon = bcBtn:CreateTexture(nil, "ARTWORK")
+                bcIcon:SetAllPoints()
+                bcIcon:SetAtlas("voicechat-icon-textchat-silenced")
+                bcIcon:SetDesaturated(true)
+                bcIcon:SetVertexColor(1, 1, 1)
+                bcBtn:SetAlpha(0.6)
+                bcBtn:SetScript("OnEnter", function(self)
+                    EllesmereUI.ShowWidgetTooltip(self, "Set Status Message")
+                end)
+                bcBtn:SetScript("OnLeave", function()
+                    EllesmereUI.HideWidgetTooltip()
+                end)
+                bcBtn:SetScript("OnClick", function()
+                    if InCombatLockdown() then return end
+                    local bf = FriendsFrameBattlenetFrame and FriendsFrameBattlenetFrame.BroadcastFrame
+                    if not bf then return end
+                    if bf:IsShown() then bf:Hide() else bf:Show() end
+                end)
+                GetFFD(frame).broadcastBtn = bcBtn
+            end
         end
 
         if customSubTabs[1] then
@@ -2291,8 +2306,9 @@ local function SkinFriendsFrame()
             hover:SetAllPoints()
             hover:SetColorTexture(1, 1, 1, 0.06)
 
+            -- A friend's name: a font family, which draws the scripts the font lacks
             local nameFS = row:CreateFontString(nil, "OVERLAY")
-            nameFS:SetFont(fontPath, 11, "")
+            EllesmereUI.SetFontFamily(nameFS, fontPath, 11, "", false)
             nameFS:SetPoint("LEFT", row, "LEFT", 8, 0)
             nameFS:SetWidth((FriendsListFrame:GetWidth() - 30) * 0.75)
             nameFS:SetJustifyH("LEFT")
@@ -3214,7 +3230,7 @@ end
 -- the real profile once and latched for the session (a profile switch prompts
 -- for a reload instead). Both stock styles mean the same to the tiles -- there
 -- is no vanilla version of this list -- so they keep Blizzard's own list and
--- cards and add only the EllesmereUI decoration (class icon, class-coloured
+-- cards and add only the EllesmereUI decoration (class icon, class-colored
 -- name, region mark). The legacy-skin switch above reads it too.
 function ns.FR_Style()
     local v = ns._frStyle

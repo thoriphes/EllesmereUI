@@ -25,8 +25,8 @@ local InitPagingQuickKeybindButton, SyncPagingAlpha, StopFade = I.InitPagingQuic
 local SHOWGRID, SetShowGridInsecure = I.SHOWGRID, I.SetShowGridInsecure
 local SafeEnableMouseMotionOnly, ShouldQuickKeybindSurfaceBar = I.SafeEnableMouseMotionOnly, I.ShouldQuickKeybindSurfaceBar
 local EAB_UpdateQuickKeybindButtons -- assigned below, published as ns.EAB_UpdateQuickKeybindButtons
-local _pagingFrame -- set by the main file through ns._PagingFrameBind
-function ns._PagingFrameBind(f) _pagingFrame = f end
+local _pagingFrame -- set through SetPagingFrame (EUI_ActionBars_Paging.lua)
+I.pagingFrameSetters[#I.pagingFrameSetters + 1] = function(v) _pagingFrame = v end
 
 -------------------------------------------------------------------------------
 --  QuickKeybind compatibility: modern QuickKeybind works off visible
@@ -353,10 +353,7 @@ _quickKeybindState.UpdateMacroButtons = function(show)
 end
 
 _quickKeybindState.InitMacroFrame = function()
-    -- The Gamepad interface style drives the macro window from secure code; no
-    -- hooks on its buttons (asked at every call, once logged in).
-    if _quickKeybindState.macroFrameHooked or not MacroFrame or not QuickKeybindButtonTemplateMixin
-        or not IsLoggedIn() or EllesmereUI.PadGamepadUI() then return end
+    if _quickKeybindState.macroFrameHooked or not MacroFrame or not QuickKeybindButtonTemplateMixin then return end
 
     _quickKeybindState.InitMacroButton(MacroFrameSelectedMacroButton or MacroFrame.SelectedMacroButton)
 
@@ -365,11 +362,7 @@ _quickKeybindState.InitMacroFrame = function()
 
     _quickKeybindState.macroScrollUpdate = function(frame)
         if not frame or not frame.GetView or not frame:GetView() then return end
-        -- No hooks on new buttons once the Gamepad interface style is on (it
-        -- can be switched on after the macro window was hooked).
-        if not EllesmereUI.PadGamepadUI() then
-            frame:ForEachFrame(_quickKeybindState.InitMacroButton)
-        end
+        frame:ForEachFrame(_quickKeybindState.InitMacroButton)
         _quickKeybindState.UpdateMacroButtons(_quickKeybindState.open)
     end
     C_Timer_After(0, function()
@@ -504,6 +497,11 @@ _quickKeybindState.InitButtons = function()
                                 local fd = EFD(self)
                                 if fd.borders and PP then
                                     PP.UpdateBorder(self, nil, EG.r, EG.g, EG.b, 0.9)
+                                    -- A rounded Solid button's ring takes the hover color
+                                    -- too (the strips above are what a Solid bar shows).
+                                    if (fd.borderTexKey or "solid") == "solid" then
+                                        EllesmereUI.RoundedBorderColor(self, EG.r, EG.g, EG.b, 0.9)
+                                    end
                                     fd.borderKey = nil
                                 end
                                 local hl = self.HighlightTexture
@@ -549,6 +547,11 @@ _quickKeybindState.InitButtons = function()
                                     if px and (s.borderTexture or "solid") == "solid" then sz = px end
                                     if sz > 0 then
                                         PP.UpdateBorder(self, sz, cr, cg, cb, ca)
+                                        if (s.borderTexture or "solid") == "solid" then
+                                            EllesmereUI.RoundedBorderColor(self, cr, cg, cb, ca)
+                                        end
+                                        -- The flat write drops the bar's Border Gradient: paint it again.
+                                        ns.AB_PaintBorderGradient(self, s)
                                     else
                                         PP.HideBorder(self)
                                     end
@@ -681,9 +684,6 @@ _qkbHookFrame:SetScript("OnEvent", function(self, event, addonName)
     if event == "PLAYER_LOGIN" then
         self:UnregisterEvent("PLAYER_LOGIN")
         C_Timer_After(1, function()
-            -- As Blizzard Skins+: no Quick Keybind hooks under the Gamepad
-            -- interface style.
-            if EllesmereUI.PadGamepadUI() then self:UnregisterAllEvents() return end
             local qkb = QuickKeybindFrame
             if qkb then
                 if _pagingFrame then
@@ -727,23 +727,22 @@ _qkbHookFrame:SetScript("OnEvent", function(self, event, addonName)
 end)
 
 -------------------------------------------------------------------------------
---  Swiftmend Brightness Fix (action bar scan): scans all EABButton slots for
---  Swiftmend by matching icon file ID. Re-scans on slot changes so bar
---  rearrangement is covered.
+--  Swiftmend Brightness Fix (action bar scan): hooks every EABButton icon so a
+--  paged-in Swiftmend is covered; the hooks decide per texture. Nothing is
+--  hooked while the option is off. Re-scans on slot changes for new buttons.
 -------------------------------------------------------------------------------
 ;(function()
     local function ScanABSwiftmend()
         local _, cls = UnitClass("player")
         if cls ~= "DRUID" then return end
-        local hook   = EllesmereUI and EllesmereUI._HookSwiftmendIcon
-        local iconID = EllesmereUI and EllesmereUI._SWIFTMEND_ICON
-        if not hook or not iconID then return end
+        local hook = EllesmereUI._HookSwiftmendIcon
+        if not EllesmereUI._SwiftmendEnabled() then
+            EllesmereUI._RestoreSwiftmendIcons()
+            return
+        end
         for slot = 1, 180 do
             local btn = _G["EABButton" .. slot]
-            if btn and btn.icon then
-                local t = btn.icon:GetTexture()
-                if not issecretvalue(t) and t == iconID then hook(btn.icon) end
-            end
+            if btn and btn.icon then hook(btn.icon) end
         end
     end
     _G._EAB_ScanSwiftmend = ScanABSwiftmend
@@ -770,4 +769,4 @@ end)
     end)
 end)()
 
-ns.EAB_UpdateQuickKeybindButtons = EAB_UpdateQuickKeybindButtons -- called by the main file
+ns.EAB_UpdateQuickKeybindButtons = EAB_UpdateQuickKeybindButtons -- called by EUI_ActionBars_ButtonArt.lua

@@ -4,7 +4,7 @@ if not (EllesmereUI and EllesmereUI.IS_FOREVER) then return end
 --  EllesmereUIForeverEssentials_SimplifiedStats.lua  (WoW Forever only)
 --  Simpler stat lines on item tooltips.
 --
---  shorten (on by default): rewrites the client's "Equip: Increases ..."
+--  shorten (off by default): rewrites the client's "Equip: Increases ..."
 --  item tooltip lines (TOOLTIP_ITEM_STAT_* globals) as "+X Label"; with merge,
 --  equal spell power and healing become one Spell Power line. Set bonus lines ("Set: ...",
 --  "(2) Set: ...") are shortened the same way; the inactive (gray) ones stay
@@ -25,7 +25,7 @@ if not (TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall) then r
 
 -- Settings live in EllesmereUIDB.simplifiedStats; unset keys read these.
 local F = module.Feature("simplifiedStats",
-    { shorten = true, colors = false, merge = false, numColor = "signed" })
+    { shorten = false, colors = false, merge = false, numColor = "signed" })
 
 local statRules, statLabels
 -- Prefixed lines: { pat = "^(prefix)(.*)$", kind = "set" | "enchant", gray }
@@ -228,7 +228,7 @@ local function SimplifyStatLine(text, bare)
                 out[i] = o[2] .. ((r.slot[o[1]] == 2) and c2 or c1) .. r.pct
             end
             if mergeOn and r.merge and out[1] == out[2] then
-                return Stat(out[1], ITEM_MOD_SPELL_POWER_SHORT, r.outs[1][4])
+                return Stat(out[1], ITEM_MOD_SPELL_POWER_SHORT, HUE.sp)
             end
             for i, o in ipairs(r.outs) do
                 out[i] = Stat(out[i], r.labels[i], o[4])
@@ -270,12 +270,26 @@ local function PrefixedLine(text, shortenOn)
     end
 end
 
+-- Only the tooltips the player reads. Other addons read item stats through
+-- hidden tooltips of their own and parse the game's original lines, so
+-- rewriting those breaks them. LootHistoryExtraTooltip: the loot history's
+-- item tooltip under the Gamepad interface style.
+local SHOWN_TIPS = {
+    GameTooltip = true,
+    ItemRefTooltip = true,
+    ShoppingTooltip1 = true,
+    ShoppingTooltip2 = true,
+    ItemRefShoppingTooltip1 = true,
+    ItemRefShoppingTooltip2 = true,
+    LootHistoryExtraTooltip = true,
+}
+
 local function SimplifyStatsHook(tooltip)
     local shortenOn, colors = F.Get("shorten"), F.Get("colors")
     if not (shortenOn or colors) then return end
     if not tooltip or not tooltip.GetName then return end
     local ok, name = pcall(tooltip.GetName, tooltip)
-    if not ok or not name then return end
+    if not ok or not name or not SHOWN_TIPS[name] then return end
     if not statRules then BuildStatRules() end
     local equip = ITEM_SPELL_TRIGGER_ONEQUIP
     if type(equip) ~= "string" then return end
@@ -319,6 +333,22 @@ local function SimplifyStatsHook(tooltip)
 end
 
 TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, SimplifyStatsHook)
+
+-- Trainer recipes are spell tooltips carrying the crafted item's lines; other
+-- spell tooltips stay out (a "30 Mana" cost reads like a stat line). The one
+-- trainer window also serves class and pet trainers, whose spells stay out too.
+local TRADESKILLS = Enum.TrainerType and Enum.TrainerType.Tradeskills
+TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Spell, function(tooltip)
+    if not (F.Get("shorten") or F.Get("colors")) then return end
+    if not (tooltip and tooltip.GetPrimaryTooltipInfo) then return end
+    local ok, info = pcall(tooltip.GetPrimaryTooltipInfo, tooltip)
+    if not (ok and type(info) == "table" and info.getterName == "GetTrainerService") then return end
+    -- A trainer service shows only while a trainer window is open: ask its kind now.
+    if TRADESKILLS and C_Trainer and C_Trainer.GetTrainerType
+       and C_Trainer.GetTrainerType() == TRADESKILLS then
+        SimplifyStatsHook(tooltip)
+    end
+end)
 
 -- The comparison tooltips' stat change lines ("If you replace this item...")
 -- are added after the item post-call ran; rerun the pass once they are in.

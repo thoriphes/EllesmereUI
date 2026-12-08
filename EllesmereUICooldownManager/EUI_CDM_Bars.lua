@@ -475,7 +475,10 @@ BuildCDMBar = function(barIndex)
                 local icons = cdmBarIcons[key]
                 if icons then
                     for ii = 1, #icons do
-                        if icons[ii] and icons[ii]:GetFrameStrata() == "TOOLTIP" then
+                        -- 12.2 ACCESS [CooldownViewer items]: a refusing item is
+                        -- left for the lift's refresh (ns.CdmSkip).
+                        if icons[ii] and (EllesmereUI.IS_122 ~= true or not ns.CdmSkip(icons[ii]))
+                           and icons[ii]:GetFrameStrata() == "TOOLTIP" then
                             icons[ii]:SetFrameStrata(barData.barStrata or "MEDIUM")
                             icons[ii]:SetFrameLevel(5 + ii)
                         end
@@ -488,7 +491,8 @@ BuildCDMBar = function(barIndex)
                 local icons = cdmBarIcons[key]
                 if icons then
                     for ii = 1, #icons do
-                        if icons[ii] then
+                        -- 12.2 ACCESS [CooldownViewer items] (ns.CdmSkip)
+                        if icons[ii] and (EllesmereUI.IS_122 ~= true or not ns.CdmSkip(icons[ii])) then
                             icons[ii]:SetFrameStrata("TOOLTIP")
                             icons[ii]:SetFrameLevel(9980 + ii)
                         end
@@ -522,7 +526,8 @@ BuildCDMBar = function(barIndex)
             if icons then
                 for ii = 1, #icons do
                     local ic = icons[ii]
-                    if ic then
+                    -- 12.2 ACCESS [CooldownViewer items] (ns.CdmSkip)
+                    if ic and (EllesmereUI.IS_122 ~= true or not ns.CdmSkip(ic)) then
                         if ic:IsMouseEnabled() then ic:EnableMouse(false) end
                         if ic.IsMouseMotionEnabled and ic:IsMouseMotionEnabled() then
                             ic:EnableMouseMotion(false)
@@ -751,7 +756,7 @@ end
 -- term of the size formulas (width on horizontal bars, height on vertical), so one rule covers both
 -- orientations. Returns the stride the CONTAINER reserves; the LAYOUT stride is never replaced --
 -- grid wrapping (col = idx % stride) and per-row centering keep using the real icon count, and the
--- reserved surplus becomes a single centering offset. nil/0 (the default) is a straight passthrough.
+-- reserved surplus becomes a single offset that follows the grow direction. nil/0 (the default) is a straight passthrough.
 local function ReserveStride(barData, stride)
     local minN = barData.minSizeIcons
     if minN and minN > stride then return minN end
@@ -788,7 +793,8 @@ local function ComputeCDMBarSize(barData, count)
     -- there is no match gate here: this is the pre-layout footprint estimate, and a matched bar's live frame rect (checked first by GetStableCDMBarSize) always wins over it.
     local resStride = ReserveStride(barData, stride)
     local grow = barData.growDirection or "CENTER"
-    local isH = (grow == "RIGHT" or grow == "LEFT" or grow == "CENTER")
+    -- Same orientation rule as LayoutCDMBar: a centred bar grows along its orientation.
+    local isH = (grow == "RIGHT" or grow == "LEFT" or (grow == "CENTER" and not barData.verticalOrientation))
     if isH then
         return resStride * iW + (resStride - 1) * sp,
                rows * iH + (rows - 1) * sp
@@ -845,7 +851,7 @@ end })
 -- The width and height a CDM bar's own textured icon border draws OUTSIDE the
 -- bar frame, in bar units, from exactly the arguments the icon border renderer
 -- passes (bar-level size, texture, offsets and shifts, the "cdm" registry keyed
--- by the thickness label, the exact px, the colour's alpha). The outer icons sit
+-- by the thickness label, the exact px, the color's alpha). The outer icons sit
 -- flush with the bar's edges, so their reach is the bar's. The renderer
 -- normalizes the icon's scale away (UIParent / icon), so in bar units the ratio
 -- is UIParent / bar. nil for buff-family bars (never in a match), the stock
@@ -913,6 +919,17 @@ LayoutCDMBar = function(barKey)
         frame:ClearAllPoints()
         frame:SetPoint(frame._mousePoint or "LEFT", UIParent, "BOTTOMLEFT", -10000, -10000)
         return
+    end
+
+    -- 12.2 ACCESS [CooldownViewer items]: a bar holding an item that refuses our
+    -- calls keeps its layout as it stands (laying out the rest would slide our
+    -- own frames into the locked items' slots); ns.CdmSkip owes the lift's
+    -- refresh, which lays every bar out again.
+    if EllesmereUI.IS_122 == true then
+        for i = 1, #icons do
+            local ic = icons[i]
+            if ic and ns.CdmSkip(ic) then return end
+        end
     end
 
     -- Shift-Icons cd-state modes: shift-hidden icons are dropped from the layout entirely, so
@@ -1081,10 +1098,33 @@ LayoutCDMBar = function(barKey)
         local curW = frame:GetWidth() or 0
         local curH = frame:GetHeight() or 0
         if curW <= 1 or curH <= 1 then
-            local fallbackW, fallbackH = GetStableCDMBarSize(barKey, nil, barData)
-            -- EMPTY_CDM_BAR_SIZE is a raw coord-space placeholder; without snapping, often-empty buff-family bars render at non-pixel-aligned heights (43.20 px vs 43) at non-perfect UI scales.
-            fallbackW = SnapForScale(fallbackW, 1)
-            fallbackH = SnapForScale(fallbackH, 1)
+            local fallbackW, fallbackH
+            local minN = barData.minSizeIcons
+            local growMatched
+            if isHoriz then growMatched = widthMatchTarget else growMatched = heightMatchTarget end
+            if minN and minN > 0 and not growMatched then
+                -- Minimum Bar Size: an empty bar takes its reserved slots, in the same physical px
+                -- the first icon's layout gives (icons unmatched), so nothing matched to it moves
+                -- when that icon lands. The assigned-spell estimate would size it for every spell
+                -- on its list, learned or not (a low-level character).
+                local _, rows = ComputeTopRowStride(barData, 1)
+                if rows < 1 then rows = 1 end
+                local wPx = math.floor(iconW / onePx + 0.5)
+                local hPx = math.floor(iconH / onePx + 0.5)
+                local spPx = math.floor(spacing / onePx + 0.5)
+                local growPx = minN * (isHoriz and wPx or hPx) + (minN - 1) * spPx
+                local perpPx = rows * (isHoriz and hPx or wPx) + (rows - 1) * spPx
+                if isHoriz then
+                    fallbackW, fallbackH = growPx * onePx, perpPx * onePx
+                else
+                    fallbackW, fallbackH = perpPx * onePx, growPx * onePx
+                end
+            else
+                fallbackW, fallbackH = GetStableCDMBarSize(barKey, nil, barData)
+                -- EMPTY_CDM_BAR_SIZE is a raw coord-space placeholder; without snapping, often-empty buff-family bars render at non-pixel-aligned heights (43.20 px vs 43) at non-perfect UI scales.
+                fallbackW = SnapForScale(fallbackW, 1)
+                fallbackH = SnapForScale(fallbackH, 1)
+            end
             frame:SetSize(fallbackW, fallbackH)
             frame._prevLayoutW = fallbackW
             frame._prevLayoutH = fallbackH
@@ -1139,7 +1179,7 @@ LayoutCDMBar = function(barKey)
     -- Minimum Bar Size: reserve growth-axis room for at least minSizeIcons icon slots so a bar that
     -- loses icons (spec/talent swap, shift-hidden cooldowns) keeps its footprint -- everything
     -- matching its width or anchored to its edges then stays put, and the icons still present are
-    -- centered in the surplus. SKIPPED while the GROWTH axis is match-owned: that axis measures
+    -- placed in the surplus by grow direction. SKIPPED while the GROWTH axis is match-owned: that axis measures
     -- exactly what the match target dictates and padding it would overshoot. A match on the
     -- PERPENDICULAR axis is fine -- the growth axis still varies with icon count there.
     local growMatched
@@ -1151,8 +1191,25 @@ LayoutCDMBar = function(barKey)
         local basePx = isHoriz and iconWPx or iconHPx
         reservedPx = resStride * basePx + (resStride - 1) * spacingPx
     end
-    -- Offset that centers the real icon block inside the surplus (uniform layout only; the per-row branch centers each row inside the total already).
-    local padOffsetPx = 0
+    -- Where the real icon block sits inside the surplus: the surplus trails the pinned edge
+    -- (RIGHT/DOWN grow pins the start, LEFT/UP the end); CENTER splits it evenly. padLead is
+    -- the share of the surplus in front of the block, in halves: 0, 2 or 1. Each lead below is
+    -- rounded once, so a centred block sits where it did before the surplus followed the grow.
+    -- minSizeAlign (START/CENTER/END) overrides the grow-derived placement; nil follows the grow.
+    local padLead
+    local minAlign = barData.minSizeAlign
+    if minAlign == "START" then
+        padLead = 0
+    elseif minAlign == "CENTER" then
+        padLead = 1
+    elseif minAlign == "END" then
+        padLead = 2
+    else
+        padLead = (grow == "RIGHT" or grow == "DOWN") and 0 or ((grow == "LEFT" or grow == "UP") and 2 or 1)
+    end
+    local surplusPx, padOffsetPx = 0, 0
+    -- Per-row branch: growth-axis extent of the wider row (rows center against each other within it).
+    local rowContentPx
 
     local totalWPx, totalHPx
     if perRowActive then
@@ -1164,28 +1221,35 @@ LayoutCDMBar = function(barKey)
             local topRowW = topN * rowWPx[1] + math.max(0, topN - 1) * spacingPx
             local botRowW = botN * rowWPx[2] + math.max(0, botN - 1) * spacingPx
             totalWPx = math.max(topRowW, botRowW)
-            -- No pad offset needed: both rows are centered against totalWPx below, so growing it IS the centering.
-            if reservedPx > totalWPx then totalWPx = reservedPx end
+            rowContentPx = totalWPx
+            if reservedPx > totalWPx then
+                surplusPx = reservedPx - totalWPx
+                totalWPx = reservedPx
+            end
             totalHPx = rowHPx[1] + rowHPx[2] + spacingPx
         else
             local topColH = topN * rowHPx[1] + math.max(0, topN - 1) * spacingPx
             local botColH = botN * rowHPx[2] + math.max(0, botN - 1) * spacingPx
             totalHPx = math.max(topColH, botColH)
-            if reservedPx > totalHPx then totalHPx = reservedPx end
+            rowContentPx = totalHPx
+            if reservedPx > totalHPx then
+                surplusPx = reservedPx - totalHPx
+                totalHPx = reservedPx
+            end
             totalWPx = rowWPx[1] + rowWPx[2] + spacingPx
         end
     elseif isHoriz then
         totalWPx = stride  * iconWPx + (stride  - 1) * spacingPx + extraPixels
         totalHPx = effRows * iconHPx + (effRows - 1) * spacingPx + extraPixelsH
         if reservedPx > totalWPx then
-            padOffsetPx = math.floor((reservedPx - totalWPx) / 2 + 0.5)
+            padOffsetPx = math.floor(padLead * (reservedPx - totalWPx) / 2 + 0.5)
             totalWPx = reservedPx
         end
     else
         totalWPx = effRows * iconWPx + (effRows - 1) * spacingPx + extraPixels
         totalHPx = stride  * iconHPx + (stride  - 1) * spacingPx + extraPixelsH
         if reservedPx > totalHPx then
-            padOffsetPx = math.floor((reservedPx - totalHPx) / 2 + 0.5)
+            padOffsetPx = math.floor(padLead * (reservedPx - totalHPx) / 2 + 0.5)
             totalHPx = reservedPx
         end
     end
@@ -1218,7 +1282,14 @@ LayoutCDMBar = function(barKey)
         frame._barBg:ClearAllPoints()
         frame._barBg:SetPoint("TOPLEFT", 0, 0)
         frame._barBg:SetPoint("BOTTOMRIGHT", 0, 0)
-        frame._barBg:SetColorTexture(barData.barBgR or 0, barData.barBgG or 0, barData.barBgB or 0, barData.barBgA or 0.5)
+        -- The background Gradient (barBgGradientEnabled / barBgGradientDir /
+        -- barBgGradientColor, off by default) from the background color, else flat.
+        local bgA = barData.barBgA or 0.5
+        local gc = barData.barBgGradientEnabled and barData.barBgGradientColor
+        EllesmereUI.Gradient.Solid(frame._barBg,
+            barData.barBgGradientEnabled and (barData.barBgGradientDir or "HORIZONTAL") or nil,
+            barData.barBgR or 0, barData.barBgG or 0, barData.barBgB or 0, bgA,
+            gc and gc.r or 0.20, gc and gc.g or 0.20, gc and gc.b or 0.80, gc and gc.a or bgA)
         frame._barBg:Show()
     elseif frame._barBg then
         frame._barBg:Hide()
@@ -1245,8 +1316,10 @@ LayoutCDMBar = function(barKey)
             local rowN     = (rowIdx == 1) and topN or (sizeCount - topN)
             local wPx, hPx = rowWPx[rowIdx], rowHPx[rowIdx]
 
-            FC(icon).matchExpanded = nil
+            local fc = FC(icon)
+            fc.matchExpanded = nil
             icon:SetSize(wPx * onePx * iS, hPx * onePx * iS)
+            if fc.roundRadius then ns.FitCDMRoundedIcon(icon, fc, wPx * onePx * iS, hPx * onePx * iS, true) end
             if blizzIcons then ns.CdmApplyBlizzIconArt(icon) end
 
             if isMouseBar then
@@ -1263,7 +1336,7 @@ LayoutCDMBar = function(barKey)
                 -- Growth axis = width (center the row within the bar width);
                 -- perpendicular = height (top band, then bottom band).
                 local rowMainPx = rowN * wPx + math.max(0, rowN - 1) * spacingPx
-                local offMainPx = math.floor((totalWPx - rowMainPx) / 2 + 0.5)
+                local offMainPx = math.floor((padLead * surplusPx + rowContentPx - rowMainPx) / 2 + 0.5)
                 local xPx = offMainPx + idxInRow * (wPx + spacingPx)
                 -- Reversed when rows grow upward: rowIdx 2 on top, 1 below.
                 local yPx
@@ -1278,7 +1351,7 @@ LayoutCDMBar = function(barKey)
                 -- Growth axis = height (center the row within the bar height);
                 -- perpendicular = width (left band, then right band).
                 local rowMainPx = rowN * hPx + math.max(0, rowN - 1) * spacingPx
-                local offMainPx = math.floor((totalHPx - rowMainPx) / 2 + 0.5)
+                local offMainPx = math.floor((padLead * surplusPx + rowContentPx - rowMainPx) / 2 + 0.5)
                 local yPx = offMainPx + idxInRow * (hPx + spacingPx)
                 -- Reversed when columns grow leftward: rowIdx 2 at the left.
                 local xPx
@@ -1302,7 +1375,7 @@ LayoutCDMBar = function(barKey)
     -- Uniform icon size: every bar except the 2-row per-row-size case above.
     local stepW = iconW + spacing
     local stepH = iconH + spacing
-    -- Minimum Bar Size surplus in coord space: shifts the whole icon block along the GROWTH axis so it sits centered in the reserved footprint. 0 whenever the reservation is off or already filled.
+    -- Minimum Bar Size surplus in coord space: shifts the icon block along the GROWTH axis (padLead). 0 whenever the reservation is off or already filled.
     local padOffset = padOffsetPx * onePx
 
     local topRowCount = customTopCount
@@ -1361,8 +1434,10 @@ LayoutCDMBar = function(barKey)
             thisIconH = expandedCol and (iconH + onePx) or iconH
             thisIconW = expandedRow and (iconW + onePx) or iconW
         end
-        FC(icon).matchExpanded = (expandedCol or expandedRow) or nil
+        local fc = FC(icon)
+        fc.matchExpanded = (expandedCol or expandedRow) or nil
         icon:SetSize(thisIconW * iS, thisIconH * iS)
+        if fc.roundRadius then ns.FitCDMRoundedIcon(icon, fc, thisIconW * iS, thisIconH * iS, true) end
         if blizzIcons then ns.CdmApplyBlizzIconArt(icon) end
 
         -- Cumulative offsets: each prior expanded icon shifts later icons by 1 physical pixel on
@@ -1468,7 +1543,7 @@ LayoutCDMBar = function(barKey)
            and (oldW >= 1 or oldH >= 1) then
             local adb = EllesmereUIDB and EllesmereUIDB.unlockAnchors
             local ai = adb and adb[unlockKey]
-            if ai then
+            if ai and ai.mode ~= "POINT" then
                 local side = ai.side
                 local PPo = EllesmereUI and EllesmereUI.PP
                 local uiES = PPo and UIParent:GetEffectiveScale()
@@ -1512,9 +1587,11 @@ LayoutCDMBar = function(barKey)
         end
     end
 
+    if EllesmereUI.IsPointAnchored(unlockKey) then EllesmereUI.ReapplyOwnAnchor(unlockKey) end
+
     -- FocusKick: re-anchor against the focus nameplate after every layout pass so the bar tracks size/icon-count changes from the options panel.
-    if barKey == FOCUSKICK_BAR_KEY and ns.ApplyFocusKickAnchor then
-        ns.ApplyFocusKickAnchor()
+    if barKey == ns.FOCUSKICK_BAR_KEY and ns.ReapplyFocusKick then
+        ns.ReapplyFocusKick()
     end
 end
 
@@ -1523,6 +1600,19 @@ end
 -- close the gap. Deferred to a clean execution context: callers run inside SetDesaturated hooks/
 -- the Fake-Active poll, where LayoutCDMBar's SetSize/SetPoint could propagate taint (same pattern
 -- as the _visHidden relayout in _CDMApplyVisibility). Coalesced per bar; steady-state calls return immediately.
+ns._cdShiftLayoutPending = {}
+function ns.SetCdStateShiftHidden(fc, shiftHidden)
+    shiftHidden = shiftHidden or false
+    if (fc._cdStateShiftHidden or false) == shiftHidden then return end
+    fc._cdStateShiftHidden = shiftHidden
+    -- Overflow-diverted frames render on the target bar, so the gap-close relayout must hit the
+    -- bar the frame is actually laid out on. Normally unreachable for diverted frames (Phase 3b's no-op rule), but a one-reanchor window exists after a shift effect is first configured.
+    ns.QueueShiftLayout(fc._overflowLayoutBar or fc.barKey)
+end
+
+-- The relayout a layout-dropped icon needs when it joins or leaves its bar's
+-- layout without the bar's icon list changing (the reanchor pass lays a bar out
+-- only when that list changes). One pass per bar on the next frame.
 --
 -- Growth-edge preservation is LOCAL to this relayout call: capture the fixed growth edge before
 -- LayoutCDMBar and, if the resize moved it, translate the frame back through whatever point it
@@ -1531,14 +1621,7 @@ end
 -- growth edge (delta 0, frame untouched); this only corrects bars whose point is center/corner-
 -- based at that moment (anchored bars mid-cascade, first-row corner pins, legacy CENTER
 -- positions). Anchored bars still get their deferred anchor batch reapply afterwards (OnSizeChanged fired during LayoutCDMBar), which remains authoritative.
-ns._cdShiftLayoutPending = {}
-function ns.SetCdStateShiftHidden(fc, shiftHidden)
-    shiftHidden = shiftHidden or false
-    if (fc._cdStateShiftHidden or false) == shiftHidden then return end
-    fc._cdStateShiftHidden = shiftHidden
-    -- Overflow-diverted frames render on the target bar, so the gap-close relayout must hit the
-    -- bar the frame is actually laid out on. Normally unreachable for diverted frames (Phase 3b's no-op rule), but a one-reanchor window exists after a shift effect is first configured.
-    local bk = fc._overflowLayoutBar or fc.barKey
+function ns.QueueShiftLayout(bk)
     if not bk or ns._cdShiftLayoutPending[bk] then return end
     ns._cdShiftLayoutPending[bk] = true
     C_Timer.After(0, function()
@@ -1548,6 +1631,7 @@ function ns.SetCdStateShiftHidden(fc, shiftHidden)
         local grow = bd and bd.growDirection or "CENTER"
         local fixedEdge
         if frame and grow ~= "CENTER"
+           and not EllesmereUI.IsPointAnchored("CDM_" .. bk)
            and not frame._mouseTrack and bk ~= ns.FOCUSKICK_BAR_KEY
            and not EllesmereUI._unlockActive
            and frame:GetNumPoints() == 1 then
@@ -1616,13 +1700,9 @@ local function ApplyCDMTooltipState(barKey)
     else
         _tooltipBars[barKey] = nil
         -- Clear a tooltip showing for an icon on this bar
-        if _tooltipCurrentIcon then
-            local sfc = _ecmeFC[_tooltipCurrentIcon]
-            if sfc and sfc.barKey == barKey then
-                GameTooltip:Hide()
-                _tooltipCurrentIcon = nil
-            end
-        end
+        local owner = GameTooltip:GetOwner()
+        local sfc = owner and _ecmeFC[owner]
+        if sfc and sfc.barKey == barKey then GameTooltip:Hide() end
     end
     -- Mouse-motion follows the tooltip setting. A motion-enabled icon with no unit becomes the
     -- mouseover-focus frame and steals hover from unit frames underneath (raid frame hover
@@ -1637,12 +1717,18 @@ local function ApplyCDMTooltipState(barKey)
         if icons then
             for i = 1, #icons do
                 local ic = icons[i]
-                if ic and ic.EnableMouseMotion then
-                    -- Invisible placeholders and Empty Slots are excluded even with
-                    -- tooltips on: a slot with no art has nothing to hover, so
-                    -- capturing here would only take mouseover away from whatever
-                    -- the bar sits over.
+                -- 12.2 ACCESS [CooldownViewer items]: a refusing item keeps its
+                -- mouse state until the lift's refresh (ns.CdmSkip).
+                if ic and ic.EnableMouseMotion
+                   and (EllesmereUI.IS_122 ~= true or not ns.CdmSkip(ic)) then
+                    -- Invisible placeholders, Empty Slots and Show When Missing
+                    -- icons hidden while active are excluded even with tooltips
+                    -- on: a slot with no art has nothing to hover, so capturing
+                    -- here would only take mouseover away from whatever the bar
+                    -- sits over.
+                    local sfc = _ecmeFC[ic]
                     ic:EnableMouseMotion(wantHover and not ic._isEmptySlotFrame
+                        and not (sfc and sfc._missingActiveHidden)
                         and not IsPlaceholderRenderHidden(ic, bd))
                 end
             end

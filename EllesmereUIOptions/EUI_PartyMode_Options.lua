@@ -10,6 +10,10 @@ _G._EllesmereUIPartyModeOptionsLoaded = true
 
 local EllesmereUI = _G.EllesmereUI
 EllesmereUI._deferredInits[#EllesmereUI._deferredInits + 1] = function()
+-- Page reuse: frames this file builds go through the options frame pool
+-- (EllesmereUI_FramePool.lua), which hands a kept page its previous build's
+-- frames back reset to new; on any other parent it is the plain CreateFrame.
+local CreateFrame = EllesmereUI._Pool.CreateFrame
 
 -- EnsureLoaded runs after PLAYER_LOGIN, so execute the init body directly.
 do
@@ -18,6 +22,8 @@ do
     local PP = EllesmereUI.PanelPP
 
     local PAGE_PARTY = "Party Mode"
+    local PAGE_AFK   = "AFK"
+    local PAGE_HOROSCOPE = "Should I Raid Tonight?"
 
     ---------------------------------------------------------------------------
     --  Build the Party Mode page
@@ -44,14 +50,17 @@ do
                 end
             end
         );  y = y - h
-        -- Grab the label FontString from the button child
+        -- Grab the label FontString from the button child: the SHOWN button and
+        -- label (a pooled row also holds the hidden children and regions an
+        -- earlier dress left there, so the first child is not necessarily it).
         if not EllesmereUI._prebuilding then
-            local btn = select(1, activateBtnFrame:GetChildren())
+            local btn
+            for _, c in ipairs({ activateBtnFrame:GetChildren() }) do
+                if c:IsShown() and c:IsObjectType("Button") then btn = c; break end
+            end
             if btn then
-                local regions = { btn:GetRegions() }
-                for i = 1, #regions do
-                    local rgn = regions[i]
-                    if rgn and rgn.GetText and rgn:GetText() then
+                for _, rgn in ipairs({ btn:GetRegions() }) do
+                    if rgn:IsShown() and rgn:IsObjectType("FontString") and rgn:GetText() then
                         activateBtnLbl = rgn
                         break
                     end
@@ -174,37 +183,39 @@ do
                 { key = "power",      label = "Power Bars" },
                 { key = "partyFrames", label = "Party Frames" },
                 { key = "raidFrames",  label = "Raid Frames" },
+                { key = "waypointArrow", label = "Waypoint Arrow" },
             }
             local spinRow
             spinRow, h = W:DualRow(parent, y,
                 { type="dropdown", text="Spinning",
-                  tooltip="Orbits the checked elements while Party Mode is active.",
                   values={ ["_placeholder"]="..." }, order={ "_placeholder" },
                   getValue=function() return "_placeholder" end,
                   setValue=function() end },
                 nil
             );  y = y - h
-            if not EllesmereUI._prebuilding then
+            do
                 local rgn = spinRow._leftRegion
-                if rgn._control then rgn._control:Hide() end
-                local cbDD, cbDDRefresh = EllesmereUI.BuildVisOptsCBDropdown(
-                    rgn, 200, rgn:GetFrameLevel() + 2,
-                    SPIN_ITEMS,
-                    -- The setting itself, whether or not Party Mode is on.
-                    function(k) return EllesmereUI.PartySpinOn(k, true) end,
-                    function(k, v)
-                        EllesmereUI.PartySpinSet(k, v)
-                        EllesmereUI.PartySpin_RefreshAll()
-                    end)
-                PP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
-                rgn._control = cbDD
-                rgn._lastInline = nil
-                EllesmereUI.RegisterWidgetRefresh(cbDDRefresh)
+                if not EllesmereUI._prebuilding then
+                    if rgn._control then rgn._control:Hide() end
+                    local cbDD, cbDDRefresh = EllesmereUI.BuildVisOptsCBDropdown(
+                        rgn, 200, rgn:GetFrameLevel() + 2,
+                        SPIN_ITEMS,
+                        -- The setting itself, whether or not Party Mode is on.
+                        function(k) return EllesmereUI.PartySpinOn(k, true) end,
+                        function(k, v)
+                            EllesmereUI.PartySpinSet(k, v)
+                            EllesmereUI.PartySpin_RefreshAll()
+                        end, nil, nil, nil, nil, nil, { undo = true })
+                    PP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
+                    rgn._control = cbDD
+                    rgn._lastInline = nil
+                    EllesmereUI.RegisterWidgetRefresh(cbDDRefresh)
+                end
                 EllesmereUI.BuildInlineCog(rgn, {
                     title = "Spin",
                     rows = {
                         { type="slider", label="Speed", min=0, max=720, step=10,
-                          tooltip="Degrees per second. 360 is one full turn a second; 0 parks the bars where they are.",
+                          tooltip="Degrees per second. 360 is one full turn.",
                           get=function()
                               local v = EllesmereUIDB and EllesmereUIDB.partyModeSpinSpeed
                               if v == nil then v = 120 end
@@ -311,6 +322,15 @@ do
                 local rl = EllesmereUI._widgetRefreshList
                 if rl then for i = 1, #rl do rl[i]() end end
             end }
+        local waypointCheckbox = { type = "checkbox", text = "Waypoint Arrival",
+            getValue = TriggerGet("partyModeTriggerWaypoint"),
+            setValue = function(v)
+                if not EllesmereUIDB then EllesmereUIDB = {} end
+                EllesmereUIDB.partyModeTriggerWaypoint = v
+                if EllesmereUI_UpdatePartyModeWaypointListener then EllesmereUI_UpdatePartyModeWaypointListener() end
+                local rl = EllesmereUI._widgetRefreshList
+                if rl then for i = 1, #rl do rl[i]() end end
+            end }
 
         if EllesmereUI.IS_FOREVER then
             -- WoW Forever has no keystones, no rated PvP, no Sated or Exhaustion
@@ -318,7 +338,7 @@ do
             -- Finder difficulties, and its vanilla raids report difficulty 9 or
             -- 148, which no boss kill trigger maps. Show only what can fire there.
             _, h = W:TripleRow(parent, y,
-                randomlyCheckbox, levelUpCheckbox, nil,
+                randomlyCheckbox, levelUpCheckbox, waypointCheckbox,
                 CB_SPLITS
             );  y = y - h
         else
@@ -346,9 +366,9 @@ do
                 CB_SPLITS
             );  y = y - h
 
-            -- Row 4: Bloodlust | Level Up
+            -- Row 4: Bloodlust | Level Up | Waypoint Arrival
             _, h = W:TripleRow(parent, y,
-                bloodlustCheckbox, levelUpCheckbox, nil,
+                bloodlustCheckbox, levelUpCheckbox, waypointCheckbox,
                 CB_SPLITS
             );  y = y - h
         end
@@ -377,6 +397,7 @@ do
                     or EllesmereUIDB.partyModeTriggerRatedBG
                     or EllesmereUIDB.partyModeTriggerRatedArena
                     or EllesmereUIDB.partyModeTriggerLevelUp
+                    or EllesmereUIDB.partyModeTriggerWaypoint
                     or EllesmereUIDB.partyModeTriggerRandom
                     or false
             end
@@ -585,15 +606,149 @@ do
     end
 
     ---------------------------------------------------------------------------
+    --  Build the AFK page
+    ---------------------------------------------------------------------------
+    local function BuildAfkPage(pageName, parent, yOffset)
+        local W = EllesmereUI.Widgets
+        local y = yOffset
+        local _, h
+        parent._showRowDivider = true
+
+        -------------------------------------------------------------------
+        --  AFK SCREEN
+        -------------------------------------------------------------------
+        _, h = W:SectionHeader(parent, "AFK SCREEN", y);  y = y - h
+
+        local function AfkOff() return not (EllesmereUIDB and EllesmereUIDB.partyModeAfk) end
+        _, h = W:DualRow(parent, y,
+            { type="toggle", text="Bouncing Logo When AFK",
+              tooltip="Type /afk to preview. Click anywhere to dismiss.",
+              getValue=function() return not AfkOff() end,
+              setValue=function(v)
+                  if not EllesmereUIDB then EllesmereUIDB = {} end
+                  EllesmereUIDB.partyModeAfk = v
+                  EllesmereUI_UpdateAfkScreen()
+                  EllesmereUI:RefreshPage()
+              end },
+            { type="slider", text="Logo Speed", min=50, max=1000, step=10,
+              disabled=AfkOff, disabledTooltip="Bouncing Logo When AFK",
+              getValue=function() return (EllesmereUIDB and EllesmereUIDB.partyModeAfkSpeed) or 150 end,
+              setValue=function(v)
+                  if not EllesmereUIDB then EllesmereUIDB = {} end
+                  EllesmereUIDB.partyModeAfkSpeed = v
+              end }
+        );  y = y - h
+
+        _, h = W:DualRow(parent, y,
+            { type="toggle", text="Spin Logo",
+              disabled=AfkOff, disabledTooltip="Bouncing Logo When AFK",
+              getValue=function() return EllesmereUIDB and EllesmereUIDB.partyModeAfkSpin or false end,
+              setValue=function(v)
+                  if not EllesmereUIDB then EllesmereUIDB = {} end
+                  EllesmereUIDB.partyModeAfkSpin = v
+                  EllesmereUI_UpdateAfkScreen()
+                  EllesmereUI:RefreshPage()
+              end },
+            { type="slider", text="Spin Speed", min=30, max=720, step=10,
+              tooltip="Degrees per second. 360 is one full turn.",
+              disabled=function() return AfkOff() or not EllesmereUIDB.partyModeAfkSpin end,
+              disabledTooltip="Spin Logo",
+              getValue=function() return (EllesmereUIDB and EllesmereUIDB.partyModeAfkSpinSpeed) or 180 end,
+              setValue=function(v)
+                  if not EllesmereUIDB then EllesmereUIDB = {} end
+                  EllesmereUIDB.partyModeAfkSpinSpeed = v
+                  EllesmereUI_UpdateAfkScreen()
+              end }
+        );  y = y - h
+
+        _, h = W:DualRow(parent, y,
+            { type="toggle", text="Horizontal Spin",
+              tooltip="Spins the logo like a flipped coin.",
+              disabled=AfkOff, disabledTooltip="Bouncing Logo When AFK",
+              getValue=function() return EllesmereUIDB and EllesmereUIDB.partyModeAfkFlip or false end,
+              setValue=function(v)
+                  if not EllesmereUIDB then EllesmereUIDB = {} end
+                  EllesmereUIDB.partyModeAfkFlip = v
+                  EllesmereUI_UpdateAfkScreen()
+                  EllesmereUI:RefreshPage()
+              end },
+            { type="slider", text="Horizontal Spin Speed", min=30, max=720, step=10,
+              tooltip="Degrees per second. 360 is one full turn.",
+              disabled=function() return AfkOff() or not EllesmereUIDB.partyModeAfkFlip end,
+              disabledTooltip="Horizontal Spin",
+              getValue=function() return (EllesmereUIDB and EllesmereUIDB.partyModeAfkFlipSpeed) or 180 end,
+              setValue=function(v)
+                  if not EllesmereUIDB then EllesmereUIDB = {} end
+                  EllesmereUIDB.partyModeAfkFlipSpeed = v
+                  EllesmereUI_UpdateAfkScreen()
+              end }
+        );  y = y - h
+
+        local cornerRow
+        cornerRow, h = W:DualRow(parent, y,
+            { type="toggle", text="Party Lights on Corner Hit",
+              disabled=AfkOff, disabledTooltip="Bouncing Logo When AFK",
+              getValue=function() return EllesmereUIDB and EllesmereUIDB.partyModeAfkCorner or false end,
+              setValue=function(v)
+                  if not EllesmereUIDB then EllesmereUIDB = {} end
+                  EllesmereUIDB.partyModeAfkCorner = v
+                  EllesmereUI:RefreshPage()
+              end },
+            { type="slider", text="Corner Odds", min=5, max=50, step=5,
+              tooltip="Lower is rarer.",
+              disabled=function() return AfkOff() or not EllesmereUIDB.partyModeAfkCorner end,
+              disabledTooltip="Party Lights on Corner Hit",
+              getValue=function() return (EllesmereUIDB and EllesmereUIDB.partyModeAfkCornerSize) or 50 end,
+              setValue=function(v)
+                  if not EllesmereUIDB then EllesmereUIDB = {} end
+                  EllesmereUIDB.partyModeAfkCornerSize = v
+              end }
+        );  y = y - h
+
+        _, h = W:DualRow(parent, y,
+            { type="slider", text="Logo Size", min=0.5, max=3.0, step=0.05,
+              tooltip="Applies the next time the AFK screen shows.",
+              disabled=AfkOff, disabledTooltip="Bouncing Logo When AFK",
+              getValue=function() return (EllesmereUIDB and EllesmereUIDB.partyModeAfkScale) or 1 end,
+              setValue=function(v)
+                  if not EllesmereUIDB then EllesmereUIDB = {} end
+                  EllesmereUIDB.partyModeAfkScale = v
+              end },
+            EllesmereUI.BlankRowCfg()
+        );  y = y - h
+        do
+            local function CornerOff() return AfkOff() or not EllesmereUIDB.partyModeAfkCorner end
+            EllesmereUI.BuildInlineCog(cornerRow._leftRegion, {
+                disabled = CornerOff, disabledTooltip = "Party Lights on Corner Hit",
+                title = "Corner Party",
+                rows = {
+                    { type="slider", label="Duration", min=1, max=15, step=1,
+                      get=function() return (EllesmereUIDB and EllesmereUIDB.partyModeAfkCornerSecs) or 15 end,
+                      set=function(v)
+                          if not EllesmereUIDB then EllesmereUIDB = {} end
+                          EllesmereUIDB.partyModeAfkCornerSecs = v
+                      end },
+                },
+            })
+        end
+
+        return math.abs(y)
+    end
+
+    ---------------------------------------------------------------------------
     --  Register the module
     ---------------------------------------------------------------------------
     EllesmereUI:RegisterModule("EllesmereUIPartyMode", {
         title       = "Party Mode",
         description = "Disco lights overlay for celebrations.",
-        pages       = { PAGE_PARTY },
+        pages       = { PAGE_PARTY, PAGE_HOROSCOPE, PAGE_AFK },
         buildPage   = function(pageName, parent, yOffset)
             if pageName == PAGE_PARTY then
                 return BuildPartyModePage(pageName, parent, yOffset)
+            elseif pageName == PAGE_AFK then
+                return BuildAfkPage(pageName, parent, yOffset)
+            elseif pageName == PAGE_HOROSCOPE then
+                return EllesmereUI._BuildRaidHoroscopePage(parent, yOffset)
             end
         end,
         resetScope  = "account",
@@ -617,18 +772,32 @@ do
                 EllesmereUIDB.partyModeTriggerMythic0 = nil
                 EllesmereUIDB.partyModeTriggerBloodlust = nil
                 EllesmereUIDB.partyModeTriggerLevelUp = nil
+                EllesmereUIDB.partyModeTriggerWaypoint = nil
                 EllesmereUIDB.partyModeTriggerRatedBG = nil
                 EllesmereUIDB.partyModeTriggerRatedArena = nil
                 EllesmereUIDB.partyModeTriggerRandom = nil
                 EllesmereUIDB.partyModeRandomCooldown = nil
                 EllesmereUIDB.partyModeDimLights = nil
                 EllesmereUIDB.partyModeSoundKey = nil
+                EllesmereUIDB.partyModeAfk = nil
+                EllesmereUIDB.partyModeAfkSpeed = nil
+                EllesmereUIDB.partyModeAfkSpin = nil
+                EllesmereUIDB.partyModeAfkSpinSpeed = nil
+                EllesmereUIDB.partyModeAfkCorner = nil
+                EllesmereUIDB.partyModeAfkCornerSize = nil
+                EllesmereUIDB.partyModeAfkCornerSecs = nil
+                EllesmereUIDB.partyModeAfkScale = nil
+                EllesmereUIDB.partyModeAfkFlip = nil
+                EllesmereUIDB.partyModeAfkFlipSpeed = nil
+                EllesmereUI.ClearCharField("horoscope")
             end
+            EllesmereUI_UpdateAfkScreen()
             -- Stop random trigger timer
             EllesmereUI_StopRandomTrigger()
-            -- Drop the Bloodlust and Level Up event listeners with their keys
+            -- Drop the Bloodlust, Level Up and Waypoint Arrival event listeners with their keys
             if EllesmereUI_UpdatePartyModeLustListener then EllesmereUI_UpdatePartyModeLustListener() end
             if EllesmereUI_UpdatePartyModeLevelUpListener then EllesmereUI_UpdatePartyModeLevelUpListener() end
+            if EllesmereUI_UpdatePartyModeWaypointListener then EllesmereUI_UpdatePartyModeWaypointListener() end
             -- Clear any override bindings
             if EllesmereUIPartyModeBindBtn then
                 ClearOverrideBindings(EllesmereUIPartyModeBindBtn)

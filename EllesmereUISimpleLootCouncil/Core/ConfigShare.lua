@@ -1,22 +1,48 @@
-if EUI_CLIENT_BLOCKED then return end if select(2, ...).slcInert then return end 
+if EUI_CLIENT_BLOCKED then return end if ... == "SimpleLootCouncil" and SimpleLootCouncil and SimpleLootCouncil.EDITION == "eui" then return end if (select(2, ...)).slcInert then return end
+
 
 
 SimpleLootCouncil = SimpleLootCouncil or {}
 local addon = SimpleLootCouncil
+local T = addon.Locale.Text
+local Ambiguate = addon.Ambiguate
 
 local ConfigShare = {}
 addon.ConfigShare = ConfigShare
 
 local OPCODE = "config_offer"
-local MAX_RESPONSES = 7
 local MAX_COUNCIL = 40
-local MAX_TEXT = 100
 
 
 local pending
 
 
+local function IsAssistant(who)
+    if not IsInRaid() then return false end
+    local name = addon.Player:Get(who).fullName
+    if not name then return false end
+    local unit = addon.Player:IsSelf(name) and "player" or addon.Roster:UnitForName(name)
+    if not unit then return false end
+    local result = UnitIsGroupAssistant(unit)
+    return not addon.IsSecret(result) and result == true
+end
+
+
+
+function ConfigShare.MayOffer(who)
+    if addon.IsMasterLooter(who) or IsAssistant(who) then return true end
+    local name = addon.Player:Get(who).fullName
+    return name ~= nil and addon.Council:GetActive()[name] == true
+end
+
 function ConfigShare:MaySend()
+    if addon.PlayerIsMasterLooter() then return true end
+    return ConfigShare.MayOffer(addon.Player:GetFullName("player"))
+end
+
+
+
+function ConfigShare:MayBroadcast()
     if addon.PlayerIsMasterLooter() then return true end
     return addon.IsMasterLooter(addon.Player:GetFullName("player"))
 end
@@ -61,8 +87,9 @@ local function ResponsesPart()
     local out = {}
     for index, entry in ipairs(addon.db.responses or {}) do
         out[index] = {
-            id = entry.id, t = entry.text, w = entry.whisper,
+            id = entry.id, t = entry.text,
             r = entry.r, g = entry.g, b = entry.b,
+            a = entry.autoroll and true or nil,
         }
     end
     return out
@@ -124,18 +151,9 @@ end
 
 
 
-local function Text(value)
-    if type(value) ~= "string" then return nil end
-    value = value:trim()
-    if value == "" or #value > MAX_TEXT then return nil end
-    return value
-end
 
-local function Channel(value)
-    value = tonumber(value)
-    if not value or value ~= value then return nil end
-    return math.max(0, math.min(1, value))
-end
+local function Text(value) return addon.Config.CleanText(value) end
+local function Channel(value) return addon.Config.CleanChannel(value) end
 
 local function ParseCouncil(part)
     if type(part) ~= "table" or type(part.m) ~= "table" then return nil end
@@ -164,13 +182,13 @@ local function ParseResponses(part)
     if type(part) ~= "table" then return nil end
     local out = {}
     for _, entry in ipairs(part) do
-        if #out >= MAX_RESPONSES then break end
+        if #out >= addon.Config.MAX_RESPONSES then break end
         local text = type(entry) == "table" and Text(entry.t)
         local r, g, b = text and Channel(entry.r), text and Channel(entry.g), text and Channel(entry.b)
         if text and r and g and b then
             out[#out + 1] = {
-                id = Text(entry.id), text = text, whisper = Text(entry.w),
-                r = r, g = g, b = b,
+                id = Text(entry.id), text = text,
+                r = r, g = g, b = b, autoroll = entry.a == true or nil,
             }
         end
     end
@@ -194,8 +212,12 @@ function ConfigShare.Parse(args, sender)
 
 
     local record = addon.Player:Get(sender)
-    local inGroup = IsInGroup() and record.fullName and addon.GetCandidates()[record.fullName]
-    if inGroup and not addon.IsMasterLooter(sender) then return nil, "not_loot_master" end
+    if IsInGroup() then
+        local member = record.fullName and addon.GetCandidates()[record.fullName]
+            or addon.Roster and addon.Roster.IsMember and addon.Roster:IsMember(sender)
+        if not member then return nil, "outside_group" end
+        if not ConfigShare.MayOffer(sender) then return nil, "sender_not_allowed" end
+    end
 
     local council = args.c ~= nil and ParseCouncil(args.c) or nil
     local responses = args.rs ~= nil and ParseResponses(args.rs) or nil
@@ -222,8 +244,22 @@ local function OnOffer(args, sender)
         addon.Log:D("ConfigShare", "offer from", tostring(sender), "ignored -", why)
         return
     end
+    local current = pending
+    if current and not addon.Player:IsSame(current.from, offer.from) then
+        addon.Log:I("ConfigShare", "offer from", offer.from, "refused - the offer from",
+            current.from, "is still open")
+        current.refused = current.refused or {}
+        if not current.refused[offer.from] then
+            current.refused[offer.from] = true
+            addon.Chat.Print(addon.Locale.Format(
+                T["%s also sent you their config. Accept or decline the open offer from %s first, then ask them to send it again."],
+                Ambiguate(offer.from, "none"), Ambiguate(current.from, "none")))
+        end
+        return
+    end
     addon.Log:I("ConfigShare", "offer from", offer.from, "council",
-        tostring(offer.council ~= nil), "responses", tostring(offer.responses ~= nil))
+        tostring(offer.council ~= nil), "responses", tostring(offer.responses ~= nil),
+        "run", tostring(addon.Session:IsRunning()), "settled", tostring(addon.Session:Settled()))
     SetPending(offer)
 end
 
@@ -232,7 +268,8 @@ end
 function ConfigShare:AcceptBlocker(offer)
     offer = offer or pending
     if offer and offer.responses and addon.Session:IsRunning() then
-        return "run"
+
+        return addon.Session:Settled() and "settled" or "run"
     end
     return nil
 end
@@ -244,8 +281,11 @@ local function ApplyCouncil(part)
     end
     local list, seen = {}, {}
     for _, member in ipairs(part.members) do
-        local record = addon.Player:Get(member.guid or member.name)
-        if not record.guid then record = addon.Player:Get(member.name) end
+
+        local record = member.guid and addon.Player:Get(member.guid)
+        if not (record and record.guid and addon.Player:IsSame(record.fullName, member.name)) then
+            record = addon.Player:Get(member.name)
+        end
         local identity = record.guid or member.name
         local key = addon.Player:NameKey(record.fullName or member.name) or identity
         if not seen[key] then
@@ -274,8 +314,8 @@ local function ApplyResponses(list)
     for index, entry in ipairs(list) do
         out[index] = {
             id = entry.id or ("CUSTOM" .. index), text = entry.text,
-            whisper = entry.whisper, r = entry.r, g = entry.g, b = entry.b,
-            sort = index,
+            r = entry.r, g = entry.g, b = entry.b,
+            sort = index, autoroll = entry.autoroll,
         }
     end
     addon.db.responses = out
@@ -298,7 +338,7 @@ function ConfigShare:Accept()
     SetPending(nil)
     addon.Callbacks:Fire("CouncilChanged")
 
-    if ConfigShare:MaySend() then addon.Council:RequestBroadcast() end
+    if ConfigShare:MayBroadcast() then addon.Council:RequestBroadcast() end
     if addon.UI and addon.UI.Options and addon.UI.Options.Refresh then
         addon.UI.Options:Refresh()
     end

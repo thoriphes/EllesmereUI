@@ -11,6 +11,10 @@ local I = ns._internals
 -- EllesmereUIRaidFrames.lua or an earlier Raid Frames file failed to load.
 if not I or I.broken then return end
 I.broken = true
+-- The options page pool's table (EllesmereUI_PixelPerfect.lua makes it; the
+-- options addon fills it in place): read through this file local, never the
+-- public slot.
+local POOL = EllesmereUI._Pool
 
 local floor        = math.floor
 local max          = math.max
@@ -18,6 +22,7 @@ local min          = math.min
 local abs          = math.abs
 local pairs        = pairs
 local ipairs       = ipairs
+local UnitClass             = UnitClass
 local UnitExists            = UnitExists
 local IsInRaid              = IsInRaid
 local GetNumGroupMembers    = GetNumGroupMembers
@@ -138,6 +143,9 @@ function ns.DebuffGridPoint(s, idx0, total, opts)
     local sz     = PixelSnap((opts and opts.size) or s.debuffSize or 18)
     local spc    = PixelSnap(s.debuffSpacing or 1)
     local step   = sz + spc
+    -- Cropped Icons: the cells are shorter than wide, so a vertical step is
+    -- the icon's height (ns.RFC_IconH; the same as step while not cropped).
+    local stepV  = ns.RFC_IconH(s, sz) + spc
     local ox     = (opts and opts.ox) or s.debuffOffsetX or 0
     local oy     = (opts and opts.oy) or s.debuffOffsetY or 0
     local perRow = s.debuffPerRow or 1
@@ -202,8 +210,8 @@ function ns.DebuffGridPoint(s, idx0, total, opts)
         local rowCount = (perRow <= 1) and (total or 0) or min(perRow, max(0, (total or 0) - row * perRow))
         if rowCount > 0 then centerOff = -((rowCount - 1) * step) / 2 end
     end
-    local along  = col * step
-    local across = row * step
+    local along  = col * ((gvy ~= 0) and stepV or step)
+    local across = row * ((svy ~= 0) and stepV or step)
     local fx = ox + gvx * along + svx * across + centerOff
     local fy = oy + gvy * along + svy * across
     return corner, fx, fy
@@ -314,10 +322,26 @@ end
 -- color (nearly) equal to the border's own shows no change at all: every
 -- textured style but Pixels seeds a white border and the highlight defaults
 -- to white. Such a highlight draws gold instead (white on a gold border).
-function ns.RF_VisibleHighlight(s, r, g, b)
-    local c = s.borderColor
-    local br, bg, bb = 0, 0, 0
-    if c then br, bg, bb = c.r, c.g, c.b end
+function ns.RF_BaseBorderColor(classToken, custom, alpha)
+    if not issecretvalue(classToken) and classToken then
+        local c = EllesmereUI.GetClassColor(classToken)
+        if c then return c.r, c.g, c.b, alpha end
+    end
+    if custom then return custom.r, custom.g, custom.b, alpha end
+    return 0, 0, 0, alpha
+end
+
+function ns.RF_BorderGradientPainter(s)
+    return EllesmereUI.GetBorderGradientPainter(s.borderTexture)
+end
+
+function ns.RF_BorderGradientRGB(s)
+    local c = s.borderGradientColor or defaults.profile.borderGradientColor
+    return c.r, c.g, c.b
+end
+
+function ns.RF_VisibleHighlight(s, r, g, b, br, bg, bb)
+    if br == nil then br, bg, bb = ns.RF_BaseBorderColor(nil, s.borderColor) end
     if math.abs(r - br) + math.abs(g - bg) + math.abs(b - bb) >= 0.15 then return r, g, b end
     if math.abs(1 - br) + math.abs(0.82 - bg) + math.abs(bb) >= 0.15 then return 1, 0.82, 0 end
     return 1, 1, 1
@@ -325,8 +349,59 @@ end
 
 function ns.RF_ColorPowerDivider(host, r, g, b, a)
     if not host or host._powerArtMode ~= "divider" then return end
-    host._powerArtR, host._powerArtG, host._powerArtB, host._powerArtAlpha = r, g, b, a
+    if issecretvalue(r) or issecretvalue(g) or issecretvalue(b) or issecretvalue(a) then
+        host._powerArtColorDirty = true
+    else
+        if not host._powerArtColorDirty and host._powerArtR == r and host._powerArtG == g
+            and host._powerArtB == b and host._powerArtAlpha == a then return end
+        host._powerArtColorDirty = nil
+        host._powerArtR, host._powerArtG, host._powerArtB, host._powerArtAlpha = r, g, b, a
+    end
     host._powerArtTex:SetVertexColor(r, g, b, a)
+end
+
+local function TintClassBorder(border, r, g, b, a)
+    local backdrop = EllesmereUI._bdBorderData and EllesmereUI._bdBorderData[border]
+    if backdrop and backdrop:IsShown() and not backdrop._euiBackdropGradient then
+        -- Restyles and overlays can recolor the backdrop independently.
+        local cr, cg, cb, ca = backdrop:GetBackdropBorderColor()
+        if not (issecretvalue(cr) or issecretvalue(cg) or issecretvalue(cb) or issecretvalue(ca))
+            and cr and cg and cb and ca
+            and abs(cr - r) < 0.000001 and abs(cg - g) < 0.000001
+            and abs(cb - b) < 0.000001 and abs(ca - a) < 0.000001 then return end
+    end
+    EllesmereUI.SetBorderStyleColor(border, r, g, b, a)
+end
+
+-- endTok: the cell's class token for the Gradient's End mode
+-- (borderGradientEndMode, unset = the picked end color; false: none), read only
+-- while one is set.
+function ns.RF_TintCellBorder(border, s, highlighted, r, g, b, a, endTok)
+    if s.borderGradientEnabled and not highlighted then
+        local paint = ns.RF_BorderGradientPainter(s)
+        if paint then
+            local er, eg, eb = ns.RF_BorderGradientRGB(s)
+            local em = s.borderGradientEndMode
+            if em then er, eg, eb = EllesmereUI.GradientEndColor(em, endTok or false, false, er, eg, eb) end
+            local direction = s.borderGradientDir == "VERTICAL" and "VERTICAL" or "HORIZONTAL"
+            if paint(border, r, g, b, er, eg, eb, a, direction) then return end
+        end
+    end
+    if s.borderClassColored then
+        TintClassBorder(border, r, g, b, a)
+    else
+        EllesmereUI.SetBorderStyleColor(border, r, g, b, a)
+    end
+end
+
+function ns.RF_TintMatchedPowerBorder(host, r, g, b, a)
+    if not host then return end
+    if host._powerArtMode == "divider" then
+        ns.RF_ColorPowerDivider(host, r, g, b, a)
+    elseif host._powerArtMode == "border" then
+        host._powerArtR, host._powerArtG, host._powerArtB, host._powerArtAlpha = r, g, b, a
+        TintClassBorder(host, r, g, b, a)
+    end
 end
 
 function ns.RF_ClearPowerBorderArt(host)
@@ -402,12 +477,16 @@ function ns.RF_ApplyPowerBorderArt(host, s, force, preview, nameBar)
     local c = s.borderColor
     host._powerArtR, host._powerArtG, host._powerArtB = c and c.r or 0, c and c.g or 0, c and c.b or 0
     host._powerArtAlpha = s.borderAlpha or 1
+    host._powerArtColorDirty = nil
     host._powerArtOffset, host._powerArtOffsetY = s.borderTextureOffset, s.borderTextureOffsetY
     host._powerArtShiftX, host._powerArtShiftY = s.borderTextureShiftX, s.borderTextureShiftY
     if mode == "divider" then
         local t = host._powerArtTex
         if not t then
-            local seam = CreateFrame("Frame", nil, host)
+            -- On the Buff / Debuff Manager preview (a frame of the options page
+            -- pool, EllesmereUI_FramePool.lua) the seam is pooled with its host
+            -- and handed out again by the next build; elsewhere a plain new frame.
+            local seam = POOL.CreateFrame("Frame", nil, host)
             seam:SetAllPoints(host)
             host._powerArtSeam = seam
             t = seam:CreateTexture(nil, "ARTWORK")
@@ -436,12 +515,73 @@ function ns.RF_ApplyTopNameDivider(tnb, s, preview)
         return
     end
     if not host then
-        host = CreateFrame("Frame", nil, tnb:GetParent())
+        -- Pooled with the options preview's replica, as the seam above.
+        host = POOL.CreateFrame("Frame", nil, tnb:GetParent())
         host:SetAllPoints(tnb)
         tnb._divider = host
     end
     ns.RF_ApplyPowerBorderArt(host, s, true, preview, true)
 end
+
+local function ShowUnitTooltip(button)
+    -- Aura icons enable mouse and propagate motion up to this button, so entering an icon fires
+    -- its OnEnter (aura tooltip) then bubbles here, clobbering it with the unit tooltip. Bail
+    -- when the cursor is over one of our aura icons (stashed _tipIID).
+    local foci = GetMouseFoci()
+    if foci then
+        for _, mf in ipairs(foci) do
+            if mf ~= button and mf._tipIID ~= nil then return end
+        end
+    end
+    -- Unit-tooltip gating: see ns.RaidFrameTooltipAllowed. It reads through the party-aware
+    -- proxy, NOT raw db.profile -- else party_<key> overrides from a custom party
+    -- "Range & Tooltip" section are never seen.
+    if not ns.RaidFrameTooltipAllowed(button) then return end
+    local u = button:GetAttribute("unit")
+    if u and UnitExists(u) then
+        GameTooltip_SetDefaultAnchor(GameTooltip, button)
+        -- Populate with a freshly-built clean literal token (GUID-matched) rather than the
+        -- secure unit attribute: a literal "raidN"/"partyN"/"player" string lacks the
+        -- secure-frame origin that makes GameTooltip:GetUnit() return a secret, so external
+        -- tooltip addons can resolve the unit. Falls back to the attribute if no clean token.
+        local tip, g = u, UnitGUID(u)
+        if g and not (issecretvalue and issecretvalue(g)) then
+            if UnitGUID("player") == g then
+                tip = "player"
+            elseif IsInRaid() then
+                for i = 1, GetNumGroupMembers() do
+                    local tk = "raid" .. i
+                    local tg = UnitGUID(tk)
+                    if tg and not (issecretvalue and issecretvalue(tg)) and tg == g then tip = tk; break end
+                end
+            else
+                for i = 1, GetNumSubgroupMembers() do
+                    local tk = "party" .. i
+                    local tg = UnitGUID(tk)
+                    if tg and not (issecretvalue and issecretvalue(tg)) and tg == g then tip = tk; break end
+                end
+            end
+        end
+        GameTooltip:SetUnit(tip)
+        GameTooltip:Show()
+    end
+end
+
+-- Unit tooltip and hover border for a raid/party button; the detached
+-- portrait's click button replays them (EUI_RaidFrames_Portrait.lua).
+local function ButtonOnEnter(self)
+    local fd = GetFFD(self)
+    fd._hovered = true
+    if fd.ApplyBorderColor then fd.ApplyBorderColor() end
+    ShowUnitTooltip(self)
+end
+local function ButtonOnLeave(self)
+    local fd = GetFFD(self)
+    fd._hovered = false
+    if fd.ApplyBorderColor then fd.ApplyBorderColor() end
+    GameTooltip:Hide()
+end
+ns.RF_ButtonOnEnter, ns.RF_ButtonOnLeave = ButtonOnEnter, ButtonOnLeave
 
 -------------------------------------------------------------------------------
 --  Style a single button (called once per button at creation time)
@@ -600,85 +740,19 @@ local function StyleButton(button)
         ns.RF_KitBuild(button, d, health, d.power, bdrFrame)
     end
 
-    -- Text carrier: name + health text in the text band (ns.LVL_TEXT) -- above every border incl. the raise, below the aura band.
+    -- Text carrier: the texts in the text band (ns.LVL_TEXT) -- above every border incl.
+    -- the raise, below the aura band. Their FontStrings are built on it on first need
+    -- (ns.RF_TextLayout, run by AnchorTexts below and by the paints when the settings changed).
     local textCarrier = CreateFrame("Frame", nil, button)
     textCarrier:SetAllPoints(health)
     textCarrier:SetFrameLevel(button:GetFrameLevel() + ns.LVL_TEXT)
-    -- Kept for Power Text, whose FontString is built on it only when a mode first needs it.
     d.textCarrier = textCarrier
-
-    -- Name text
-    local nameFS = textCarrier:CreateFontString(nil, "OVERLAY")
-    ApplyFont(nameFS, s.nameSize or 10)
-    nameFS:SetJustifyH("CENTER")
-    nameFS:SetWordWrap(false)
-    d.nameText = nameFS
-
-    -- Health deficit text
-    local healthFS = textCarrier:CreateFontString(nil, "OVERLAY")
-    ApplyFont(healthFS, s.healthTextSize or 9)
-    healthFS:SetTextColor(1, 1, 1, 0.9)
-    d.healthText = healthFS
-
-    local function AnchorHealthText()
-        local s = LiveS()   -- party/extra-aware (see LiveS note above)
-        local health = ns.RF_BarHost(health, s)   -- Uniform Icon Anchoring host swap / kit bar
-        healthFS:ClearAllPoints()
-        local pos = s.healthTextPosition or "center"
-        local ox = s.healthTextOffsetX or 0
-        local oy = s.healthTextOffsetY or 0
-        healthFS:SetWidth(d.kitG and d.kitG.health.w or (s.frameWidth or 72) * 0.75)
-        healthFS:SetHeight(0)
-        if pos == "topleft" then
-            healthFS:SetPoint("TOPLEFT", health, "TOPLEFT", 2 + ox, -2 + oy)
-            healthFS:SetJustifyH("LEFT"); healthFS:SetJustifyV("TOP")
-        elseif pos == "top" then
-            healthFS:SetPoint("TOP", health, "TOP", ox, -2 + oy)
-            healthFS:SetJustifyH("CENTER"); healthFS:SetJustifyV("TOP")
-        elseif pos == "topright" then
-            healthFS:SetPoint("TOPRIGHT", health, "TOPRIGHT", -2 + ox, -2 + oy)
-            healthFS:SetJustifyH("RIGHT"); healthFS:SetJustifyV("TOP")
-        elseif pos == "left" then
-            healthFS:SetPoint("LEFT", health, "LEFT", 2 + ox, oy)
-            healthFS:SetJustifyH("LEFT"); healthFS:SetJustifyV("MIDDLE")
-        elseif pos == "right" then
-            healthFS:SetPoint("RIGHT", health, "RIGHT", -2 + ox, oy)
-            healthFS:SetJustifyH("RIGHT"); healthFS:SetJustifyV("MIDDLE")
-        elseif pos == "bottomleft" then
-            healthFS:SetPoint("BOTTOMLEFT", health, "BOTTOMLEFT", 2 + ox, 2 + oy)
-            healthFS:SetJustifyH("LEFT"); healthFS:SetJustifyV("BOTTOM")
-        elseif pos == "bottom" then
-            healthFS:SetPoint("BOTTOM", health, "BOTTOM", ox, 2 + oy)
-            healthFS:SetJustifyH("CENTER"); healthFS:SetJustifyV("BOTTOM")
-        elseif pos == "bottomright" then
-            healthFS:SetPoint("BOTTOMRIGHT", health, "BOTTOMRIGHT", -2 + ox, 2 + oy)
-            healthFS:SetJustifyH("RIGHT"); healthFS:SetJustifyV("BOTTOM")
-        else -- "center"
-            healthFS:SetPoint("CENTER", health, "CENTER", ox, oy)
-            healthFS:SetJustifyH("CENTER"); healthFS:SetJustifyV("MIDDLE")
-        end
-        local txt = healthFS:GetText()
-        healthFS:SetText("")
-        healthFS:SetText(txt or "")
-    end
-    AnchorHealthText()
-    d.AnchorHealthText = AnchorHealthText
-
-    -- Heal absorb text (1:1 with health text; independent position/size/color).
-    local healAbsorbFS = textCarrier:CreateFontString(nil, "OVERLAY")
-    ApplyFont(healAbsorbFS, s.healAbsorbTextSize or 9)
-    healAbsorbFS:SetWordWrap(false)
-    d.healAbsorbText = healAbsorbFS
-    local function AnchorHealAbsorbText()
-        local s = LiveS()   -- party/extra-aware (see LiveS note above)
-        local health = ns.RF_BarHost(health, s)   -- Uniform Icon Anchoring host swap / kit bar
-        ns.AnchorRFText(healAbsorbFS, health, s.healAbsorbTextPosition or "center",
-            s.healAbsorbTextOffsetX or 0, s.healAbsorbTextOffsetY or 0,
-            d.kitG and d.kitG.health.w or (s.frameWidth or 72) * 0.75)
-    end
-    AnchorHealAbsorbText()
-    d.AnchorHealAbsorbText = AnchorHealAbsorbText
-
+    -- The second carrier for texts whose Show Above Icons differs from the name's: built
+    -- here with the first (never in a later layout pass), levelled by ns.RF_TextLayout.
+    local textCarrierAlt = CreateFrame("Frame", nil, button)
+    textCarrierAlt:SetAllPoints(health)
+    textCarrierAlt:SetFrameLevel(button:GetFrameLevel() + ns.LVL_TEXT)
+    d._txAlt = textCarrierAlt
     -- Status text (DEAD / OFFLINE / AFK -- always shown, own position/size/color).
     -- Party Frames kit: in the text band, so the Classic art (drawn over the
     -- bars) never covers it; it still anchors to the kit health bar.
@@ -741,6 +815,12 @@ local function StyleButton(button)
         -- Party Frames kit: the stock spot plus the user's offsets.
         if d.kitG then
             ns.RF_KitSpot(d.kitG.role, roleIcon, button, s.roleIconOffsetX, s.roleIconOffsetY)
+            return
+        end
+        -- Attach Role Icons: the name bar's rect is the same with or without a power bar
+        if s.roleIconOnNameBar and s.topNameBarEnabled and d.topNameBar then
+            local pos = (s.roleNameBarPosition or "left"):upper()
+            roleIcon:SetPoint(pos, d.topNameBar, pos, s.roleNameBarOffsetX or 0, s.roleNameBarOffsetY or 0)
             return
         end
         -- The position key uppercases directly to a valid anchor point, so all
@@ -811,7 +891,7 @@ local function StyleButton(button)
     AnchorRaidMarker()
     d.AnchorRaidMarker = AnchorRaidMarker
 
-    -- Ready check icon (shared with incoming-summon / incoming-rez; above name text)
+    -- Ready check icon (shared with incoming-summon / incoming-rez / other phase / other party; above name text)
     local readyCheck = markerCarrier:CreateTexture(nil, "OVERLAY")
     readyCheck:SetSize(PixelSnap(s.readyCheckSize or 20), PixelSnap(s.readyCheckSize or 20))
     readyCheck:Hide()
@@ -852,6 +932,57 @@ local function StyleButton(button)
     AnchorReadyCheck()
     d.AnchorReadyCheck = AnchorReadyCheck
 
+    -- The In Other Phase / In Other Party reason tooltip: the icon takes mouse scripts only
+    -- while either option is on, passing motion and clicks through to the unit button. The
+    -- mouse calls are refused in combat, so the change is checked first (nothing runs
+    -- while the state already matches), and one wanted in combat waits for combat end
+    -- (PLAYER_REGEN_ENABLED in EUI_RaidFrames_Events.lua walks the buttons). The handlers
+    -- are built once, on the first enable.
+    local rcEnter, rcLeave
+    local function ToggleReadyCheckMouseHandlers()
+        local s = LiveS()
+        local enable = (s.showInOtherPhase or s.showInOtherParty) and true or false
+        if (readyCheck.mouseHandlersEnabled == true) == enable then return end
+        if InCombatLockdown() then
+            ns._rcMouseHandlersDirtyInCombat = true
+            return
+        end
+        if not enable then
+            readyCheck:SetPropagateMouseMotion(false)
+            readyCheck:SetPropagateMouseClicks(false)
+            readyCheck:SetScript("OnEnter", nil)
+            readyCheck:SetScript("OnLeave", nil)
+            readyCheck:EnableMouse(false)
+            readyCheck.mouseHandlersEnabled = false
+            return
+        end
+        if not rcEnter then
+            rcEnter = function(self)
+                if ns.RaidFrameTooltipAllowed(button) and self.tooltip then
+                    local tooltip = GetAppropriateTooltip()
+                    tooltip:SetOwner(self, "ANCHOR_RIGHT")
+                    tooltip:SetText(self.tooltip, nil, nil, nil, nil, true)
+                    tooltip:Show()
+                end
+            end
+            rcLeave = function(self)
+                if ns.RaidFrameTooltipAllowed(button) and self.tooltip then
+                    GetAppropriateTooltip():Hide()
+                    if button:IsMouseOver() then ShowUnitTooltip(button) end
+                end
+            end
+        end
+        readyCheck.mouseHandlersEnabled = true
+        readyCheck:SetScript("OnEnter", rcEnter)
+        readyCheck:SetScript("OnLeave", rcLeave)
+        -- Motion back on explicitly: the off branch's EnableMouse(false) outlives the scripts.
+        readyCheck:EnableMouseMotion(true)
+        readyCheck:SetPropagateMouseMotion(true)
+        readyCheck:SetPropagateMouseClicks(true)
+    end
+    ToggleReadyCheckMouseHandlers()
+    d.ToggleReadyCheckMouseHandlers = ToggleReadyCheckMouseHandlers
+
     -- Combat icon (marker carrier, above the border): members currently affecting combat; 9-position anchor mirrors the role icon.
     local combatIcon = markerCarrier:CreateTexture(nil, "OVERLAY", nil, 1)
     local ciSz = PixelSnap(s.combatIndicatorSize or 16)
@@ -869,79 +1000,19 @@ local function StyleButton(button)
     AnchorCombatIcon()
     d.AnchorCombatIcon = AnchorCombatIcon
 
-    -- Anchor name text: width-constrained region, position via a single anchor; JustifyH/V aligns within it.
-    local function AnchorNameText()
+    -- The texts: font, anchor and visibility of every shown text (Top Name Bar
+    -- hides the name, the Party Frames kit puts it on the stock spot).
+    local function AnchorTexts()
         local s = LiveS()   -- party/extra-aware (see LiveS note above)
-        local health = ns.RF_AnchorHost(health, s)   -- Uniform Icon Anchoring host swap
-        -- Text band level, re-applied on every reload; BEFORE the name-hidden early return because
-        -- health text shares this carrier. Default sits under the aura band (ns.LVL_TEXT); "Show
-        -- Above Icons" (name cog) lifts it above the band's children (+6 clears each aura unit's
-        -- +1..+5), still below the marker carrier.
+        -- Text band level, re-applied on every reload. Default sits under the aura band
+        -- (ns.LVL_TEXT); "Show Above Icons" (the name's cog) lifts it above the band's children
+        -- (+6 clears each aura unit's +1..+5), still below the marker carrier.
         textCarrier:SetFrameLevel(button:GetFrameLevel()
             + (s.nameTextAboveIcons and (ns.LVL_AURA + 6) or ns.LVL_TEXT))
-        nameFS:ClearAllPoints()
-        local pos = s.namePosition or "center"
-        -- Party Frames kit: the stock name spot and width plus the user's
-        -- offsets ("None" still hides it; the kit has no Top Name Bar).
-        local g = d.kitG
-        if g then
-            if pos == "none" then nameFS:Hide(); return end
-            nameFS:Show()
-            nameFS:SetWidth(g.name.w)
-            nameFS:SetHeight(0)
-            ns.RF_KitSpot(g.name, nameFS, button, s.nameOffsetX, s.nameOffsetY)
-            nameFS:SetJustifyH("LEFT"); nameFS:SetJustifyV(g.name.jv)
-            local txt = nameFS:GetText()
-            nameFS:SetText("")
-            nameFS:SetText(txt or "")
-            return
-        end
-        -- Top Name Bar enabled: it owns the unit name, suppress the in-frame name.
-        if pos == "none" or s.topNameBarEnabled then
-            nameFS:Hide()
-            return
-        end
-        nameFS:Show()
-        local ox = s.nameOffsetX or 0
-        local oy = s.nameOffsetY or 0
-        nameFS:SetWidth((s.frameWidth or 72) * ns.RF_NAME_WIDTH_FRACTION)
-        nameFS:SetHeight(0)
-        if pos == "topleft" then
-            nameFS:SetPoint("TOPLEFT", health, "TOPLEFT", 2 + ox, -2 + oy)
-            nameFS:SetJustifyH("LEFT"); nameFS:SetJustifyV("TOP")
-        elseif pos == "top" then
-            nameFS:SetPoint("TOP", health, "TOP", ox, -2 + oy)
-            nameFS:SetJustifyH("CENTER"); nameFS:SetJustifyV("TOP")
-        elseif pos == "topright" then
-            nameFS:SetPoint("TOPRIGHT", health, "TOPRIGHT", -2 + ox, -2 + oy)
-            nameFS:SetJustifyH("RIGHT"); nameFS:SetJustifyV("TOP")
-        elseif pos == "left" then
-            nameFS:SetPoint("LEFT", health, "LEFT", 2 + ox, oy)
-            nameFS:SetJustifyH("LEFT"); nameFS:SetJustifyV("MIDDLE")
-        elseif pos == "right" then
-            nameFS:SetPoint("RIGHT", health, "RIGHT", -2 + ox, oy)
-            nameFS:SetJustifyH("RIGHT"); nameFS:SetJustifyV("MIDDLE")
-        elseif pos == "bottomleft" then
-            nameFS:SetPoint("BOTTOMLEFT", health, "BOTTOMLEFT", 2 + ox, 2 + oy)
-            nameFS:SetJustifyH("LEFT"); nameFS:SetJustifyV("BOTTOM")
-        elseif pos == "bottom" then
-            nameFS:SetPoint("BOTTOM", health, "BOTTOM", ox, 2 + oy)
-            nameFS:SetJustifyH("CENTER"); nameFS:SetJustifyV("BOTTOM")
-        elseif pos == "bottomright" then
-            nameFS:SetPoint("BOTTOMRIGHT", health, "BOTTOMRIGHT", -2 + ox, 2 + oy)
-            nameFS:SetJustifyH("RIGHT"); nameFS:SetJustifyV("BOTTOM")
-        else -- "center"
-            nameFS:SetPoint("CENTER", health, "CENTER", ox, oy)
-            nameFS:SetJustifyH("CENTER"); nameFS:SetJustifyV("MIDDLE")
-        end
-        -- Force text re-render (WoW doesn't visually re-layout on JustifyH change alone)
-        local txt = nameFS:GetText()
-        nameFS:SetText("")
-        nameFS:SetText(txt or "")
+        ns.RF_TextLayout(d, s)
     end
-    AnchorNameText()
-    d.AnchorNameText = AnchorNameText
-
+    AnchorTexts()
+    d.AnchorTexts = AnchorTexts
     -- Raise the border above neighbors while hovered/targeted (or recolored for aggro): buttons share a frame level, so with
     -- small/negative Frame Spacing a neighbor's border would cover this frame's highlight.
     -- Highlight states bump it up, normal restores the base level. The PP container's level is
@@ -998,6 +1069,25 @@ local function StyleButton(button)
             ns.RF_StockHighlight(d, d.borderFrame, s, hover, d._isTarget and s.targetBorderEnabled ~= false)
             return
         end
+        local classToken
+        if s.borderClassColored and (s.borderSize or 1) > 0 then
+            classToken = d._clsTok
+            local unit = not classToken and button:GetAttribute("unit")
+            if not classToken and unit then
+                local _, token = UnitClass(unit)
+                if not issecretvalue(token) then
+                    classToken = token
+                    d._clsTok = token
+                end
+            end
+        end
+        local br, bg, bb, ba = ns.RF_BaseBorderColor(classToken, s.borderColor, s.borderAlpha or 1)
+        -- The Gradient's End "class" mode follows this cell's occupant too (the
+        -- mode reads false while unset; looked up only while one is set).
+        local endTok = classToken
+        if not endTok and s.borderGradientEndMode and s.borderGradientEnabled then
+            endTok = ns.RF_EndClassToken(d, button:GetAttribute("unit"))
+        end
         local r, g, b, a
         local raised, hlSize, hlPx = false, nil, nil
         if d._hovered and s.hoverBorderEnabled ~= false then
@@ -1017,22 +1107,25 @@ local function StyleButton(button)
             r, g, b, a = 1, 0, 0, 1
             raised = true
         else
-            local c = s.borderColor or { r = 0, g = 0, b = 0 }
-            r, g, b, a = c.r, c.g, c.b, s.borderAlpha or 1
+            r, g, b, a = br, bg, bb, ba
         end
         ApplyBorderLevel(raised, s)
         if (s.borderSize or 1) <= 0 then
             ns.ApplyHighlightBorder(d.borderFrame, s, hlSize, r, g, b, a, hlPx)
             return
         end
-        if hlSize then r, g, b = ns.RF_VisibleHighlight(s, r, g, b) end
+        if hlSize then r, g, b = ns.RF_VisibleHighlight(s, r, g, b, br, bg, bb) end
         d.borderFrame._hlBorderSize = nil
-        EllesmereUI.SetBorderStyleColor(d.borderFrame, r, g, b, a)
+        ns.RF_TintCellBorder(d.borderFrame, s, raised, r, g, b, a, endTok)
         if s.powerBorderMatchColor == true and d.powerBorderFrame and d.powerBorderFrame._powerArtMode == "divider" then
             ns.RF_ColorPowerDivider(d.powerBorderFrame, r, g, b, a)
+        elseif s.borderClassColored then
+            ns.RF_TintMatchedPowerBorder(d.powerBorderFrame, br, bg, bb, ba)
         end
         if s.topNameBarDividerMatchColor == true and d.topNameBar and d.topNameBar._divider then
             ns.RF_ColorPowerDivider(d.topNameBar._divider, r, g, b, a)
+        elseif s.borderClassColored and d.topNameBar then
+            ns.RF_ColorPowerDivider(d.topNameBar._divider, br, bg, bb, ba)
         end
     end
     d.ApplyBorderColor = ApplyBorderColor
@@ -1053,6 +1146,7 @@ local function StyleButton(button)
             EllesmereUI.ApplyBorderStyle(d.borderFrame, 0, 0, 0, 0, 0, "solid")
             ApplyBorderColor()
             EllesmereUI.RoundCorners(button, 0)
+            ns.RF_RoundThreat(d.threatFrame, d, s, false)
             return
         end
         -- Stock styles: the EllesmereUI border stands down for the stock edge
@@ -1063,6 +1157,7 @@ local function StyleButton(button)
             d.borderFrame._hlBorderSize = nil
             ApplyBorderColor()
             EllesmereUI.RoundCorners(button, 0)
+            ns.RF_RoundThreat(d.threatFrame, d, s, false)
             return
         end
         if d.stockEdge then
@@ -1072,13 +1167,15 @@ local function StyleButton(button)
             ns.RF_StockSeat(d)
             ApplyBorderColor()
             EllesmereUI.RoundCorners(button, 0)
+            ns.RF_RoundThreat(d.threatFrame, d, s, false)
             return
         end
         d.borderFrame:SetFrameLevel(s.borderBehind and math.max(0, pl - 1) or (pl + 8))
         EllesmereUI.ApplyBorderStyle(d.borderFrame, bs, bc.r, bc.g, bc.b, s.borderAlpha or 1,
             texKey, s.borderTextureOffset, s.borderTextureOffsetY,
             s.borderTextureShiftX, s.borderTextureShiftY, "unitframes", bs, nil,
-            EllesmereUI.BorderPx(s.borderSizePx, bs, texKey))
+            EllesmereUI.BorderPx(s.borderSizePx, bs, texKey),
+            s.borderGradientEnabled and ns.RF_BorderGradientPainter(s))
         ApplyBorderColor()
         -- Rounded corners (EllesmereUI_RoundedCorners.lua; nothing at radius 0).
         -- The power border rides in the body so its edge strips round too.
@@ -1092,6 +1189,8 @@ local function StyleButton(button)
         else
             EllesmereUI.RoundCorners(button, 0)
         end
+        -- The aggro border's corners follow (ns.RF_RoundThreat).
+        ns.RF_RoundThreat(d.threatFrame, d, s, radius > 0 and EllesmereUI.RoundedStyleOK(texKey), s.threatBorderSize or 0)
     end
     if ns.RF_Stock() and not d.kit then ns.RF_StockBuild(button, d, d.power) end
     UpdateBorder()
@@ -1125,7 +1224,10 @@ local function StyleButton(button)
         if s.powerBorderMatchFrame == true or d.powerBorderFrame._powerArtKey then
             local handled, refreshed = ns.RF_ApplyPowerBorderArt(d.powerBorderFrame, s, force)
             if handled then
-                if refreshed and s.powerBorderMatchColor == true and d.powerBorderFrame._powerArtMode == "divider" then ApplyBorderColor() end
+                if refreshed and (s.borderClassColored
+                    or (s.powerBorderMatchColor == true and d.powerBorderFrame._powerArtMode == "divider")) then
+                    ApplyBorderColor()
+                end
                 return
             end
         end
@@ -1171,58 +1273,8 @@ local function StyleButton(button)
     d.UpdatePowerBorder = UpdatePowerBorder
 
     -- Tooltip handlers
-    button:HookScript("OnEnter", function(self)
-        local fd = GetFFD(self)
-        fd._hovered = true
-        if fd.ApplyBorderColor then fd.ApplyBorderColor() end
-        -- Aura icons enable mouse and propagate motion up to this button, so entering an icon fires
-        -- its OnEnter (aura tooltip) then bubbles here, clobbering it with the unit tooltip. Bail
-        -- when the cursor is over one of our aura icons (stashed _tipIID).
-        local foci = GetMouseFoci()
-        if foci then
-            for _, mf in ipairs(foci) do
-                if mf ~= self and mf._tipIID ~= nil then return end
-            end
-        end
-        -- Unit-tooltip gating: see ns.RaidFrameTooltipAllowed. It reads through the party-aware
-        -- proxy, NOT raw db.profile -- else party_<key> overrides from a custom party
-        -- "Range & Tooltip" section are never seen.
-        if not ns.RaidFrameTooltipAllowed(self) then return end
-        local u = self:GetAttribute("unit")
-        if u and UnitExists(u) then
-            GameTooltip_SetDefaultAnchor(GameTooltip, self)
-            -- Populate with a freshly-built clean literal token (GUID-matched) rather than the
-            -- secure unit attribute: a literal "raidN"/"partyN"/"player" string lacks the
-            -- secure-frame origin that makes GameTooltip:GetUnit() return a secret, so external
-            -- tooltip addons can resolve the unit. Falls back to the attribute if no clean token.
-            local tip, g = u, UnitGUID(u)
-            if g and not (issecretvalue and issecretvalue(g)) then
-                if UnitGUID("player") == g then
-                    tip = "player"
-                elseif IsInRaid() then
-                    for i = 1, GetNumGroupMembers() do
-                        local tk = "raid" .. i
-                        local tg = UnitGUID(tk)
-                        if tg and not (issecretvalue and issecretvalue(tg)) and tg == g then tip = tk; break end
-                    end
-                else
-                    for i = 1, GetNumSubgroupMembers() do
-                        local tk = "party" .. i
-                        local tg = UnitGUID(tk)
-                        if tg and not (issecretvalue and issecretvalue(tg)) and tg == g then tip = tk; break end
-                    end
-                end
-            end
-            GameTooltip:SetUnit(tip)
-            GameTooltip:Show()
-        end
-    end)
-    button:HookScript("OnLeave", function(self)
-        local fd = GetFFD(self)
-        fd._hovered = false
-        if fd.ApplyBorderColor then fd.ApplyBorderColor() end
-        GameTooltip:Hide()
-    end)
+    button:HookScript("OnEnter", ButtonOnEnter)
+    button:HookScript("OnLeave", ButtonOnLeave)
 
     -- Private auras: re-anchor whenever the secure header reassigns this button's unit. The engine
     -- drops private-aura anchors on unit reassignment (join/leave, sort, zone-in) even when the
@@ -1326,9 +1378,8 @@ ns._StyleButtonSecure = function(button)
 
     -- Secure click: left=target, right=menu
     button:RegisterForClicks("AnyUp")
-    button:SetAttribute("type1", "target")
-    -- Wildcard fallback so left-click target survives if the click-cast engine later clears type1.
-    button:SetAttribute("*type1", "target")
+    -- Left-click target, a held modifier included (the wildcard survives a click-cast type1 clear).
+    EllesmereUI.SetLeftClickTarget(button)
     -- The engine gates SecureUnitButton's togglemenu; route right-click through a SecureActionButton
     -- proxy so the menu (and protected items like Set Focus) works without taint (*type2 = "click").
     if EllesmereUI.AttachSecureUnitMenu then

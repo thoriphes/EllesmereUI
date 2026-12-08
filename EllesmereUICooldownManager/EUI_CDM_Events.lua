@@ -11,7 +11,7 @@ local I = ns._internals
 if not I or I.broken then return end
 I.broken = true
 
-local ECME, _bonusScanSeen, _cdmViewerNames = I.ECME, I._bonusScanSeen, I._cdmViewerNames
+local ECME, _cdmViewerNames = I.ECME, I._cdmViewerNames
 local _ecmeFC, _maxChargeCount = I._ecmeFC, I._maxChargeCount
 local _multiChargeSpells, CheckSpecChange = I._multiChargeSpells, I.CheckSpecChange
 local OnProcGlowEvent = I.OnProcGlowEvent
@@ -22,7 +22,20 @@ local _CDMApplyVisibility, RequestUpdate = I._CDMApplyVisibility, I.RequestUpdat
 local SetInCombat = I.SetInCombat
 local OpenBlizzardCDMTab = I.OpenBlizzardCDMTab
 
-local _keybindDebounceTimer = nil   -- cancellable timer for debounced keybind updates
+-- Debounced keybind refresh: one prebuilt callback fires 0.5s after the LAST
+-- triggering event (each event only pushes the deadline), so a slot-event storm
+-- (mouseover macros re-fire ACTIONBAR_SLOT_CHANGED on every hover change)
+-- allocates nothing per event.
+local _keybindDue, _keybindArmed = 0, false
+local function KeybindDebounceFire()
+    local wait = _keybindDue - GetTime()
+    if wait > 0.01 then
+        C_Timer.After(wait, KeybindDebounceFire)
+        return
+    end
+    _keybindArmed = false
+    UpdateCDMKeybinds()
+end
 
 -------------------------------------------------------------------------------
 --  Event-Driven Runtime Maintenance
@@ -173,6 +186,8 @@ local function ScheduleTalentRebuild()
 end
 
 local _rosterRebuildPending = false
+local _equipRebuildPending = false
+
 local function ScheduleRosterRebuild()
     -- Roster changes (promote, join, leave) don't change spells or bar
     -- routing. Only party frame anchoring needs a refresh. A full
@@ -222,33 +237,22 @@ eventFrame:SetScript("OnEvent", function(_, event, unit, updateInfo, arg3)
     if event == "UPDATE_BINDINGS" or event == "ACTIONBAR_SLOT_CHANGED"
        or event == "ACTIONBAR_PAGE_CHANGED" or event == "UPDATE_BONUS_ACTIONBAR"
        or event == "UPDATE_OVERRIDE_ACTIONBAR" or event == "UPDATE_VEHICLE_ACTIONBAR" then
-        -- A page/bonus/override/vehicle swap only changes which page is
-        -- active, not the contents of the slots the stable scan reads -- so it
-        -- cannot change the cache. Drop it, and with it the rebuild storm a
-        -- stealthing rogue or shapeshifting druid used to cause. Only
+        -- A page/bonus/override/vehicle swap changes which page the main bar
+        -- shows, and both scans rank that page first (Keep Keys on Bar Swap
+        -- keeps the other pages' keys behind it), so a swap rebuilds the keys
+        -- on the next frame (ns.CDMKeybindPageSwap), coalesced to one per
+        -- frame, never after the slot-storm debounce below. Only
         -- UPDATE_BINDINGS and ACTIONBAR_SLOT_CHANGED are real edits.
-        --
-        -- Exception, as insurance: let the first sighting of each bonus bar
-        -- through, in case that form's slots (73-132) are only populated when
-        -- the player first shifts into it rather than at login.
-        if event ~= "UPDATE_BINDINGS" and event ~= "ACTIONBAR_SLOT_CHANGED"
-           and ns.CDMStableKeybindsEnabled and ns.CDMStableKeybindsEnabled() then
-            local firstSighting = false
-            if event == "UPDATE_BONUS_ACTIONBAR" then
-                local offset = GetBonusBarOffset and GetBonusBarOffset() or 0
-                if offset > 0 and not _bonusScanSeen[offset] then
-                    _bonusScanSeen[offset] = true
-                    firstSighting = true
-                end
-            end
-            if not firstSighting then return end
+        if event ~= "UPDATE_BINDINGS" and event ~= "ACTIONBAR_SLOT_CHANGED" then
+            ns.CDMKeybindPageSwap()
+            return
         end
-        -- Debounce: one-button rotation addons fire ACTIONBAR_SLOT_CHANGED on every GCD. Cancel the previous timer so rapid-fire events coalesce into a single update 0.5s after the last event.
-        if _keybindDebounceTimer then _keybindDebounceTimer:Cancel() end
-        _keybindDebounceTimer = C_Timer.NewTimer(0.5, function()
-            _keybindDebounceTimer = nil
-            UpdateCDMKeybinds()
-        end)
+        -- Debounce: one-button rotation addons fire ACTIONBAR_SLOT_CHANGED on every GCD. Rapid-fire events coalesce into a single update 0.5s after the last event.
+        _keybindDue = GetTime() + 0.5
+        if not _keybindArmed then
+            _keybindArmed = true
+            C_Timer.After(0.5, KeybindDebounceFire)
+        end
         return
     end
     if event == "COOLDOWN_VIEWER_DATA_LOADED" or event == "COOLDOWN_VIEWER_TABLE_HOTFIXED" then
@@ -308,9 +312,18 @@ eventFrame:SetScript("OnEvent", function(_, event, unit, updateInfo, arg3)
         return
     end
     if event == "PLAYER_EQUIPMENT_CHANGED" then
-        if InCombatLockdown() then return end
-        BuildAllCDMBars()
-        if ns.QueueReanchor then ns.QueueReanchor() end
+        -- One rebuild per gear swap: an equipment set fires this once per slot, and
+        -- each rebuild is ~3.5 ms. Combat swaps need none (the trinket hook updates).
+        if InCombatLockdown() or _equipRebuildPending then return end
+        _equipRebuildPending = true
+        C_Timer.After(0, function()
+            -- Combat began before the flush (/equipset + opener): stay pending,
+            -- PLAYER_REGEN_ENABLED rebuilds.
+            if InCombatLockdown() then return end
+            _equipRebuildPending = false
+            BuildAllCDMBars()
+            if ns.QueueReanchor then ns.QueueReanchor() end
+        end)
         return
     end
     if event == "PLAYER_TARGET_CHANGED" or event == "PLAYER_UPDATE_RESTING"
@@ -378,6 +391,11 @@ eventFrame:SetScript("OnEvent", function(_, event, unit, updateInfo, arg3)
         -- Flush deferred roster reanchor that was blocked during combat
         if event == "PLAYER_REGEN_ENABLED" and _rosterRebuildPending then
             _rosterRebuildPending = false
+            if ns.QueueReanchor then ns.QueueReanchor() end
+        end
+        if event == "PLAYER_REGEN_ENABLED" and _equipRebuildPending then
+            _equipRebuildPending = false
+            BuildAllCDMBars()
             if ns.QueueReanchor then ns.QueueReanchor() end
         end
         return
@@ -457,18 +475,13 @@ SlashCmdList.ECME = function(msg)
 end
 
 -- /cd toggles Blizzard's Cooldown Manager settings: out of combat, a frame
--- later (off the chat line, as the parent's commands run). WoW Forever's
--- Gamepad interface style blocks opening a Blizzard panel from addon code.
--- The /cd alias itself is set in ECME:OnInitialize, and only while Quality of
--- Life's "Type /cd to open Blizzard CDM" is on.
+-- later (off the chat line, as the parent's commands run). The /cd alias
+-- itself is set in ECME:OnInitialize, and only while Quality of Life's
+-- "Type /cd to open Blizzard CDM" is on.
 SlashCmdList.EUIBLIZZCDM = function()
     C_Timer.After(0, function()
         if InCombatLockdown() then
             EllesmereUI.PrintError(EllesmereUI.L("Cannot open the Cooldown Manager during combat."))
-            return
-        end
-        if EllesmereUI.PadGamepadUI() then
-            EllesmereUI.PrintError(EllesmereUI.L("Cannot open the Cooldown Manager with the Gamepad interface style."))
             return
         end
         OpenBlizzardCDMTab()

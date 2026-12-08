@@ -3,20 +3,29 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 --  EllesmereUI_SharedHelpers.lua
 --  Frame data store, third-party skin registry, Edit Mode-safe anchoring and
 --  frame placers, Blizzard cast bar ownership and suppression, and small
---  shared helpers (Swiftmend, level colors, faction art). Loads right after
---  EllesmereUI_VisibilityRules.lua.
+--  shared helpers (Swiftmend, level colors, faction art, split-module guard
+--  tables). Loads right after EllesmereUI_VisibilityRules.lua.
 -------------------------------------------------------------------------------
 local EllesmereUI = _G.EllesmereUI
+local _, EUI_NS = ...
+EUI_NS = EUI_NS.__euiCoreNS or EUI_NS  -- standalone builds: the core's own table (EllesmereUI.lua)
 
 -------------------------------------------------------------------------------
 --  External weak-keyed lookup table for frame state (prevents tainting Blizzard
---  frames). Stored on EllesmereUI to avoid the 200-local cap in EllesmereUI.lua.
+--  frames). NewFrameData returns a fresh table and its getter; each file keeps
+--  its own, so two files never share fields on one frame. The core's pair is
+--  stored on EllesmereUI to avoid the 200-local cap in EllesmereUI.lua.
 -------------------------------------------------------------------------------
-EllesmereUI._FFD = EllesmereUI._FFD or setmetatable({}, { __mode = "k" })
-function EllesmereUI._GetFFD(frame)
-    local d = EllesmereUI._FFD[frame]
-    if not d then d = {}; EllesmereUI._FFD[frame] = d end
-    return d
+function EllesmereUI.NewFrameData()
+    local FFD = setmetatable({}, { __mode = "k" })
+    return FFD, function(frame)
+        local d = FFD[frame]
+        if not d then d = {}; FFD[frame] = d end
+        return d
+    end
+end
+if not EllesmereUI._FFD then
+    EllesmereUI._FFD, EllesmereUI._GetFFD = EllesmereUI.NewFrameData()
 end
 
 -- Stock styles, enable-time catch-up seeds: a profile already on a stock
@@ -77,16 +86,41 @@ end
 -------------------------------------------------------------------------------
 function EllesmereUI.SetElementVisibility(frame, visible)
     if not frame then return end
+    -- A frame turned protected (something secure anchored to it) cannot
+    -- toggle its mouse in combat; the alpha still applies.
+    local mouseOK = not (InCombatLockdown() and frame:IsProtected())
     if visible then
         frame:SetAlpha(EllesmereUI._GetFFD(frame).restoreAlpha or 1)
-        frame:EnableMouse(EllesmereUI._GetFFD(frame).restoreMouse or false)
+        if mouseOK then frame:EnableMouse(EllesmereUI._GetFFD(frame).restoreMouse or false) end
     else
-        if frame:GetAlpha() > 0 then
-            EllesmereUI._GetFFD(frame).restoreAlpha = frame:GetAlpha()
+        local a = frame:GetAlpha()
+        if not issecretvalue(a) and a > 0 then
+            EllesmereUI._GetFFD(frame).restoreAlpha = a
         end
         EllesmereUI._GetFFD(frame).restoreMouse = frame:IsMouseEnabled()
         frame:SetAlpha(0)
-        frame:EnableMouse(false)
+        if mouseOK then frame:EnableMouse(false) end
+    end
+end
+
+-------------------------------------------------------------------------------
+--  An Edit Mode system's own child (its Selection box, a resize button) made
+--  inert in place while a module of ours owns that frame's spot or size, so
+--  Edit Mode cannot pick it up: alpha and mouse only, never reparented (a
+--  region its owner still writes stays in its tree). inert = false turns it
+--  back on; a caller does that only for a child it turned off itself.
+--  GetAlpha can read secret on some widgets in lockdown; a secret skips the
+--  compare and re-asserts.
+-------------------------------------------------------------------------------
+function EllesmereUI.SetEditModeChildInert(f, inert)
+    if not f then return end
+    local alpha = inert and 0 or 1
+    local a = f:GetAlpha()
+    if issecretvalue(a) or a ~= alpha then f:SetAlpha(alpha) end
+    if f.SetMouseClickEnabled then
+        local on = not inert
+        if f:IsMouseClickEnabled() ~= on then f:SetMouseClickEnabled(on) end
+        if f:IsMouseMotionEnabled() ~= on then f:SetMouseMotionEnabled(on) end
     end
 end
 
@@ -415,6 +449,70 @@ do
 end
 
 -------------------------------------------------------------------------------
+--  The seat of the stock (Blizzard Style) cast bar art on our own cast bars,
+--  shared by Unit Frames and Resource Bars, live bars and options previews.
+--  Returns: the frame art's reach past the bar on the left, on the right and
+--  on top; the spell name's Y nudge in the text box; the timer's on the bar;
+--  the spark's extra height, Y nudge and width.
+--  forever: the bar wears the WoW Forever art. Its thicker rim, drawn 2px
+--  out, would cover the bar's top edge and the border of an icon set flush
+--  against the bar, so it sits flush on top and on that side (iconSide:
+--  "left" | "right" | nil for no flush icon); the name sits 2px lower to
+--  centre in the text box under that rim, the timer 1px lower to centre on
+--  the fill the rim leaves; the pip art is tall and thin, so the spark stands
+--  4px taller than the bar, 1px lower and 5px wide.
+-------------------------------------------------------------------------------
+function EllesmereUI.CastChromeGeom(forever, iconSide)
+    if not forever then return 2, 2, 2, 0, 0, 0, 0, 8 end
+    return iconSide == "left" and 0 or 2, iconSide == "right" and 0 or 2, 0, -2, -1, 4, -1, 5
+end
+
+-------------------------------------------------------------------------------
+--  Icon crop (a Cropped icon shape): the icon is (1 - 2 x Crop %) of its width
+--  tall, and only its top and bottom are cut, so the art keeps its
+--  proportions. Crop % is per side, 5..25; unset (or not a number) reads as
+--  10, the 80% tall icon every module draws without Adjust Crop. v is the
+--  stored setting as saved (nil while unset).
+--  EllesmereUI.CropPercent(v): the setting clamped, unset = 10.
+--  EllesmereUI.CropFactor(v): the icon's height as a share of its width.
+--  EllesmereUI.CropHeight(w, v): that height for width w, rounded to a whole
+--  unit (floor(w x factor + 0.5)).
+--  EllesmereUI.CropTexCoords(zoom, v): left, right, top, bottom for
+--  SetTexCoord: both axes trimmed by the zoom (nil = 0), then the vertical
+--  span scaled by the factor. At 10%: z, 1 - z, 0.1 + 0.8z, 0.9 - 0.8z.
+--  EllesmereUI.CropRow(get, set, disabled, disabledTooltip): the Adjust Crop
+--  slider as a cog row (as EllesmereUI.AuraRadiusRow); get returns the stored
+--  value (nil while unset; the row shows it clamped), set takes the slider's.
+-------------------------------------------------------------------------------
+do
+    local CROP_DEFAULT, CROP_MIN, CROP_MAX = 10, 5, 25
+    local function CropPercent(v)
+        local pct = tonumber(v) or CROP_DEFAULT
+        if pct < CROP_MIN then pct = CROP_MIN elseif pct > CROP_MAX then pct = CROP_MAX end
+        return pct
+    end
+    local function CropFactor(v)
+        return 1 - 2 * (CropPercent(v) / 100)
+    end
+    EllesmereUI.CropPercent = CropPercent
+    EllesmereUI.CropFactor = CropFactor
+    function EllesmereUI.CropHeight(w, v)
+        return math.floor(w * CropFactor(v) + 0.5)
+    end
+    function EllesmereUI.CropTexCoords(zoom, v)
+        local z = zoom or 0
+        local half = (1 - 2 * z) * CropFactor(v) / 2
+        return z, 1 - z, 0.5 - half, 0.5 + half
+    end
+    function EllesmereUI.CropRow(get, set, disabled, disabledTooltip)
+        return { type = "slider", label = "Adjust Crop", min = CROP_MIN, max = CROP_MAX, step = 1,
+            tooltip = "How much is trimmed from the icon's top and bottom, as a percentage per side. 10% is the classic cropped look.",
+            get = function() return CropPercent(get()) end, set = set,
+            disabled = disabled, disabledTooltip = disabledTooltip }
+    end
+end
+
+-------------------------------------------------------------------------------
 --  Blizzard Cast Bar Event Ownership -- standalone cast bar addons claim Blizzard's
 --  player/pet cast bars by unregistering their events. oUF's Castbar element writes the same
 --  state -- it silences those frames when it enables on the player frame and re-arms them when
@@ -691,34 +789,76 @@ function EllesmereUI.SetPlayerCastBarSuppressed(owner, suppressed)
 end
 
 -------------------------------------------------------------------------------
---  Swiftmend Brightness Fix (shared hook utility) -- Blizzard dims Swiftmend based on
---  Efflorescence state (secret value in Midnight). Child addons call this on icon textures they identify as Swiftmend; the hook prevents vertex-color dimming and desaturation.
+--  Swiftmend Brightness Fix (shared hook utility) -- Blizzard dims Swiftmend's
+--  icon via SetVertexColor. Child addons hook every icon that can show it; the
+--  hooks keep Swiftmend white and leave other spells' tints alone. Tint args are
+--  only stored and passed back, never compared (they can be secret).
 -------------------------------------------------------------------------------
 do
-    local hooked = {}
+    local state = {}            -- [tex] = { r, g, b, a, has=, whitened=, passed= }
+    local vcGuard, passTint = false, false
     local function isEnabled()
         return not EllesmereUIDB or EllesmereUIDB.brightenSwiftmend ~= false
     end
-    function EllesmereUI._HookSwiftmendIcon(tex)
-        if not tex or hooked[tex] then
-            -- Already hooked; just force bright if re-enabling
-            if tex and hooked[tex] and isEnabled() then
-                tex:SetVertexColor(1, 1, 1)
-            end
-            return
-        end
-        hooked[tex] = true
-        local vcGuard = false
-        hooksecurefunc(tex, "SetVertexColor", function(_, r, g, b)
-            if not vcGuard and isEnabled() and not (r == 1 and g == 1 and b == 1) then
-                vcGuard = true
-                tex:SetVertexColor(1, 1, 1)
-                vcGuard = false
-            end
-        end)
-        -- Force bright immediately (icon may already be dimmed before hook)
-        if isEnabled() then tex:SetVertexColor(1, 1, 1) end
+    local function showsSwiftmend(tex)
+        local t = tex:GetTexture()
+        return not issecretvalue(t) and t == EllesmereUI._SWIFTMEND_ICON
     end
+    local function paint(tex, r, g, b, a)
+        vcGuard = true
+        tex:SetVertexColor(r, g, b, a or 1)
+        vcGuard = false
+    end
+    local function restore(tex, s)
+        s.whitened = false
+        if s.has then paint(tex, s[1], s[2], s[3], s[4]) end
+    end
+    local function onVertexColor(tex, r, g, b, a)
+        if vcGuard or not isEnabled() then return end
+        local s = state[tex]
+        s[1], s[2], s[3], s[4] = r, g, b, a
+        s.has, s.whitened, s.passed = true, false, passTint
+        if not passTint and showsSwiftmend(tex) then
+            paint(tex, 1, 1, 1)
+            s.whitened = true
+        end
+    end
+    -- Blizzard tints before it swaps the texture on a page change, so decide
+    -- again once the new texture lands.
+    local function onTexture(tex)
+        if not isEnabled() then return end
+        local s = state[tex]
+        if showsSwiftmend(tex) then
+            if not s.passed then
+                paint(tex, 1, 1, 1)
+                s.whitened = true
+            end
+        elseif s.whitened then
+            restore(tex, s)
+        end
+    end
+    function EllesmereUI._HookSwiftmendIcon(tex)
+        if not tex then return end
+        if not state[tex] then
+            state[tex] = {}
+            hooksecurefunc(tex, "SetVertexColor", onVertexColor)
+            hooksecurefunc(tex, "SetTexture", onTexture)
+        end
+        onTexture(tex)
+    end
+    -- Option turned off: give whitened icons back the tint last asked for.
+    function EllesmereUI._RestoreSwiftmendIcons()
+        for tex, s in pairs(state) do
+            if s.whitened then restore(tex, s) end
+        end
+    end
+    -- Tints that should show on Swiftmend too (Out of Range coloring).
+    function EllesmereUI._SetIconTintPassSwiftmend(tex, r, g, b)
+        passTint = true
+        tex:SetVertexColor(r, g, b)
+        passTint = false
+    end
+    EllesmereUI._SwiftmendEnabled = isEnabled
     EllesmereUI._SWIFTMEND_SPELL = 18562
     EllesmereUI._SWIFTMEND_ICON  = 134914
 end
@@ -777,22 +917,128 @@ end
 --  "coords" crops a file whose art does not fill it (the Classic banner sits in the
 --  top-left 42 of 64 pixels).
 --  Unknown styles fall back to "pvp", the default.
+--  Proportions: a caller's square is a box (EllesmereUI.FitFactionArt), and the art
+--  sits centred inside it at its own width and height: an atlas's, read from the game
+--  (the PvP Emblem's Alliance art is 28 x 41, the crest 82 x 92 / 88 x 101); the file
+--  styles are square (game icons, and the Classic banner's square crop).
 -------------------------------------------------------------------------------
 EllesmereUI.FACTION_ART = {
+    crest     = { atlas = "talenttree-%s-cornerlogo", lower = true },
     pvp       = { atlas = "UI-HUD-UnitFrame-Player-PVP-%sIcon" },
-    honor     = { atlas = "honorsystem-portrait-%s", lower = true },
+    honor     = { atlas = "honorsystem-portrait-%s", lower = true, badge = true },
     poi       = { atlas = "poi-%s", lower = true },
     classic   = { file = "Interface\\TargetingFrame\\UI-PVP-%s", coords = { 0, 0.65625, 0, 0.65625 } },
     banner    = { file = "Interface\\Icons\\INV_BannerPVP_0%s", num = true },
     honoricon = { file = "Interface\\Icons\\PVPCurrency-Honor-%s" },
     friends   = { file = "Interface\\FriendsFrame\\PlusManz-%s" },
 }
-EllesmereUI.FACTION_ART_ORDER = { "pvp", "honor", "poi", "classic", "banner", "honoricon", "friends" }
+EllesmereUI.FACTION_ART_ORDER = { "crest", "pvp", "honor", "poi", "classic", "banner", "honoricon", "friends" }
 EllesmereUI.FACTION_ART_LABELS = {
-    pvp = "PvP Emblem", honor = "Honor Portrait", poi = "Map Flag", classic = "Classic Banner",
+    crest = "Faction Crest", pvp = "PvP Emblem", honor = "Honor Portrait", poi = "Map Flag", classic = "Classic Banner",
     banner = "Banner Icon", honoricon = "Honor Icon", friends = "Friends Crest",
 }
-function EllesmereUI.SetFactionArt(tex, style, faction)
+-- Honor Portrait is an empty hexagon; the unit's honor badge is drawn on top (30 on 50).
+-- Returns that badge's file id, or nil. Callers pass it to SetFactionArt and memoize it.
+local HONOR_BADGE_RATIO = 30 / 50
+local honorBadgeFiles = {}
+function EllesmereUI.FactionBadgeFor(style, unit)
+    local art = EllesmereUI.FACTION_ART[style]
+    if not (art and art.badge and unit) then return nil end
+    local level = UnitHonorLevel and UnitHonorLevel(unit)
+    if issecretvalue(level) or not level or level <= 0 then return nil end
+    local file = honorBadgeFiles[level]
+    if file == nil then
+        local info = C_PvP and C_PvP.GetHonorRewardInfo and C_PvP.GetHonorRewardInfo(level)
+        file = (info and info.badgeFileDataID) or false
+        honorBadgeFiles[level] = file
+    end
+    return file or nil
+end
+
+-- The badge sits on a frame that follows the faction texture (textures cannot be parents);
+-- the texture's Show/Hide/alpha/desaturation are mirrored onto it.
+local function GetBadgeHost(tex)
+    local host = tex._honorBadgeHost
+    if host then return host end
+    local par = tex:GetParent()
+    host = CreateFrame("Frame", nil, par)
+    host:SetAllPoints(tex)
+    host:SetFrameLevel(par:GetFrameLevel() + 1)
+    host:Hide()
+    host:SetAlpha(tex:GetAlpha())
+    local icon = host:CreateTexture(nil, "OVERLAY")
+    icon:SetPoint("CENTER")
+    icon:SetDesaturated(tex:IsDesaturated())
+    host.icon = icon
+    host:SetScript("OnSizeChanged", function(_, w)
+        local s = w * HONOR_BADGE_RATIO
+        icon:SetSize(s, s)
+    end)
+    hooksecurefunc(tex, "Hide", function() host:Hide() end)
+    hooksecurefunc(tex, "Show", function() if host.wanted then host:Show() end end)
+    hooksecurefunc(tex, "SetAlpha", function(_, a) host:SetAlpha(a) end)
+    hooksecurefunc(tex, "SetDesaturated", function(_, d) icon:SetDesaturated(d) end)
+    tex._honorBadgeHost = host
+    return host
+end
+
+local function SetBadge(tex, file)
+    local host = tex._honorBadgeHost
+    if not file then
+        if host then host.wanted = false; host:Hide() end
+        return
+    end
+    host = host or GetBadgeHost(tex)
+    host.icon:SetTexture(file)
+    local w = tex:GetWidth()
+    if w and w > 0 then
+        local s = w * HONOR_BADGE_RATIO
+        host.icon:SetSize(s, s)
+    end
+    host.wanted = true
+    if tex:IsShown() then host:Show() end
+end
+
+-- width / height of an atlas, read once per name (1 for a name the client lacks).
+local atlasAspect = {}
+local function AtlasAspect(name)
+    local a = atlasAspect[name]
+    if a == nil then
+        local info = C_Texture.GetAtlasInfo(name)
+        local w, h = info and info.width, info and info.height
+        a = (w and h and w > 0 and h > 0) and (w / h) or 1
+        atlasAspect[name] = a
+    end
+    return a
+end
+
+-- The art's size inside its box: the longer side fills it.
+local function FitArt(tex)
+    local box = tex._facBox
+    if not box then return end
+    local a = tex._facAspect or 1
+    if a >= 1 then tex:SetSize(box, box / a) else tex:SetSize(box * a, box) end
+end
+
+-- Sizes a faction texture for an sz x sz box. The caller anchors the texture by its
+-- CENTER on the box's centre (EllesmereUI.FactionBoxCenter for a box placed by a
+-- corner or an edge), so art narrower or shorter than the box stays centred in it.
+function EllesmereUI.FitFactionArt(tex, sz)
+    tex._facBox = sz
+    FitArt(tex)
+end
+
+-- The offset from a box's anchor point to its centre, for an sz x sz box anchored
+-- by `point` ("TOPLEFT", "RIGHT", "CENTER", ...).
+function EllesmereUI.FactionBoxCenter(point, sz)
+    local half = sz / 2
+    local dx = point:find("LEFT", 1, true) and half or (point:find("RIGHT", 1, true) and -half) or 0
+    local dy = point:find("TOP", 1, true) and -half or (point:find("BOTTOM", 1, true) and half) or 0
+    return dx, dy
+end
+
+function EllesmereUI.SetFactionArt(tex, style, faction, badgeFile)
+    SetBadge(tex, badgeFile)
     local art = EllesmereUI.FACTION_ART[style] or EllesmereUI.FACTION_ART.pvp
     -- The resolved atlas or file name is built once per style and faction and kept
     -- on the style's entry (art.Horde / art.Alliance).
@@ -812,9 +1058,955 @@ function EllesmereUI.SetFactionArt(tex, style, faction)
         -- unless told to reset it, so clear it first and ask for the reset too.
         tex:SetTexCoord(0, 1, 0, 1)
         tex:SetAtlas(name, false, nil, true)
+        tex._facAspect = AtlasAspect(name)
     else
         tex:SetTexture(name)
         local c = art.coords
         if c then tex:SetTexCoord(c[1], c[2], c[3], c[4]) else tex:SetTexCoord(0, 1, 0, 1) end
+        tex._facAspect = 1
+    end
+    FitArt(tex)
+end
+
+-------------------------------------------------------------------------------
+--  Secret values (12.1): the one test every module uses, and the string reader
+--  that gives back a readable, non-empty string or nil. Hot paths import both
+--  as locals; no module keeps a copy.
+-------------------------------------------------------------------------------
+local issecretvalue = issecretvalue or function() return false end
+function EllesmereUI.IsSecret(v)
+    return v ~= nil and issecretvalue(v)
+end
+function EllesmereUI.PlainString(v)
+    -- The secrecy test comes first: comparing a secret string raises.
+    if type(v) == "string" and not issecretvalue(v) and v ~= "" then return v end
+    return nil
+end
+
+-------------------------------------------------------------------------------
+--  EllesmereUI.Gradient: the one painter of a two-color gradient on a texture
+--  of ours (a bar fill, a background), for every module.
+--    Paint(tex, dir, sr, sg, sb, sa, er, eg, eb, ea, setVC) -> true when shown
+--      dir "HORIZONTAL" (start left) or "VERTICAL" (start bottom). Paints only
+--      when the direction or a color changed since this texture's last Paint or
+--      Flat. Texture:SetGradient refuses secret colors from addon code
+--      (AllowedWhenUntainted), so a secret input paints the start color flat
+--      instead and returns false. setVC(tex, r, g, b, a): the writer of the
+--      texture's flat color (the white written first, and that fallback) when
+--      the owner wraps SetVertexColor or the fill is a status bar's color;
+--      default tex:SetVertexColor.
+--    Repaint(...): Paint, for an owner whose other code may have written the
+--      texture's color since (its own flat pass right before), so it always paints.
+--    Flat(tex, r, g, b, a, setVC): a flat color through the same memo.
+--    Forget(tex): the texture's color was written some other way; the next
+--      Paint or Flat paints.
+--  Never on a Blizzard texture or for text (no color gradient exists for a
+--  font string). The memo is weak-keyed: nothing is written on the texture.
+--  Each texture's memo table is made once and kept: Repaint, a secret write and
+--  Forget only mark it stale (m.ok false), so painting allocates nothing after
+--  a texture's first paint (bars repaint on health and power events).
+-------------------------------------------------------------------------------
+do
+    local G = {}
+    EllesmereUI.Gradient = G
+    local memo = setmetatable({}, { __mode = "k" })
+    local colorA, colorB = CreateColor(1, 1, 1, 1), CreateColor(1, 1, 1, 1)
+
+    -- The texture's color may no longer be what its memo says.
+    local function Stale(tex)
+        local m = memo[tex]
+        if m then m.ok = false end
+    end
+
+    local function Write(tex, setVC, r, g, b, a)
+        if setVC then setVC(tex, r, g, b, a) else tex:SetVertexColor(r, g, b, a) end
+    end
+
+    function G.Paint(tex, dir, sr, sg, sb, sa, er, eg, eb, ea, setVC)
+        sa, ea = sa or 1, ea or 1
+        if issecretvalue(sr) or issecretvalue(sg) or issecretvalue(sb) or issecretvalue(sa)
+            or issecretvalue(er) or issecretvalue(eg) or issecretvalue(eb) or issecretvalue(ea) then
+            Stale(tex)
+            Write(tex, setVC, sr, sg, sb, sa)
+            return false
+        end
+        dir = dir == "VERTICAL" and "VERTICAL" or "HORIZONTAL"
+        local m = memo[tex]
+        if m and m.ok and m.grad and m.dir == dir and m[1] == sr and m[2] == sg and m[3] == sb and m[4] == sa
+            and m[5] == er and m[6] == eg and m[7] == eb and m[8] == ea then
+            return true
+        end
+        if not m then
+            m = {}
+            memo[tex] = m
+        end
+        m.ok, m.grad, m.dir = true, true, dir
+        m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8] = sr, sg, sb, sa, er, eg, eb, ea
+        Write(tex, setVC, 1, 1, 1, 1)
+        colorA:SetRGBA(sr, sg, sb, sa)
+        colorB:SetRGBA(er, eg, eb, ea)
+        tex:SetGradient(dir, colorA, colorB)
+        return true
+    end
+
+    function G.Repaint(tex, ...)
+        Stale(tex)
+        return G.Paint(tex, ...)
+    end
+
+    function G.Flat(tex, r, g, b, a, setVC)
+        a = a or 1
+        if issecretvalue(r) or issecretvalue(g) or issecretvalue(b) or issecretvalue(a) then
+            Stale(tex)
+            Write(tex, setVC, r, g, b, a)
+            return
+        end
+        local m = memo[tex]
+        if m and m.ok and not m.grad and m[1] == r and m[2] == g and m[3] == b and m[4] == a then return end
+        if not m then
+            m = {}
+            memo[tex] = m
+        end
+        m.ok, m.grad, m.dir = true, false, nil
+        m[1], m[2], m[3], m[4] = r, g, b, a
+        Write(tex, setVC, r, g, b, a)
+    end
+
+    function G.Forget(tex)
+        Stale(tex)
+    end
+
+    -- Solid(tex, dir, sr, sg, sb, sa, er, eg, eb, ea): a solid-color texture
+    -- (SetColorTexture: a bar or panel background). With dir, the Gradient over
+    -- a white texture color; with dir nil, the flat start color, and the vertex
+    -- color put back to white only on a texture a Gradient tinted (any other
+    -- texture takes exactly the one SetColorTexture it took before). Every
+    -- writer of such a texture's color goes through Solid.
+    local tinted = setmetatable({}, { __mode = "k" })
+    function G.Solid(tex, dir, sr, sg, sb, sa, er, eg, eb, ea)
+        if dir then
+            tinted[tex] = true
+            tex:SetColorTexture(1, 1, 1, 1)
+            return G.Repaint(tex, dir, sr, sg, sb, sa, er, eg, eb, ea)
+        end
+        -- White first, then the color: an owner that turns SetColorTexture into
+        -- a vertex tint (a textured background) keeps its tint.
+        if tinted[tex] then
+            tinted[tex] = nil
+            Stale(tex)
+            tex:SetVertexColor(1, 1, 1, 1)
+        end
+        tex:SetColorTexture(sr, sg, sb, sa or 1)
+        return false
+    end
+
+    -- Ramp(t, sr, sg, sb, sa, er, eg, eb, ea) -> r, g, b, a: the color at t
+    -- (0 = start, 1 = end) of a gradient across a row of pieces (pips, runes,
+    -- segments), each piece then painted flat by its owner. A secret input
+    -- answers the start color as given.
+    function G.Ramp(t, sr, sg, sb, sa, er, eg, eb, ea)
+        sa, ea = sa or 1, ea or 1
+        if issecretvalue(sr) or issecretvalue(sg) or issecretvalue(sb) or issecretvalue(sa)
+            or issecretvalue(er) or issecretvalue(eg) or issecretvalue(eb) or issecretvalue(ea) then
+            return sr, sg, sb, sa
+        end
+        if t <= 0 then return sr, sg, sb, sa end
+        if t >= 1 then return er, eg, eb, ea end
+        return sr + (er - sr) * t, sg + (eg - sg) * t, sb + (eb - sb) * t, sa + (ea - sa) * t
+    end
+end
+
+-------------------------------------------------------------------------------
+--  EllesmereUI.GradientEndColor(mode, classToken, powerToken, r, g, b, a)
+--    -> r, g, b, a
+--  The end color a gradient paints, from its End mode (<x>GradientEndMode) and
+--  its picked end color r, g, b, a. mode nil: the picked color unchanged (one
+--  compare, today's paint). "class": the class color of classToken (nil: the
+--  player's; false: none); "power": the power color of powerToken, a token such
+--  as "MANA" (nil: the player's; false: none); "accent": the accent color. A
+--  unit element passes its unit's token, or false for a unit without one (nil
+--  would read the player's). The picked alpha a is
+--  kept. A secret or missing token, an unknown mode or no color found answers
+--  the picked color (Texture:SetGradient refuses a secret color). A module
+--  reads the mode where it materializes its settings, never per event.
+-------------------------------------------------------------------------------
+function EllesmereUI.GradientEndColor(mode, classToken, powerToken, r, g, b, a)
+    if mode == nil then return r, g, b, a end
+    local c
+    if mode == "class" then
+        if issecretvalue(classToken) then return r, g, b, a end
+        if classToken == nil then classToken = EllesmereUI._playerClass end
+        if classToken == nil or issecretvalue(classToken) then return r, g, b, a end
+        c = EllesmereUI.GetClassColor(classToken)
+        -- An unknown token reads the shared white: no color found.
+        if c == EllesmereUI._COLOR_WHITE then return r, g, b, a end
+    elseif mode == "power" then
+        if issecretvalue(powerToken) then return r, g, b, a end
+        if powerToken == nil then
+            local _
+            _, powerToken = UnitPowerType("player")
+        end
+        if powerToken == nil or issecretvalue(powerToken) then return r, g, b, a end
+        c = EllesmereUI.GetPowerColor(powerToken)
+    elseif mode == "accent" then
+        local ar, ag, ab = EllesmereUI.GetAccentColor()
+        if ar == nil then return r, g, b, a end
+        return ar, ag, ab, a
+    else
+        return r, g, b, a
+    end
+    if not c then return r, g, b, a end
+    return c.r, c.g, c.b, a
+end
+
+-------------------------------------------------------------------------------
+--  Power text formats ("smart", "curpp", "perpp", ...): WoW Forever offers no
+--  Smart Text, which chooses percent or value by spec, and Forever has no
+--  specs. There a saved "smart" reads as the value (Power Value, "curpp"; the
+--  Unit Frames smart rule, EllesmereUI.IsSmartPowerPercent, answers no there),
+--  and every format list leaves it out. Stored values moved once
+--  (forever_power_text_value_v1, EllesmereUI_Migration.lua).
+-------------------------------------------------------------------------------
+function EllesmereUI.PowerTextFormat(fmt)
+    if fmt == "smart" and EllesmereUI.IS_FOREVER then return "curpp" end
+    return fmt
+end
+-- A format dropdown's order list for this client: the same table, or on WoW
+-- Forever a copy without "smart".
+function EllesmereUI.PowerTextFormatOrder(order)
+    if not EllesmereUI.IS_FOREVER then return order end
+    local out = {}
+    for i = 1, #order do
+        if order[i] ~= "smart" then out[#out + 1] = order[i] end
+    end
+    return out
+end
+
+-------------------------------------------------------------------------------
+--  Guard table of a split module: the main file's names that its part files
+--  re-import. setters maps Set<Name> to a list in t; Set<Name>(v) hands v to
+--  every function in that list, and a function added to the list after a
+--  Set<Name> call gets the last value at once (registered as
+--  list[#list + 1] = fn: table.insert sets raw and skips that). broken starts
+--  false (a file chain that guards on t.last ignores it). Reading a name the
+--  table lacks raises at the reader; label names the owner in that message
+--  (default "ns"). The parent's own chain calls the private copy on EUI_NS, so
+--  the parent's namespace never passes through a public slot.
+-------------------------------------------------------------------------------
+do
+    local function NewFanOut(list)
+        local has, cur = false, nil
+        setmetatable(list, { __newindex = function(l, i, fn)
+            rawset(l, i, fn)
+            if has then fn(cur) end
+        end })
+        return function(v)
+            has, cur = true, v
+            for i = 1, #list do list[i](v) end
+        end
+    end
+
+    local function NewInternals(ns, field, t, setters, label)
+        local name = (label or "ns") .. "." .. field
+        if setters then
+            for setter, listName in pairs(setters) do
+                local list = t[listName]
+                if type(list) ~= "table" then
+                    error(name .. ": " .. setter .. " has no list " .. tostring(listName), 2)
+                end
+                t[setter] = NewFanOut(list)
+            end
+        end
+        t.broken = false
+        ns[field] = setmetatable(t, { __index = function(_, k)
+            error(name .. " has no entry " .. tostring(k), 2)
+        end })
+        return ns[field]
+    end
+    EUI_NS.NewInternals = NewInternals
+    EllesmereUI.NewInternals = NewInternals
+end
+
+-------------------------------------------------------------------------------
+--  Detached portrait click buttons (Unit Frames and Party Frames)
+--  A detached portrait floats outside its unit button, so clicks on it fall
+--  through to the world. While a module's Clickable Portrait is on, a second
+--  secure unit button for the same unit covers the portrait, set up like the
+--  owner's own: target on left-click, the secure menu on right-click, and
+--  handed to click-casting, so Blizzard's native click casting, EUI's engine
+--  and click-cast addons bind it as they bind the owner. Hover replays the
+--  owner's own hover work through the module's callbacks.
+--  The overlay is parented to the owner and anchored to it by measured
+--  offsets, never to the backdrop: a protected frame anchored to the backdrop
+--  would lock the backdrop's anchors in combat. Built on the first wanted
+--  sync; out of combat only (in combat it re-runs at combat end).
+--    owner : the unit button the portrait belongs to
+--    cfg   : one static table per module:
+--      wanted(owner)   -> true while the overlay should cover the portrait
+--      backdrop(owner) -> the portrait backdrop frame
+--      onEnter(owner), onLeave(owner) -> the owner's own hover work
+--      register(btn)   -> hands the overlay to click-casting
+--      parentUnit      -> true: the unit resolves through the owner (header
+--                         buttons, whose unit moves in combat); else the
+--                         owner's unit attribute is copied once
+--  Returns true while the owner wants the overlay (placed, or waiting for a
+--  rect); nil when it does not, and in combat.
+-------------------------------------------------------------------------------
+do
+    local overlays = setmetatable({}, { __mode = "k" })  -- owner -> overlay
+    local pending = setmetatable({}, { __mode = "k" })   -- owner -> cfg, awaiting a rect
+    local placed = setmetatable({}, { __mode = "k" })    -- overlay -> its last offsets and size
+
+    local function OverlayEnter(self)
+        local cfg = self._euiPtCfg
+        if cfg and cfg.onEnter then cfg.onEnter(self:GetParent()) end
+    end
+    local function OverlayLeave(self)
+        local cfg = self._euiPtCfg
+        if cfg and cfg.onLeave then cfg.onLeave(self:GetParent()) end
+    end
+
+    local Sync
+    Sync = function(owner, cfg)
+        local btn = overlays[owner]
+        if not btn and not cfg.wanted(owner) then return end
+        if InCombatLockdown() then
+            EllesmereUI.CombatQueue.Defer(owner, function() Sync(owner, cfg) end)
+            return
+        end
+        if not cfg.wanted(owner) then
+            pending[owner] = nil
+            btn:Hide()
+            return
+        end
+        if not btn then
+            local name = owner:GetName()
+            btn = CreateFrame("Button", name and (name .. "PortraitClick"), owner, "SecureUnitButtonTemplate")
+            if cfg.parentUnit then
+                btn:SetAttribute("useparent-unit", true)
+            else
+                btn:SetAttribute("unit", owner:GetAttribute("unit"))
+            end
+            EllesmereUI.SetLeftClickTarget(btn)
+            btn:SetAttribute("toggleForVehicle", true)
+            btn:RegisterForClicks("AnyUp")
+            EllesmereUI.AttachSecureUnitMenu(btn)
+            btn._euiPtCfg = cfg
+            btn:HookScript("OnEnter", OverlayEnter)
+            btn:HookScript("OnLeave", OverlayLeave)
+            overlays[owner] = btn
+            if cfg.register then cfg.register(btn) end
+            -- An owner never shown yet has no rect to measure: measure on its first show.
+            owner:HookScript("OnShow", function(o)
+                local c = pending[o]
+                if c then Sync(o, c) end
+            end)
+        end
+        local bd = cfg.backdrop(owner)
+        local fl, ft = owner:GetLeft(), owner:GetTop()
+        local bl, bt = bd:GetLeft(), bd:GetTop()
+        if not (fl and ft and bl and bt) then
+            pending[owner] = cfg
+            btn:Hide()
+            return true
+        end
+        pending[owner] = nil
+        -- Placed again only when the portrait moved or resized against the owner.
+        local k = bd:GetEffectiveScale() / owner:GetEffectiveScale()
+        local x, y = bl * k - fl, bt * k - ft
+        local w, h = bd:GetWidth() * k, bd:GetHeight() * k
+        local r = placed[btn]
+        if not r then r = {}; placed[btn] = r end
+        if r.x ~= x or r.y ~= y or r.w ~= w or r.h ~= h then
+            r.x, r.y, r.w, r.h = x, y, w, h
+            btn:ClearAllPoints()
+            btn:SetPoint("TOPLEFT", owner, "TOPLEFT", x, y)
+            btn:SetSize(w, h)
+        end
+        -- The layer is read back from the overlay: a strata change on the owner moves it too.
+        local strata = bd:GetFrameStrata()
+        if btn:GetFrameStrata() ~= strata then btn:SetFrameStrata(strata) end
+        local level = bd:GetFrameLevel() + 1
+        if btn:GetFrameLevel() ~= level then btn:SetFrameLevel(level) end
+        btn:Show()
+        return true
+    end
+    EllesmereUI.SyncPortraitClick = Sync
+end
+
+-- 3D models ignore parent alpha, UIParent's too: UIScaledAlpha applies a UIParent
+-- fade to a model's mirrored alpha; OnUIAlphaChanged hooks UIParent:SetAlpha lazily.
+do
+    local listeners, lastAlpha
+    local function Notify()
+        -- The listeners' one input is UIParent's alpha: a SetAlpha that repeats the last
+        -- one moves nothing. A secret alpha cannot be compared, so it always notifies.
+        local ui = UIParent:GetAlpha()
+        if issecretvalue(ui) then
+            lastAlpha = nil
+        elseif ui == lastAlpha then
+            return
+        else
+            lastAlpha = ui
+        end
+        for i = 1, #listeners do listeners[i]() end
+    end
+    function EllesmereUI.UIScaledAlpha(a)
+        local ui = UIParent:GetAlpha()
+        if issecretvalue(ui) or ui >= 1 then return a end
+        if issecretvalue(a) then return ui <= 0 and 0 or a end
+        return a * ui
+    end
+    function EllesmereUI.OnUIAlphaChanged(fn)
+        if not listeners then
+            listeners = {}
+            hooksecurefunc(UIParent, "SetAlpha", Notify)
+        end
+        for i = 1, #listeners do
+            if listeners[i] == fn then return end
+        end
+        listeners[#listeners + 1] = fn
+    end
+end
+
+-- Health Bar Overlay portraits (Unit Frames, Raid & Party Frames): the Fill Opacity fA
+-- split between the veil drawn over the 3D model and the fill under it, so the two
+-- together give exactly fA at any Overlay Opacity: veil v = (1 - overlay) * fA, fill f
+-- with v + f * (1 - v) = fA. Returns the veil's alpha and the fill region's alpha
+-- (divided by fA when baked: the fill's color already carries fA).
+function EllesmereUI.PortraitVeilSplit(fA, overlay, baked)
+    local v = (1 - overlay) * fA
+    local f = (v < 1) and (1 - (1 - fA) / (1 - v)) or 1
+    if baked then f = (fA > 0) and f / fA or 0 end
+    return v, f
+end
+
+-------------------------------------------------------------------------------
+--  Full Craft Time (player cast bars). A repeat craft queues the rest of the
+--  batch behind the current cast. SetCraftBatch fills f._craftExtra (seconds
+--  queued after this cast), the batch total and the " (n/N)" name suffix, or
+--  clears them when on is false or the cast is not part of a batch. Done
+--  counts finished casts so the total stays fixed; a re-read of the same cast
+--  (settings refresh mid-cast) keeps the batch as is.
+-------------------------------------------------------------------------------
+do
+    local floor, format = math.floor, string.format
+
+    -- A stopped batch (cancel, movement) drops its count, so the next batch is
+    -- not read as the rest of it. Watched only while a batch is tracked.
+    local tracked, watch = {}, nil
+    local function WatchBatchStop(f)
+        if not watch then
+            watch = CreateFrame("Frame")
+            watch:SetScript("OnEvent", function(self)
+                if UnitCastingInfo("player") then return end
+                for bar in pairs(tracked) do bar._craftLeft = nil end
+                wipe(tracked)
+                self:UnregisterAllEvents()
+            end)
+        end
+        tracked[f] = true
+        watch:RegisterEvent("UPDATE_TRADESKILL_CAST_STOPPED")
+    end
+
+    function EllesmereUI.SetCraftBatch(f, on, spellID, castID, castDur)
+        local getLeft = C_TradeSkillUI and C_TradeSkillUI.GetRemainingRecasts
+        if not (on and getLeft) then
+            f._craftExtra, f._craftLeft = nil, nil
+            -- Nothing left to drop for this bar: the stop watch lets go with
+            -- the last tracked bar.
+            if tracked[f] then
+                tracked[f] = nil
+                if not next(tracked) then watch:UnregisterAllEvents() end
+            end
+            return
+        end
+        local left = getLeft() or 0
+        if castID and castID == f._craftCast then
+            left = f._craftLeft or left
+        elseif f._craftLeft and spellID == f._craftSpell and left == f._craftLeft - 1 then
+            f._craftDone = f._craftDone + 1
+        else
+            f._craftDone = 0
+        end
+        f._craftLeft, f._craftSpell, f._craftCast = left, spellID, castID
+        if left == 0 and f._craftDone == 0 then
+            f._craftExtra = nil
+            return
+        end
+        WatchBatchStop(f)
+        local done = f._craftDone
+        local total = floor((done + 1 + left) * castDur)
+        f._craftExtra = left * castDur
+        f._craftTotal = total
+        f._craftTotalSuffix = format(" / %d:%02d", floor(total / 60), total % 60)
+        f._craftCountSuffix = format(" (%d/%d)", done + 1, done + 1 + left)
+        f._craftSecs = nil
+    end
+
+    -- Whole batch left (or elapsed / total), repainted once per second.
+    function EllesmereUI.SetCraftTimerText(f, fs, remaining, totalMode)
+        local left = (remaining > 0 and remaining or 0) + f._craftExtra
+        local secs = floor(totalMode and (f._craftTotal - left) or left)
+        if secs < 0 then secs = 0 end
+        if secs ~= f._craftSecs then
+            f._craftSecs = secs
+            fs:SetText(format("%d:%02d", floor(secs / 60), secs % 60)
+                .. (totalMode and f._craftTotalSuffix or ""))
+        end
+    end
+end
+
+-------------------------------------------------------------------------------
+--  Cast names: the client names the quest-object cast "Opening - No Text";
+--  cast bars show the plain "Opening". A secret or non-string name is returned
+--  as it is.
+-------------------------------------------------------------------------------
+function EllesmereUI.CleanCastName(name)
+    if issecretvalue(name) or type(name) ~= "string" then return name end
+    local clean = name:gsub("%s*%-%s*No Text$", "")
+    return clean ~= "" and clean or name
+end
+
+-------------------------------------------------------------------------------
+--  Show Full Spell Name (cast bars). Shrinks the spell name's font just enough
+--  for the whole name to fit the FontString's set width, and puts it back at
+--  baseSize for names that already fit. Measured on a private FontString that
+--  only ever holds clean text, so the cast text's own (possibly secret) metrics
+--  are never read. A secret name stays at baseSize and truncates as before.
+--  A name on one of our font families (EllesmereUI.SetFontFamily: it may hold a
+--  target's name) keeps a family at every size and is measured on one, so a
+--  Cyrillic, Korean or Chinese name is measured in the face that draws it.
+-------------------------------------------------------------------------------
+do
+    local floor = math.floor
+    local MIN_SIZE = 6
+    local measure, measureFam
+
+    -- fs's face, size and flags. A string on one of our families gives its roman
+    -- member's (the chosen font, whatever script the text holds), true, and
+    -- whether the family carries a shadow; any other string its own GetFont.
+    local function FontOf(fs)
+        local fo = fs:GetFontObject()
+        local set = EllesmereUI._fontFamilySet
+        if fo and set and set[fo] and fo.GetFontObjectForAlphabet then
+            local roman = fo:GetFontObjectForAlphabet("roman")
+            local face, size, flags
+            if roman then face, size, flags = roman:GetFont() end
+            if face then
+                local _, _, _, sa = fo:GetShadowColor()
+                return face, size, flags, true, (sa or 0) > 0
+            end
+        end
+        local face, size, flags = fs:GetFont()
+        return face, size, flags, false, false
+    end
+
+    -- Two measuring strings: a plain SetFont pins a string's face, so the one that
+    -- takes families never takes a plain font.
+    local function MeasureString(fam)
+        local m
+        if fam then m = measureFam else m = measure end
+        if not m then
+            m = UIParent:CreateFontString(nil, "BACKGROUND")
+            m:SetPoint("TOPLEFT", UIParent, "BOTTOMRIGHT", 100, -100)
+            m:SetAlpha(0)
+            if fam then measureFam = m else measure = m end
+        end
+        return m
+    end
+
+    -- Width of a clean string in fs's font face (at size, or fs's own size).
+    local function Measure(fs, str, size)
+        local font, cur, flags, isFam, shadow = FontOf(fs)
+        if not font then return 0 end
+        local fam = isFam and EllesmereUI.GetFontFamily(font, size or cur, flags, shadow)
+        local m = MeasureString(fam)
+        if fam then
+            m:SetFontObject(fam)
+        else
+            m:SetFont(font, size or cur, flags)
+        end
+        m:SetText(str)
+        return m:GetUnboundedStringWidth() or 0
+    end
+    EllesmereUI.MeasureCastText = Measure
+
+    function EllesmereUI.FitCastName(fs, str, baseSize)
+        local font, cur, flags, isFam, shadow = FontOf(fs)
+        if not font then return end
+        local size = baseSize
+        local room = fs:GetWidth()
+        if str and not issecretvalue(str) and str ~= ""
+           and room and not issecretvalue(room) and room > 1 then
+            local w = Measure(fs, str, baseSize)
+            -- 1px slack: glyph hinting can round a scaled string up a pixel.
+            if w and w > room - 1 then
+                size = floor(baseSize * (room - 1) / w * 2) / 2
+                if size < MIN_SIZE then size = MIN_SIZE end
+            end
+        end
+        if cur ~= size then
+            if isFam then
+                EllesmereUI.SetFontFamily(fs, font, size, flags, shadow)
+            else
+                fs:SetFont(font, size, flags)
+            end
+        end
+    end
+end
+
+-------------------------------------------------------------------------------
+--  Blizzard's animated rest icon (PlayerFrame.xml PlayerRestLoop) on `tex`:
+--  the flipbook atlas, a 6 x 7 grid of 42 frames, looping while `frame` is
+--  shown. MUST use SetAtlas: a raw SetTexture slices the sheet's padding into
+--  the FlipBook. `duration` is one loop in seconds (Blizzard: 1.5). Build once
+--  per frame of ours: it sets the frame's OnShow and OnHide scripts.
+-------------------------------------------------------------------------------
+function EllesmereUI.AddRestFlipbook(frame, tex, duration)
+    tex:SetAtlas("UI-HUD-UnitFrame-Player-Rest-Flipbook")
+    local anim = frame:CreateAnimationGroup()
+    anim:SetLooping("REPEAT")
+    if anim.SetToFinalAlpha then anim:SetToFinalAlpha(true) end
+    local flip = anim:CreateAnimation("FlipBook")
+    flip:SetTarget(tex)
+    flip:SetDuration(duration or 1.5)
+    flip:SetOrder(1)
+    if flip.SetSmoothing then flip:SetSmoothing("NONE") end
+    flip:SetFlipBookRows(7)
+    flip:SetFlipBookColumns(6)
+    flip:SetFlipBookFrames(42)
+    flip:SetFlipBookFrameWidth(0)
+    flip:SetFlipBookFrameHeight(0)
+    frame:SetScript("OnShow", function() anim:Play() end)
+    frame:SetScript("OnHide", function() anim:Stop() end)
+    return anim
+end
+
+-------------------------------------------------------------------------------
+--  WoW Forever talent trees, read by Forever Essentials' Classic Talents
+--  window and the Talent Conditions picker (EllesmereUI.ShowTalentConditionsPopup).
+--  The active config's one trait tree holds the class's three vanilla trees
+--  as trait groups.
+-------------------------------------------------------------------------------
+do
+    local function ByOrder(a, b) return a.orderIndex < b.orderIndex end
+
+    -- The config ID (the active one unless another is given: a dual spec group's build)
+    -- and tree ID, and the trees in their order, each
+    -- { groupID, name, nodes = { nodeID, ... } } with its visible talents
+    -- (name: the game's own). The list is nil while there is no tree.
+    -- namesOnly: the node lists stay empty (no walk of the tree).
+    function EllesmereUI.ForeverTalentTrees(configID, namesOnly)
+        configID = configID or C_ClassTalents.GetActiveConfigID()
+        local config = configID and C_Traits.GetConfigInfo(configID)
+        local treeID = config and config.treeIDs[1]
+        if not treeID then return configID, nil, nil end
+        local groups = C_Traits.GetGroupDisplayInfoByTreeID(treeID)
+        table.sort(groups, ByOrder)
+        local trees, byGroup = {}, {}
+        for i, g in ipairs(groups) do
+            trees[i] = { groupID = g.groupID, name = g.displayName, nodes = {} }
+            byGroup[g.groupID] = trees[i]
+        end
+        if namesOnly then return configID, treeID, trees end
+        for _, nodeID in ipairs(C_Traits.GetTreeNodes(treeID)) do
+            local info = C_Traits.GetNodeInfo(configID, nodeID)
+            if info and info.isVisible and info.entryIDs[1] then
+                for _, groupID in ipairs(info.groupIDs) do
+                    local t = byGroup[groupID]
+                    if t then
+                        t.nodes[#t.nodes + 1] = nodeID
+                        break
+                    end
+                end
+            end
+        end
+        return configID, treeID, trees
+    end
+
+    -- A dual spec group's talents: the trees of that group's own build in their
+    -- order, each { name, spent } (the points spent in it), and lead, the index
+    -- of the tree with the most points (the leftmost on a tie, nil with none
+    -- spent). nil while the group has no readable build; a read the game
+    -- refuses counts as none. Readers: the Data Bars Dual Spec block and the
+    -- Loadout Manager's spec group names (both list it in their stale-parent
+    -- guards).
+    local NO_GROUPS = {}
+    local function ReadSpecGroup(group)
+        local configID = C_SpecializationInfo.GetCombatConfigIDForSpecGroup(group)
+        if not configID then return nil end
+        local _, _, list = EllesmereUI.ForeverTalentTrees(configID, true)
+        if not list or #list == 0 then return nil end
+        local ids = {}
+        for i = 1, #list do ids[i] = list[i].groupID end
+        local spent = {}
+        for _, g in ipairs(C_Traits.GetGroupCurrencyInfo(configID, ids) or NO_GROUPS) do
+            local c = g.currencyInfos and g.currencyInfos[1]
+            if c then spent[g.traitNodeGroupID] = c.spent end
+        end
+        local trees, lead, best = {}, nil, 0
+        for i = 1, #list do
+            local n = spent[list[i].groupID] or 0
+            trees[i] = { name = list[i].name, spent = n }
+            if n > best then lead, best = i, n end
+        end
+        return { trees = trees, lead = lead }
+    end
+    function EllesmereUI.ForeverSpecGroupTalents(group)
+        local ok, build = pcall(ReadSpecGroup, group)
+        return ok and build or nil
+    end
+
+    -- One axis of a tree's grid from its node positions: the first line, the
+    -- step, and the last line before any position far beyond the rest. The step
+    -- is the smallest gap between neighbouring positions above a quarter of the
+    -- median gap: some nodes sit a few units off their line (the hunter's,
+    -- paladin's and warlock's trees), and a gap that small is the same line, never
+    -- a step of its own (taken as one, it spread a tree over hundreds of rows).
+    local gaps = {}
+    local function GridAxis(values)
+        table.sort(values)
+        local n = 0
+        for i = 2, #values do
+            local d = values[i] - values[i - 1]
+            if d > 0 then n = n + 1; gaps[n] = d end
+        end
+        for i = #gaps, n + 1, -1 do gaps[i] = nil end
+        local first = values[1] or 0
+        if n == 0 then return first, 1, first end
+        table.sort(gaps)
+        local least = gaps[math.floor(n / 2) + 1] / 4
+        local step
+        for i = 1, n do
+            if gaps[i] > least then step = gaps[i]; break end
+        end
+        -- Lines follow each other a few steps apart at most; past a bigger jump
+        -- the rest lie off the grid (see Line).
+        local last = first
+        for i = 2, #values do
+            if values[i] - values[i - 1] > 4 * step then break end
+            last = values[i]
+        end
+        return first, step, last
+    end
+
+    -- A position's line (from 0) on one axis. A node far beyond the others whose
+    -- tenth falls on the grid is read there: an extra zero in the game's data
+    -- (the hunter's and priest's trees have such nodes).
+    local function Line(v, first, step, last)
+        if v > last + 4 * step then
+            local t = v / 10
+            local k = (t - first) / step
+            local r = math.floor(k + 0.5)
+            if r >= 0 and t <= last + step / 4 and math.abs(k - r) < 0.25 then v = t end
+        end
+        return math.floor((v - first) / step + 0.5)
+    end
+
+    -- Each talent's column and row (from 0) in its tree, from the node
+    -- positions: cells[nodeID] = { col, row, info } and the row count.
+    function EllesmereUI.TalentTreeGrid(configID, nodes)
+        local xs, ys, infos = {}, {}, {}
+        for i, nodeID in ipairs(nodes) do
+            local info = C_Traits.GetNodeInfo(configID, nodeID)
+            infos[nodeID] = info
+            xs[i], ys[i] = info.posX, info.posY
+        end
+        local x0, dx, xLast = GridAxis(xs)
+        local y0, dy, yLast = GridAxis(ys)
+        local cells, rows = {}, 0
+        for _, nodeID in ipairs(nodes) do
+            local info = infos[nodeID]
+            local col = Line(info.posX, x0, dx, xLast)
+            local row = Line(info.posY, y0, dy, yLast)
+            cells[nodeID] = { col = col, row = row, info = info }
+            rows = math.max(rows, row)
+        end
+        return cells, rows + 1
+    end
+end
+
+-------------------------------------------------------------------------------
+--  Talent Conditions: a list of { nodeID, entryID, spellID, taken } holds
+--  while every talent it names is taken (a committed rank) or not taken, as
+--  each entry asks. entryID only for a choice node (which side must be
+--  picked); spellID is for display only. Read by the Cooldown Manager's
+--  per-icon conditions and the WoW Forever swing timer; the picker is
+--  EllesmereUI.ShowTalentConditionsPopup (EllesmereUIOptions).
+--
+--  Node states are cached per node for the active talent config (a new config
+--  ID starts the cache over). Each reader wipes it on its own talent events
+--  through EllesmereUI.TalentCondInvalidate, so nothing here listens.
+-------------------------------------------------------------------------------
+do
+    -- nodeID -> the node's committed entryID when taken (true if the client
+    -- reports a rank but no entry), false when not taken or not in the tree.
+    local nodeState, nodeConfig = {}, nil
+
+    function EllesmereUI.TalentCondInvalidate()
+        wipe(nodeState)
+        nodeConfig = nil
+    end
+
+    local function NodeState(nodeID, configID)
+        if configID ~= nodeConfig then
+            wipe(nodeState)
+            nodeConfig = configID
+        end
+        local st = nodeState[nodeID]
+        if st == nil then
+            st = false
+            -- Guarded: a saved nodeID can outlive a talent-tree rework in a patch.
+            -- Runs on a cache miss only (once per node per talent change).
+            local ok, info
+            if configID then ok, info = pcall(C_Traits.GetNodeInfo, configID, nodeID) end
+            if ok and info then
+                -- Committed state only: activeRank/activeEntry also count picks staged
+                -- in the talent UI and never applied. A granted rank (activeRank above
+                -- ranksPurchased) cannot be staged, so it counts as taken as well.
+                local committed = info.entryIDsWithCommittedRanks
+                if committed and #committed > 0 then
+                    st = committed[1]
+                elseif (info.activeRank or 0) > (info.ranksPurchased or 0) then
+                    st = (info.activeEntry and info.activeEntry.entryID) or true
+                end
+            end
+            nodeState[nodeID] = st
+        end
+        return st
+    end
+
+    local function IsTaken(nodeID, entryID, configID)
+        local st = NodeState(nodeID, configID)
+        if st == false then return false end
+        return entryID == nil or st == entryID
+    end
+
+    -- True when the node (or, for a choice node, that side of it) is taken now.
+    function EllesmereUI.TalentCondIsTaken(nodeID, entryID)
+        return IsTaken(nodeID, entryID, C_ClassTalents.GetActiveConfigID())
+    end
+
+    -- True when every condition in the list holds (an empty or missing list
+    -- holds). A node that is not in the active tree reads as not taken.
+    -- configID: the config a caller already read for a whole pass (false =
+    -- none); nil reads the active one.
+    function EllesmereUI.TalentConditionsHold(conds, configID)
+        if type(conds) ~= "table" then return true end
+        if configID == nil then configID = C_ClassTalents.GetActiveConfigID() end
+        for i = 1, #conds do
+            local c = conds[i]
+            if type(c) == "table" and c.nodeID then
+                if IsTaken(c.nodeID, c.entryID, configID or nil) ~= (c.taken ~= false) then
+                    return false
+                end
+            end
+        end
+        return true
+    end
+end
+
+-- Spell and macro usability for this character.
+do
+    -- Player or pet book.
+    local function KnownForm(sid)
+        if not sid or sid <= 0 then return false end
+        if C_SpellBook.IsSpellKnown(sid) then return true end
+        local inBook = C_SpellBook.IsSpellKnownOrInSpellBook
+        if not inBook then return false end
+        if inBook(sid) then return true end
+        local pet = Enum.SpellBookSpellBank and Enum.SpellBookSpellBank.Pet
+        return pet ~= nil and inBook(sid, pet) or false
+    end
+
+    -- Errs toward yes (any stored/override/base form; bad id): hiding a castable entry is worse than showing a dead one.
+    local function SpellKnownHere(id)
+        if type(id) ~= "number" or id <= 0 then return true end
+        if KnownForm(id) then return true end
+        local ovr = C_SpellBook and C_SpellBook.FindSpellOverrideByID
+            and C_SpellBook.FindSpellOverrideByID(id)
+        if ovr ~= id and KnownForm(ovr) then return true end
+        local base = C_Spell.GetBaseSpell and C_Spell.GetBaseSpell(id)
+        return base ~= id and KnownForm(base)
+    end
+    EllesmereUI.SpellKnownHere = SpellKnownHere
+
+    local function MountCollected(sid)
+        local journal = C_MountJournal
+        local mountID = journal and journal.GetMountFromSpell and journal.GetMountFromSpell(sid)
+        if not mountID then return false end
+        local isCollected = select(11, journal.GetMountInfoByID(mountID))
+        return isCollected or false
+    end
+
+    -- Only the list commands take comma-separated entries; spell names can contain commas.
+    local SLASH_KINDS = {
+        CAST         = { use = false, list = false },
+        CASTSEQUENCE = { use = false, list = true },
+        CASTRANDOM   = { use = false, list = true },
+        USE          = { use = true,  list = false },
+        USERANDOM    = { use = true,  list = true },
+    }
+    local slashKinds
+    local function SlashKinds()
+        if slashKinds then return slashKinds end
+        slashKinds = {}
+        for key, kind in pairs(SLASH_KINDS) do
+            for i = 1, 20 do
+                local cmd = _G["SLASH_" .. key .. i]
+                if not cmd then break end
+                slashKinds[strlower(cmd)] = kind
+            end
+        end
+        return slashKinds
+    end
+
+    -- Forever ranks are part of the name ("Create Soulstone (Minor)"), so the full name goes first.
+    local function SpellIDByName(name)
+        local info = C_Spell.GetSpellInfo(name)
+        if not info then
+            local unranked = name:gsub("%s*%(.-%)$", "")
+            if unranked ~= name then info = C_Spell.GetSpellInfo(unranked) end
+        end
+        return info and info.spellID
+    end
+
+    -- true: usable here; false: a spell this character lacks; nil: cannot tell.
+    local function TokenVerdict(token, isUse)
+        token = strtrim(token):gsub("^!%s*", "")
+        if token == "" or token:find("^%d+$") then return nil end
+        local itemID = tonumber(token:match("^item:(%d+)"))
+            or (C_Item.GetItemInfoInstant and C_Item.GetItemInfoInstant(token))
+        if itemID then return nil end
+        local sid = SpellIDByName(token)
+        if sid and (SpellKnownHere(sid) or MountCollected(sid)) then return true end
+        if isUse and not sid then return nil end
+        return false
+    end
+
+    -- Hidden only when the macro casts spells and this character knows none of them; items count neither way.
+    function EllesmereUI.MacroUsableHere(nameOrIndex)
+        local idx = nameOrIndex
+        if type(idx) ~= "number" then idx = idx and GetMacroIndexByName(idx) end
+        if not idx or idx <= 0 then return false end
+        local body = GetMacroBody(idx)
+        if not body then return false end
+        local sid = GetMacroSpell(idx)
+        if sid and SpellKnownHere(sid) then return true end
+        local kinds, sawUnknown = SlashKinds(), false
+        for line in body:gmatch("[^\r\n]+") do
+            local cmd, args = line:match("^%s*(/%S+)%s*(.*)$")
+            local kind = cmd and kinds[strlower(cmd)]
+            if kind then
+                args = args:gsub("%b[]", ""):gsub("reset=%S+", "")
+                for token in args:gmatch(kind.list and "[^;,]+" or "[^;]+") do
+                    local verdict = TokenVerdict(token, kind.use)
+                    if verdict then return true end
+                    if verdict == false then sawUnknown = true end
+                end
+            end
+        end
+        return not sawUnknown
     end
 end

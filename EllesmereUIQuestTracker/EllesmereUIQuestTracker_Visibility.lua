@@ -76,6 +76,9 @@ local function ShouldAutoHide()
         if cfg and cfg.hideInRaidMode == "always" then
             return true
         end
+        if cfg and cfg.hideInRaidMode == "never" then
+            return false
+        end
         -- Default / "boss": only hide during an encounter.
         return _inEncounter
     end
@@ -300,7 +303,8 @@ local function ApplyTopDivider()
     tex:SetHeight(onePixel)
     local eg = EllesmereUI and EllesmereUI.ELLESMERE_GREEN
     local r, g, b = (eg and eg.r) or 0.047, (eg and eg.g) or 0.824, (eg and eg.b) or 0.624
-    tex:SetColorTexture(r, g, b, 1)
+    -- At the Header Line's Opacity (its cog).
+    tex:SetColorTexture(r, g, b, EQT.GetLineAlpha())
     tex:Show()
 end
 
@@ -324,20 +328,21 @@ local function GetLowestContentFrame()
     local modules = otf.modules or otf.MODULES
     if not modules then return nil end
     local lowestModule
-    local _scenarioTracker = _G.ScenarioObjectiveTracker
     local _widgetTracker = _G.UIWidgetObjectiveTracker
     for _, tracker in ipairs(modules) do
-        -- Skip ScenarioObjectiveTracker: its M+ challenge mode blocks
-        -- aren't quest content. Showing our bg/top-line around them
-        -- during M+ produces visible chrome with no actual quests.
-        --
         -- Skip UIWidgetObjectiveTracker: its blocks share Blizzard's widget
         -- pool with tooltip/AreaPOI widgets. ANY method call here (GetBottom,
         -- GetObjectType, IsShown) taints the pool, causing "attempt to compare
         -- a secret number value" in LayoutFrame.lua when GameTooltip later lays
         -- out an AreaPOI widget set. See HookTracker in the Skin module, which
         -- refuses to touch these frames for the same reason.
-        if tracker == _scenarioTracker or tracker == _widgetTracker then
+        --
+        -- ScenarioObjectiveTracker counts: a zone event's, a delve's or a
+        -- dungeon's objectives are content the background belongs behind, and
+        -- with no quest tracked they are the only content there is (its module
+        -- frame is a fixed XML frame, never a pooled widget). A key's blocks
+        -- stay bare through ResizeBGToContent's challenge mode gate.
+        if tracker == _widgetTracker then
             -- skip
         -- EndLayout hides a module that has nothing to display, so IsShown is
         -- the content gate, and a later module sits further down. Anchoring to
@@ -430,6 +435,8 @@ local function ResizeBGToContent()
     bg:SetPoint("TOPRIGHT", anchorFrame, anchorPoint .. "RIGHT", 11, topOfs)
     bg:SetPoint("BOTTOM",   lowest,      "BOTTOM",               0, bottomSpacing - 15)
     bg._lastLowest = lowest
+    -- A Corner Radius whose drawn radius the new size changes fits again.
+    EQT.RefitChrome(bg)
 end
 EQT.ResizeBGToContent = ResizeBGToContent
 
@@ -441,9 +448,17 @@ function EQT.ApplyBackground()
     local g = cfg.bgG or 0
     local b = cfg.bgB or 0
     local a = cfg.bgAlpha or 0.5
-    bg._tex:SetColorTexture(r, g, b, a)
+    -- Flat, or with its Gradient (bgGradientEnabled / Dir / Color, off by
+    -- default) from the background color to the gradient's, both at the
+    -- background's opacity.
+    local gc = cfg.bgGradientColor
+    EllesmereUI.Gradient.Solid(bg._tex,
+        cfg.bgGradientEnabled and (cfg.bgGradientDir == "VERTICAL" and "VERTICAL" or "HORIZONTAL") or nil,
+        r, g, b, a, gc and gc.r or 0.20, gc and gc.g or 0.20, gc and gc.b or 0.80, a)
     ResizeBGToContent()
     ApplyTopDivider()
+    -- Its border and Corner Radius (off by default: EQT.ApplyChrome).
+    EQT.ApplyChrome(bg, bg._tex, bg._divider)
 end
 
 -- Force Quest Tracker on Screen: when the saved preference is on, keep the
@@ -470,7 +485,13 @@ function EQT.InitVisibility()
     -- Live-update the top accent divider when the user changes UI Accent Color
     -- (no background, so no divider, under the stock styles).
     if not EQT.Blizz() and EllesmereUI and EllesmereUI.RegAccent then
-        EllesmereUI.RegAccent({ type = "callback", fn = ApplyTopDivider })
+        EllesmereUI.RegAccent({ type = "callback", fn = function()
+            ApplyTopDivider()
+            -- An Accent Colored border follows the accent too.
+            if _bgFrame and EQT.DB().bgBorderColorMode == "accent" then
+                EQT.ApplyChrome(_bgFrame, _bgFrame._tex, _bgFrame._divider)
+            end
+        end })
     end
 
     -- After init, sync BG to the tracker's current shown state. On /reload

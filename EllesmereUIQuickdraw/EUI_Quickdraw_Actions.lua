@@ -26,6 +26,34 @@ local WORLD_MARKER_ENGINE, SetUsableSlots = I.WORLD_MARKER_ENGINE, I.SetUsableSl
 -- the forward declaration ChildSlots reads through.
 local UsableSlots
 
+-- Forever gives each spell rank its own id; resolve to the highest known one, as /cast does.
+-- Kept per stored id until the next push (PushAllPalettes wipes it, and SPELLS_CHANGED
+-- requests one); a lookup made before the spell's data loaded is not kept.
+local TopRank
+do
+    local memo = {}
+    function ns.WipeRankCache() wipe(memo) end
+    TopRank = function(id)
+        if not EllesmereUI.IS_FOREVER or type(id) ~= "number" then return id end
+        local hit = memo[id]
+        if hit then return hit end
+        local info = C_Spell.GetSpellInfo(id)
+        local top = info and C_Spell.GetSpellInfo(info.name)
+        if not top then return id end
+        local out = id
+        if top.spellID ~= id and C_SpellBook.IsSpellKnown(top.spellID) then out = top.spellID end
+        memo[id] = out
+        return out
+    end
+end
+
+-- The spell a spell entry casts: exactly its stored rank when picked from a
+-- lower one (slot.rankPinned, Forever only), the highest known rank otherwise.
+local function SlotRank(slot)
+    if slot.rankPinned and EllesmereUI.IS_FOREVER and type(slot.id) == "number" then return slot.id end
+    return TopRank(slot.id)
+end
+
 -------------------------------------------------------------------------------
 --  Dynamic Rez
 --
@@ -60,6 +88,16 @@ local REZ_BY_CLASS = {
     DEATHKNIGHT = { battle = 61999 },
     WARLOCK     = { battle = 20707 },
 }
+-- WoW Forever: the vanilla spells, every rank ID listed (rank 1 first).
+if EllesmereUI.IS_FOREVER then
+    REZ_BY_CLASS = {
+        PRIEST  = { single = { 2006, 2010, 10880, 10881, 20770 } },
+        PALADIN = { single = { 7328, 10322, 10324, 20772, 20773 } },
+        SHAMAN  = { single = { 2008, 20609, 20610, 20776, 20777 } },
+        DRUID   = { single = { 437138, 1237948, 1237949, 1237950, 1237951 },
+                    battle = { 20484, 20739, 20742, 20747, 20748 } },
+    }
+end
 
 -- battle, single, group for this character, any of them nil. Filtered by what
 -- is actually in the spellbook, because the macro below picks a branch by
@@ -79,20 +117,29 @@ local REZ_BY_CLASS = {
 -- requests a push for the usability filter -- so a talent swap, a spec change,
 -- levelling into a rez and the spellbook warming up after login all rebuild it
 -- with no registration of its own.
+local function RezKnown(id, bank)
+    if not id then return nil end
+    -- A rank list (Forever) answers with the first rank in the book.
+    if type(id) == "table" then
+        for i = 1, #id do
+            local hit = RezKnown(id[i], bank)
+            if hit then return hit end
+        end
+        return nil
+    end
+    if C_SpellBook.IsSpellInSpellBook and bank
+       and not C_SpellBook.IsSpellInSpellBook(id, bank, true) then
+        return nil
+    end
+    return id
+end
+
 local function RezKit()
     local _, class = UnitClass("player")
     local kit = class and REZ_BY_CLASS[class]
     if not kit then return nil end
     local bank = Enum.SpellBookSpellBank and Enum.SpellBookSpellBank.Player
-    local function Known(id)
-        if not id then return nil end
-        if C_SpellBook.IsSpellInSpellBook and bank
-           and not C_SpellBook.IsSpellInSpellBook(id, bank, true) then
-            return nil
-        end
-        return id
-    end
-    return Known(kit.battle), Known(kit.single), Known(kit.group)
+    return RezKnown(kit.battle, bank), RezKnown(kit.single, bank), RezKnown(kit.group, bank)
 end
 
 -- A corpse worth casting the single-target rez at. UnitIsDeadOrGhost rather
@@ -185,56 +232,75 @@ function ns.HasRezKit()
 end
 end
 
+-------------------------------------------------------------------------------
+--  Random Hearthstone
+--
+--  One entry that is a different owned hearthstone toy each time a menu
+--  holding it opens. The pick is shared by every Random Hearthstone cell on
+--  every palette, so whatever a cell draws is what its pushed attributes fire.
+--  Rolled again by the press of such a menu's key (RerollHearth in
+--  EUI_Quickdraw_Runtime.lua), which also rewrites every such cell's
+--  attributes -- out of combat only, since combat refuses the writes, so a
+--  menu opened mid-fight keeps the last roll.
+--
+--  The roll is the portal flyout's own (EllesmereUI.ResolveHearthSlot), so
+--  the two agree on what counts: a random owned toy, or the plain Hearthstone
+--  item for a character with none. Without the flyout's Astral Recall swap:
+--  the entry is a hearthstone, and a shaman who wants the spell can put it on
+--  the palette beside it. That function rolls again on every call, so its
+--  answer is kept here until the next press asks for a new one.
+-------------------------------------------------------------------------------
+local Hearth = {}
+do
+local pickKind, pickID
+
+-- A new pick, rolled once more when the first repeats the last pick, so two
+-- opens in a row rarely draw the same toy.
+function Hearth.Roll()
+    local lastID = pickID
+    local kind, id = EllesmereUI.ResolveHearthSlot(true)
+    if id == lastID then kind, id = EllesmereUI.ResolveHearthSlot(true) end
+    -- The flyout fires every toy as "item"; the toy action is the one the
+    -- rest of this module uses for toys.
+    if kind == "item" and PlayerHasToy(id) then kind = "toy" end
+    pickKind, pickID = kind, id
+end
+
+-- kind ("toy" or "item") and itemID of what the entry fires right now.
+function Hearth.Current()
+    if not pickID then Hearth.Roll() end
+    return pickKind, pickID
+end
+end
+
 -- The filtered answers, one per palette table. Wiped ONLY at the top of
 -- PushAllPalettes: the memo is what keeps the drawn menu and the pushed
 -- secure attributes reading the SAME list even when the spellbook shifts
 -- between the push and the open (a pet swap mid-fight, say) -- usability is
 -- allowed to go stale until the next push rather than ever disagreeing with
 -- what a cell index fires. Every input that can change an answer lands here
--- through that same wipe: SPELLS_CHANGED and UPDATE_MACROS request a push,
--- every slot edit, the toggle itself and an Assign to Spec pick request one
--- through Refresh, a spec change that moves which palettes load requests one
--- through SpecSync, class and spec-list are fixed for the session, and a
--- profile switch hands out different palette tables (weak keys let the old
--- ones go).
+-- through that same wipe: SPELLS_CHANGED, UPDATE_MACROS and the player's
+-- UNIT_PET (the pet's book, for a pet macro) request a push, every slot
+-- edit, the toggle itself and an Assign to Spec pick request one through
+-- Refresh, a spec change that moves which palettes load requests one through
+-- SpecSync, class and spec-list are fixed for the session, and a profile
+-- switch hands out different palette tables (weak keys let the old ones go).
+-- Not covered until the next push: a macro line naming an item the client
+-- has not cached yet, and a mount learned since (MacroUsableHere reads both).
 local usableMemo = setmetatable({}, { __mode = "k" })
 
--- KnownForm, SpellKnownHere and SlotUsable are private to UsableSlots, and
--- are scoped so they cost no main-chunk local: as one file the module's main
--- chunk was at Lua's ceiling of 200 locals, and merging two features into it
--- went over. usableMemo stays outside the block -- PushAllPalettes wipes it.
+-- Scoped so SlotUsable and the two parent helpers cost no main-chunk local:
+-- this chunk sits at Lua's 200-local cap.
 do
--- Is this one spell id in either of this character's books, player or pet?
-local function KnownForm(sid)
-    return (sid and sid > 0)
-        and (IsPlayerSpell(sid)
-             or (C_SpellBook and C_SpellBook.IsSpellKnownOrInSpellBook
-                 and C_SpellBook.IsSpellKnownOrInSpellBook(sid)))
-        or false
-end
-
--- Whether this character's books hold the spell in ANY of its forms: the
--- stored id, its talent override, and its base form. Generous on purpose --
--- hiding a castable entry is a worse failure than drawing a dead one, so
--- every form is checked before answering no, and a malformed id answers yes
--- and leaves the slot to render as the placeholder it always was.
-local function SpellKnownHere(id)
-    if type(id) ~= "number" or id <= 0 then return true end
-    if KnownForm(id) then return true end
-    local ovr = C_SpellBook and C_SpellBook.FindSpellOverrideByID
-        and C_SpellBook.FindSpellOverrideByID(id)
-    if ovr ~= id and KnownForm(ovr) then return true end
-    local base = C_Spell.GetBaseSpell and C_Spell.GetBaseSpell(id)
-    return base ~= id and KnownForm(base)
-end
+local SpellKnownHere, MacroUsableHere = EllesmereUI.SpellKnownHere, EllesmereUI.MacroUsableHere
 
 -- Can this character do anything with the slot? Only the kinds that resolve
 -- against one character's own kit are tested -- another class's
 -- specialization, a profession position this character does not reach, a
--- spell no book here holds, a macro this character does not have, a
--- resurrection this class has none of. Everything else (items, toys,
--- mounts, pets, markers, nested menus) is account-wide or self-resolving
--- and stays.
+-- spell no book here holds, a macro this character lacks or whose spells it
+-- knows none of, a resurrection this class has none of. Everything else
+-- (items, toys, mounts, pets, markers, nested menus) is account-wide or
+-- self-resolving and stays.
 local function SlotUsable(slot)
     local k = slot and slot.kind
     if k == "spec" or k == "dynamicspec" then
@@ -244,9 +310,15 @@ local function SlotUsable(slot)
     elseif k == "spell" then
         return SpellKnownHere(tonumber(slot.id))
     elseif k == "macro" then
-        return GetMacroInfo(slot.name or slot.id) ~= nil
+        return MacroUsableHere(slot.name or slot.id)
     elseif k == "outfit" then
         return ns.OutfitInfo(slot) ~= nil
+    elseif k == "equipmentset" then
+        return ns.EquipmentSetInfo(slot) ~= nil
+    elseif k == "emote" then
+        -- A token this client has no command for: saved on another build, or
+        -- by an emote since retired. It would fire nothing.
+        return ns.EmoteCommand(slot) ~= nil
     elseif k == "panel" then
         -- The one kind whose availability is the CLIENT's rather than the
         -- character's: Housing arrived in 12.0 and the Shop is not in every
@@ -265,12 +337,25 @@ local function SlotUsable(slot)
     return true
 end
 
+-- Nested palette slots inside a nest fire nothing (one level), so they never count.
+local function NestOffersAny(child)
+    local palette = ReadPalette(child)
+    if not palette then return false end
+    local cp = I.PA(child)
+    local all = cp and cp.hideUnusable == false
+    for _, slot in ipairs(palette.slots) do
+        if slot.kind ~= "palette" and (all or SlotUsable(slot)) then return true end
+    end
+    return false
+end
+
 -- The entries of the palette this character can use ("Hide Unavailable
 -- Actions"). A view, never a mutation: returns the stored array itself while
 -- nothing is filtered, and a fresh dense array otherwise -- the stored slots
 -- keep every entry for the characters that CAN use them. A nested palette
--- that does not load in this spec (Assign to Spec) is left out whatever the
--- setting says; with it off, everything else stays.
+-- that does not load in this spec (Assign to Spec), or that would open with
+-- nothing this character can use under its own setting, is left out whatever
+-- this palette's setting says; with it off, everything else stays.
 function UsableSlots(palette, p)
     local slots = palette and palette.slots
     if not slots then return slots end
@@ -283,7 +368,7 @@ function UsableSlots(palette, p)
         local keep
         if slot.kind == "palette" then
             local child = ChildIndex(slot)
-            keep = not child or ns.PaletteActive(child)
+            keep = not child or (ns.PaletteActive(child) and NestOffersAny(child))
         else
             keep = all or SlotUsable(slot)
         end
@@ -323,7 +408,7 @@ local function ResolveAction(slot, p)
 
     if k == "spell" then
         if type(slot.id) ~= "number" then return nil end
-        return "spell", "spell", slot.id
+        return "spell", "spell", SlotRank(slot)
 
     elseif k == "dynamicprofession" then
         -- Resolved to the CURRENT position's spell every time the
@@ -342,10 +427,20 @@ local function ResolveAction(slot, p)
         if type(slot.id) ~= "number" then return nil end
         return "toy", "toy", slot.id
 
+    elseif k == "randomhearth" then
+        local kind, id = Hearth.Current()
+        if kind == "toy" then return "toy", "toy", id end
+        return "item", "item", "item:" .. id
+
     elseif k == "outfit" then
         local info = ns.OutfitInfo(slot)
         if not info then return nil end
         return "outfit", "outfit-index", info.playerFacingOutfitIndex
+
+    elseif k == "equipmentset" then
+        local name = ns.EquipmentSetInfo(slot)
+        if not name then return nil end
+        return "equipmentset", "equipmentset", name
 
     elseif k == "macro" then
         -- Stored by name so reordering the macro list doesn't repoint the
@@ -492,6 +587,14 @@ local function ResolveAction(slot, p)
         -- that keeps a cycle predictable.
         local steps = CycleSteps(k)
         return "macro", "macrotext", steps[CycleNext(slot)], "macro"
+
+    elseif k == "emote" then
+        -- The client's own command for the token, in the client's language;
+        -- see the Emotes block in EUI_Quickdraw_Slots.lua. Aimed at the target
+        -- when there is one, exactly as the typed command would be.
+        local text = ns.EmoteCommand(slot)
+        if not text then return nil end
+        return "macro", "macrotext", text, "macro"
     end
 
     return nil
@@ -546,6 +649,24 @@ end
 -- rather than a path, so the two cannot be compared without this.
 local QUESTION_MARK_ID = GetFileIDFromPath and GetFileIDFromPath(QUESTION_MARK)
 
+-- A macro action's index: by macro NAME resolved to an index, which is the
+-- pairing the rest of the suite settled on (EllesmereUICooldownManager.lua:
+-- 6986-6992): the id a macro action carries is not reliably a macro index, and
+-- GetMacroSpell / GetMacroItem want the index.
+function ns.MacroIndex(nameOrIndex)
+    if not nameOrIndex then return nil end
+    local index = nameOrIndex
+    if type(index) ~= "number" then index = GetMacroIndexByName(index) end
+    if not index or index <= 0 then return nil end
+    return index
+end
+
+-- A mount's summon spell; slot.id is a mountID, never a spellID.
+function ns.MountSpellID(slot)
+    if slot.spellID or type(slot.id) ~= "number" then return slot.spellID end
+    return (select(2, C_MountJournal.GetMountInfoByID(slot.id)))
+end
+
 -- The icon for what a macro would fire RIGHT NOW, or nil to fall back to the
 -- icon the macro was saved with.
 --
@@ -560,16 +681,11 @@ local QUESTION_MARK_ID = GetFileIDFromPath and GetFileIDFromPath(QUESTION_MARK)
 -- resolving over the top of it would take the choice away. It also makes this
 -- safe whichever of the two things GetMacroInfo does -- return the saved icon,
 -- or resolve the dynamic one itself -- because in the resolving case a "?" macro
--- never reaches here with a question mark to begin with.
---
--- By macro NAME resolved to an index, which is the pairing the rest of the suite
--- settled on (EllesmereUICooldownManager.lua:6986-6992): the id a macro action
--- carries is not reliably a macro index, and these two want the index.
+-- never reaches here with a question mark to begin with. The index comes from
+-- ns.MacroIndex above.
 local function MacroIcon(nameOrIndex)
-    if not nameOrIndex then return nil end
-    local index = nameOrIndex
-    if type(index) ~= "number" then index = GetMacroIndexByName(index) end
-    if not index or index <= 0 then return nil end
+    local index = ns.MacroIndex(nameOrIndex)
+    if not index then return nil end
 
     local spellID = GetMacroSpell(index)
     if spellID then
@@ -608,8 +724,18 @@ local function SlotDisplay(slot)
     local k = slot.kind
 
     if k == "spell" then
-        local info = C_Spell.GetSpellInfo(slot.id)
-        if info then return info.iconID or QUESTION_MARK, info.name end
+        local id = SlotRank(slot)
+        local info = C_Spell.GetSpellInfo(id)
+        if info then
+            local name = info.name
+            -- A pinned rank is named with it ("Shadow Bolt (Rank 3)"); nothing
+            -- else tells it from the entry that follows the highest rank.
+            if slot.rankPinned and EllesmereUI.IS_FOREVER then
+                local sub = C_Spell.GetSpellSubtext(id)
+                if sub and sub ~= "" then name = name .. " (" .. sub .. ")" end
+            end
+            return info.iconID or QUESTION_MARK, name
+        end
 
     elseif k == "item" then
         if type(slot.id) ~= "number" then return QUESTION_MARK, slot.name end
@@ -622,10 +748,26 @@ local function SlotDisplay(slot)
         local _, name, icon = C_ToyBox.GetToyInfo(slot.id)
         return icon or QUESTION_MARK, name or slot.name
 
+    elseif k == "randomhearth" then
+        -- The hearthstone this open rolled, like the last-mount entry draws
+        -- the mount it would summon. The entry's own name stands in until the
+        -- toy's data has loaded.
+        local kind, id = Hearth.Current()
+        if kind == "toy" then
+            local _, name, icon = C_ToyBox.GetToyInfo(id)
+            return icon or QUESTION_MARK, name or "Random Hearthstone"
+        end
+        local _, _, _, _, icon = C_Item.GetItemInfoInstant(id)
+        return icon or QUESTION_MARK, C_Item.GetItemInfo(id) or "Random Hearthstone"
+
     elseif k == "outfit" then
         local info = ns.OutfitInfo(slot)
         return ns.OutfitIcon(info) or ns.OutfitIcon(slot) or QUESTION_MARK,
                (info and info.name) or slot.name or "Outfit"
+
+    elseif k == "equipmentset" then
+        local name, icon = ns.EquipmentSetInfo(slot)
+        return icon or slot.icon or QUESTION_MARK, name or slot.name or "Equipment Set"
 
     elseif k == "macro" then
         local nameOrIndex = slot.name or slot.id
@@ -642,6 +784,10 @@ local function SlotDisplay(slot)
         -- slot.icon may be a { atlas = ... } table (the Pings preset stores
         -- one verbatim); SetIconTexture/ApplyIconCrop render both forms.
         return slot.icon or QUESTION_MARK, slot.name or "Macro"
+
+    elseif k == "emote" then
+        -- One glyph for every emote; PaintCell writes the name onto it.
+        return ns.EMOTE_ICON, ns.EmoteName(slot) or "Emote"
 
     elseif k == "dynamicrez" then
         -- The spell it would cast, not a fixed emblem: the entry is worth
@@ -820,13 +966,52 @@ ns.SlotDisplay = SlotDisplay
 local function SlotSpellID(slot)
     if not slot then return nil end
     if slot.kind == "spell" then
-        return type(slot.id) == "number" and slot.id or nil
+        return type(slot.id) == "number" and SlotRank(slot) or nil
     elseif slot.kind == "dynamicrez" then
         return Rez.SpellNow()
     elseif slot.kind == "dynamicprofession" then
         return ns.ProfessionSpellFor(slot)
     end
     return nil
+end
+
+-- The itemID an entry's live state is read from, for the item-backed kinds.
+-- A toy's id IS its itemID. Random Hearthstone answers this open's pick.
+local function SlotItemID(slot)
+    local k = slot and slot.kind
+    if k == "item" or k == "toy" then
+        return type(slot.id) == "number" and slot.id or nil
+    elseif k == "randomhearth" then
+        local _, id = Hearth.Current()
+        return id
+    end
+    return nil
+end
+
+-- Fills an owned tooltip with the entry's game tooltip, or its name where it has none.
+function ns.SlotTooltip(tt, slot)
+    local spellID, itemID, kind = SlotSpellID(slot), SlotItemID(slot), slot.kind
+    if kind == "randomhearth" then kind = Hearth.Current() end
+    if spellID then
+        tt:SetSpellByID(spellID)
+    elseif itemID then
+        if kind == "toy" then tt:SetToyByItemID(itemID) else tt:SetItemByID(itemID) end
+    elseif kind == "mount" then
+        local mountSpell = ns.MountSpellID(slot)
+        if mountSpell then tt:SetMountBySpellID(mountSpell) end
+    elseif kind == "macro" then
+        local index = ns.MacroIndex(slot.name or slot.id)
+        if index then
+            local macroSpell = GetMacroSpell(index)
+            local link = not macroSpell and GetMacroItem and select(2, GetMacroItem(index))
+            if macroSpell then tt:SetSpellByID(macroSpell) elseif link then tt:SetHyperlink(link) end
+        end
+    end
+    if tt:NumLines() > 0 then return true end
+    local _, name = SlotDisplay(slot)
+    if not name or name == "" then return false end
+    tt:SetText(EllesmereUI.L(name))
+    return true
 end
 
 -- Display data the client only has once it has been ASKED for: GetSpellInfo
@@ -849,8 +1034,9 @@ function ns.SlotDataReady(slot)
     -- A toy's id IS its itemID, so the two kinds share the one cache. An item's
     -- icon comes off the client's own table and is right either way; its NAME
     -- is what the load is for, and the hub caption reads that.
-    if k == "item" or k == "toy" then
-        return type(slot.id) ~= "number" or C_Item.IsItemDataCachedByID(slot.id)
+    if k == "item" or k == "toy" or k == "randomhearth" then
+        local id = SlotItemID(slot)
+        return not id or C_Item.IsItemDataCachedByID(id)
     end
 
     -- Every other kind reads a client-side table -- the mount journal, the pet
@@ -863,8 +1049,9 @@ end
 -- the request again with each one.
 function ns.WarmSlot(slot)
     if ns.SlotDataReady(slot) then return false end
-    if slot.kind == "item" or slot.kind == "toy" then
-        C_Item.RequestLoadItemDataByID(slot.id)
+    local itemID = SlotItemID(slot)
+    if itemID then
+        C_Item.RequestLoadItemDataByID(itemID)
     else
         C_Spell.RequestLoadSpellData(SlotSpellID(slot))
     end
@@ -880,7 +1067,7 @@ local function SlotCooldown(slot)
         if k == "mount" then
             -- No falling back to slot.id here: that is a mountID, and looking
             -- a mountID up as a spellID reports some unrelated spell's cooldown.
-            id = slot.spellID or select(2, C_MountJournal.GetMountInfoByID(slot.id))
+            id = ns.MountSpellID(slot)
         elseif k == "outfit" then
             id = Constants.TransmogOutfitDataConsts.EQUIP_TRANSMOG_OUTFIT_MANUAL_SPELL_ID
         else
@@ -892,9 +1079,10 @@ local function SlotCooldown(slot)
             -- hand a boolean to CooldownFrame_Set.
             return (C_Spell.GetSpellCooldownDuration(id))
         end
-    elseif k == "item" or k == "toy" then
-        if slot.id and C_Item.GetItemCooldown then
-            return nil, C_Item.GetItemCooldown(slot.id)
+    elseif k == "item" or k == "toy" or k == "randomhearth" then
+        local id = SlotItemID(slot)
+        if id and C_Item.GetItemCooldown then
+            return nil, C_Item.GetItemCooldown(id)
         end
     end
     return nil
@@ -985,9 +1173,20 @@ local USABILITY_TINT = {
 -- palette is exactly what that produced. The toy box itself draws no
 -- usability tint -- Blizzard_ToyBox.lua desaturates only UNCOLLECTED toys --
 -- and the cooldown swipe already tells the one thing a toy has to tell.
+-- The kinds that can carry a tint: every kind with a branch below. Any other
+-- answers nil at once, and a live menu re-reads only these (SlotHasTint, the
+-- tint watch in EUI_Quickdraw_Live.lua). A new branch adds its kind here.
+local TINT_KINDS = { spell = true, dynamicrez = true, item = true, outfit = true,
+                     equipmentset = true, mount = true, lastmount = true, randommount = true }
+
+local function SlotHasTint(slot)
+    return slot ~= nil and TINT_KINDS[slot.kind] == true
+end
+
 local function SlotUsability(slot)
     if not slot then return nil end
     local k = slot.kind
+    if not TINT_KINDS[k] then return nil end
 
     if k == "spell" or k == "dynamicrez" then
         local id = SlotSpellID(slot)
@@ -1014,6 +1213,9 @@ local function SlotUsability(slot)
     elseif k == "outfit" then
         return InCombatLockdown() and "UNUSABLE" or nil
 
+    elseif k == "equipmentset" then
+        if InCombatLockdown() or not ns.EquipmentSetInfo(slot) then return "UNUSABLE" end
+
     elseif k == "mount" or k == "lastmount" or k == "randommount" then
         -- The Mount Journal's own answer, the one behind its Summon button's
         -- "You can't mount here" line, indoors counted (checkIndoors): plain
@@ -1024,6 +1226,8 @@ local function SlotUsability(slot)
         -- indoors or in combat -- the test the last-mount entry falls back to
         -- before a mount is tracked, or when the journal answers nothing (its
         -- getter may return nothing).
+        -- The journal still answers usable on a flight path, so ask the taxi.
+        if UnitOnTaxi("player") then return "UNUSABLE" end
         if k == "randommount" then
             return (IsIndoors() or InCombatLockdown()) and "UNUSABLE" or nil
         end
@@ -1055,6 +1259,10 @@ local function SlotFromCursor()
         -- that would store a slot number as a spellID and silently create a
         -- slot that casts the wrong thing.
         if type(c) ~= "number" then return nil end
+        -- A lower rank than the highest known one is kept as that rank.
+        if EllesmereUI.IS_FOREVER and TopRank(c) ~= c then
+            return { kind = "spell", id = c, rankPinned = true }
+        end
         return { kind = "spell", id = c }
 
     elseif cursorType == "item" then
@@ -1104,7 +1312,9 @@ end
 ns.SlotFromCursor = SlotFromCursor
 
 I.FireInsecure, I.ResolveAction, I.Rez = FireInsecure, ResolveAction, Rez
+I.Hearth = Hearth
 I.SlotCooldown, I.SlotCount, I.SlotDisplay = SlotCooldown, SlotCount, SlotDisplay
 I.SlotUsability, I.USABILITY_TINT, I.usableMemo = SlotUsability, USABILITY_TINT, usableMemo
+I.SlotHasTint = SlotHasTint
 I.UsableSlots = UsableSlots
 I.broken = false

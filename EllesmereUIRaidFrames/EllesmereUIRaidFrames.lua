@@ -6,7 +6,7 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 --  Secret-value-safe absorb shields matching UnitFrames visuals.
 -------------------------------------------------------------------------------
 local ADDON_NAME, ns = ...
-if not (EllesmereUI and EllesmereUI._ModuleNS and EllesmereUI.NewCombatQueue and EllesmereUI.SetFrameScale and EllesmereUI.HideFrame) then EUI_CLIENT_BLOCKED = true; return end -- stale-parent guard: a partially updated install (old parent, new child) goes dormant via the line-1 failsafe instead of erroring (the Blizzard raid and party frame suppression hides and scales through the parent's HideFrame and SetFrameScale)
+if not (EllesmereUI and EllesmereUI._ModuleNS and EllesmereUI.NewInternals and EllesmereUI.NewCombatQueue and EllesmereUI.SetFrameScale and EllesmereUI.HideFrame and EllesmereUI._Pool and EllesmereUI.NewFrameData and EllesmereUI.AbbreviateValue and EllesmereUI.IsZeroValue and EllesmereUI.FormatFullValue and EllesmereUI.FormatFullAmount and EllesmereUI.TextTags and EllesmereUI.TextTags.Sample and EllesmereUI.UnitNameFormat and EllesmereUI.OwnSurnameHidden and EllesmereUI.ApplyModuleFontFamily and EllesmereUI.SetFontFamily and EllesmereUI.UIScaledAlpha and EllesmereUI.OnUIAlphaChanged and EllesmereUI.PREVIEW_ROSTER and EllesmereUI.SetLeftClickTarget and EllesmereUI.GetSecureTargetMacro and EllesmereUI.ForeverFamilyAura and EllesmereUI.RoundAuraOverlay and EllesmereUI.RoundedAttach and EllesmereUI.GetBorderGradientPainter and EllesmereUI.PaintBorderGradientSpan and EllesmereUI.Gradient and EllesmereUI.GradientEndColor and EllesmereUI.Motion and EllesmereUI.SpecOverrides_OverrideTileBlock and EllesmereUI.CropFactor and EllesmereUI.CropTexCoords and EllesmereUI.CropRow and EllesmereUI.PortraitVeilSplit and EllesmereUI.MacroUsableHere) then EUI_CLIENT_BLOCKED = true; return end -- stale-parent guard: a partially updated install (old parent, new child) goes dormant via the line-1 failsafe instead of erroring (the Blizzard raid and party frame suppression hides and scales through the parent's HideFrame and SetFrameScale, and the health texts format through the parent's AbbreviateValue, the [absorb:abr] tags blank at zero through its IsZeroValue, the full-number tags format through its FormatFullValue and FormatFullAmount, the custom text preview its TextTags.Sample, and the Name Format asks its UnitNameFormat, and the [name:last] and [target:last] tags its OwnSurnameHidden, and the texts that show names take their font family through its ApplyModuleFontFamily and SetFontFamily, and the 3D portraits follow a faded UI through its UIScaledAlpha and OnUIAlphaChanged, and the preview names its members from its PREVIEW_ROSTER, and the unit buttons' left-click target comes from its SetLeftClickTarget, and click casting's target bindings take their macro from its GetSecureTargetMacro, and the WoW Forever Missing Buffs indicator reads a member's buffs through its ForeverFamilyAura, and the filter and pandemic borders of rounded aura icons round through its RoundAuraOverlay, and the Health Bar Color, Background Color and dispel overlay tints join a rounded frame through its RoundedAttach, and a gradient cell or Player Group Label border takes its painter from its GetBorderGradientPainter and Compact Mode's dividers their share of it through its PaintBorderGradientSpan; the health fill, background, power fill and status color Gradients paint through its Gradient, and the border, health fill, background and Player Group Label border Gradients' End modes take their color from its GradientEndColor; the Debuff Manager's and the Buff Manager's Cropped Icons take their height and texcoords from its CropFactor and CropTexCoords, and the Buff Manager's Adjust Crop row is its CropRow; the threat border and the ready check icon register for Relaxed Animations with its Motion; the Buff and Debuff Manager sidebars' Overrides tiles ask its SpecOverrides_OverrideTileBlock whether a group can apply to the current spec; the party Health Bar Overlay splits the Fill Opacity through its PortraitVeilSplit; the Click Casting macro lists leave out the macros this character cannot cast through its MacroUsableHere)
 EllesmereUI._ModuleNS[ADDON_NAME] = ns  -- LOD options files read this module ns via the registry
 
 local ERF = EllesmereUI.Lite.NewAddon(ADDON_NAME)
@@ -48,7 +48,8 @@ end
 --  icons, Buff Manager icons/squares/bars) share one band ABOVE the
 --  threat/dispel/base border so the threat border renders behind them; each
 --  aura unit renders children (cooldown/border/text) up to +5 above base.
---  Bottom to top: base border (+8/strips +9) -> hover/target/aggro raise (LVL_RAISE,
+--  Bottom to top: base border (+8/strips +9) -> dispel ring and Buff Manager
+--  Frame Border (LVL_RAISE - 1, strips +10) -> hover/target/aggro raise (LVL_RAISE,
 --  strips +11, covering base/threat/dispel border strips) -> text band
 --  (LVL_TEXT: name/health text, role icon, leader crown) -> aura band ->
 --  marker carrier (also hosts ready-check/summon/rez icons). The raise sits
@@ -60,9 +61,10 @@ end
 -------------------------------------------------------------------------------
 ns.LVL_DISPEL_OVERLAY = 7  -- Blizzard private-aura dispel gradient: below the border (+8) and name/health text (LVL_TEXT) so it renders BEHIND them (like the regular dispel overlay), but above the health bar so it stays visible. Per-slot private-aura icons stay above at LVL_AURA.
 ns.LVL_ROLE_BEHIND = 7  -- role icon with Show Behind Border: just under the base border (+8; strips +9)
-ns.LVL_RAISE  = 10   -- hover/target/aggro-recolor border (strips +11: above base strips +9;
-                     -- ties threat/dispel strips +11 but the raise container is
-                     -- created later so it wins). MUST stay below ns.LVL_TEXT:
+ns.LVL_RAISE  = 10   -- hover/target/aggro-recolor border (strips +11: above base strips +9
+                     -- and the dispel / Buff Manager border strips +10; ties threat
+                     -- strips +11 but the raise container is created later so it
+                     -- wins). MUST stay below ns.LVL_TEXT:
                      -- UpdateBorder creates strips lazily AFTER the text
                      -- carriers, so a tie with text puts the border on top.
 ns.LVL_TEXT   = 12   -- text band: name/health text, role icon, leader crown;
@@ -298,6 +300,8 @@ local REZ_SPELL_BY_CLASS = {
     WARLOCK     = 20707,   -- Soulstone
     EVOKER      = 361227,  -- Return
 }
+-- WoW Forever has no Intercession; Redemption rank 1 is the Paladin's rez there.
+if EllesmereUI.IS_FOREVER then REZ_SPELL_BY_CLASS.PALADIN = 7328 end
 local _, playerClassToken = UnitClass("player")
 local playerRezSpell = REZ_SPELL_BY_CLASS[playerClassToken]
 
@@ -333,8 +337,10 @@ local defaults = {
         raidCompactMode  = false,
         raidGridMode     = false,
         partyCompactMode = false,
-        groupGrowth      = "RIGHT",  -- "DOWN", "UP", "RIGHT", "LEFT", "DOWNRIGHT" (grid: ns._RF_GRID_ROWS per column)
+        groupGrowth      = "RIGHT",  -- "DOWN", "UP", "RIGHT", "LEFT", grids "DOWNRIGHT" / "RIGHTDOWN" (wrap every groupGridSize)
+        groupGridSize    = 2,        -- grid flows: groups per column (DOWNRIGHT) or per row (RIGHTDOWN) before wrapping
         unitGrowth       = "DOWN",   -- any direction; same-axis as groupGrowth = one continuous line
+        groupGrowthCentered = false, -- center the shown groups in the mover box along the group axis (not for grid flows)
         sortMode         = "ROLE",   -- "INDEX" (by group) or "ROLE" (by assigned role)
         roleOrder        = { "TANK", "HEALER", "DAMAGER" },
         prioritizeClass  = false,    -- sort by class within the main sort (raid)
@@ -390,7 +396,14 @@ local defaults = {
             raid  = false,
             position = "right",   -- "left" | "right" | "free" | "owner" (Beside Owner, Party tab)
             freePos  = { x = 100, y = -200 },
-            healthColor = { r = 23/255, g = 172/255, b = 49/255 },
+            -- Fill Color: healthColorMode ("class" | "dark" | "classic" | "custom" | "customDynamic")
+            -- has no default: unset, the pets follow the Dark Mode of the frames beside them
+            -- and are otherwise their own color (healthColor); a pick is saved only where it
+            -- differs from that.
+            healthColor     = { r = 23/255, g = 172/255, b = 49/255 },
+            dynamicColor100 = { r = 0, g = 1, b = 0 },
+            dynamicColor50  = { r = 0xEC/255, g = 0xEC/255, b = 0x32/255 },
+            dynamicColor0   = { r = 0xE3/255, g = 0x30/255, b = 0x30/255 },
             extraWidth  = 0,      -- size offset on top of the party or raid frame size
             extraHeight = 0,
         },
@@ -400,7 +413,7 @@ local defaults = {
             mode       = "none",   -- "none" | "party" | "raid" | "both"
             textSize   = 12,
             spacing    = 2,        -- vertical space between rows
-            showNames  = true,     -- raid only; party shows the number alone
+            showNames  = true,     -- true/nil = raid only | false = never | "always"
             classNames = true,     -- class colored names
             align      = "LEFT",   -- "LEFT" | "CENTER" | "RIGHT"
             growth     = "DOWN",   -- "DOWN" | "UP" (row stacking direction)
@@ -409,12 +422,22 @@ local defaults = {
             -- unlockPos: saved by unlock mode (RF_HealerMana element)
         },
 
+        -- Player Group Label (Extras); unset style keys follow the raid frames.
+        playerGroup = {
+            enabled = false,
+            format  = "number", -- "number" | "full"
+            padding = 4,
+            -- width/height: nil = content-sized; unlockPos: saved by unlock
+            -- mode (RF_PlayerGroup element)
+        },
+
         -- Position (saved by unlock mode)
         unlockPos        = nil,
 
         -- Health bar
         healthBarTexture = "atrocity",
         healthBarOpacity = 100,
+        textureBg = false,  -- Textured Background (Health Bar Fill cog)
         healthColorMode  = "class",  -- "class", "dark", "classic", "custom", "customDynamic", "classReactive"
         customFillColor  = { r = 37/255, g = 193/255, b = 29/255 },
         -- Custom Dynamic Colors: health-percent gradient stops; defaults match
@@ -422,6 +445,8 @@ local defaults = {
         dynamicColor100  = { r = 0, g = 1, b = 0 },   -- full health
         dynamicColor50   = { r = 1, g = 1, b = 0 },   -- half health
         dynamicColor0    = { r = 1, g = 0, b = 0 },   -- empty health
+        dynamicLow       = 0,     -- health % at or below which the 0% color holds (0-20)
+        dynamicHigh      = 100,   -- health % at or above which the 100% color holds (80-100)
         customBgColor    = { r = 17/255, g = 17/255, b = 17/255 },
         bgClassColored   = false,
         bgDarkness       = 50,
@@ -472,7 +497,7 @@ local defaults = {
         namePosition     = "topleft", -- "topleft", "top", "topright", "left", "center", "right", "bottomleft", "bottom"
         nameOffsetX      = 0,
         nameOffsetY      = 0,
-        -- Level Text: the unit's level in front of the name, or on its own spot in the name's colour
+        -- Level Text: the unit's level in front of the name, or on its own spot in the name's color
         -- (Health Text's host). None = nothing built.
         levelTextSize      = 10,
         levelTextPosition  = ns.RF_LEVEL_DEFAULT,  -- "name" ("60 Name"), "nameDiv" ("60 | Name"), "none" or a 9-point spot
@@ -505,6 +530,10 @@ local defaults = {
         -- Border (unified style/size, recolored by state -- matches Unit Frames)
         borderSize       = 1,
         borderColor      = { r = 0, g = 0, b = 0 },
+        borderClassColored = false,
+        borderGradientEnabled = false,
+        borderGradientDir = "HORIZONTAL",
+        borderGradientColor = { r = 0.20, g = 0.20, b = 0.80 },
         borderAlpha      = 1,
         borderTexture    = "solid",
         borderBehind     = false,
@@ -529,7 +558,9 @@ local defaults = {
         healAbsorbStyle  = "clean",
         healAbsorbOpacity = 75,
         healAbsorbColor  = { r = 0.8, g = 0.15, b = 0.15 },
-        healPrediction   = false,
+        -- On for WoW Forever only (per-client default); profiles made before keep
+        -- it off (rf_heal_prediction_forever_existing_v1, EllesmereUI_Migration.lua).
+        healPrediction   = (EllesmereUI.IS_FOREVER == true),
         healPredOpacity  = 75,
         healPredColor    = { r = 102/255, g = 243/255, b = 102/255 },
         -- Absorb / heal absorb placement, independent per bar: "overlay" (over
@@ -569,6 +600,10 @@ local defaults = {
         roleIconOffsetX  = 0,
         roleIconOffsetY  = 0,
         roleIconHideInCombat = false,
+        roleIconOnNameBar = false,     -- Attach Role Icons: on the Top Name Bar, with its own position/offsets
+        roleNameBarPosition = "left",
+        roleNameBarOffsetX = 0,
+        roleNameBarOffsetY = 0,
         roleIconBehindBorder = false,  -- drop the carrier below the normal border so borders draw over the icon
         showRoleForTank    = true,
         showRoleForHealer  = true,
@@ -597,6 +632,8 @@ local defaults = {
         showReadyCheck   = true,
         showSummonPending = true,
         showIncomingRez  = true,
+        showInOtherPhase = false,
+        showInOtherParty = false,
         readyCheckSize   = 20,
         readyCheckPosition = "center",  -- "topleft", "top", "topright", "left", "center", "right", "bottomleft", "bottom"
         readyCheckOffsetX  = 0,
@@ -641,7 +678,7 @@ local defaults = {
 
         -- Dispels
         dispelBorderSize = 0,
-        dispelOverlay    = "fill",   -- "none", "fill", "full", "gradient", "gradient_sharp"
+        dispelOverlay    = "fill",   -- "none", "fill", "full", "gradient", "gradient_sharp", "gradient_reverse"
         dispelOverlayOpacity = 100,
         dispelShowAll             = true,   -- true = highlight any dispellable debuff; false = only player-dispellable
         dispelOverlayPosition     = 0,      -- 0=Top, 1=Bottom, 2=Left (aura-organization-type for private aura dispel container)
@@ -754,7 +791,7 @@ local defaults = {
 
         -- Range & misc
         oorAlpha         = 0.4,
-        -- showTooltip is the on/off fallback the "Show Raid Frames Tooltip"
+        -- showTooltip is the on/off fallback the "Show Raid & Party Frames Tooltip"
         -- dropdown derives from (ns._ResolveTooltipMode); picking an option writes
         -- tooltipMode = always|outOfCombat|outOfBossCombat|never. Raid/party only.
         showTooltip      = true,
@@ -778,11 +815,16 @@ local defaults = {
         -- Party target frames (Party tab PARTY TARGETS section): party only, one value under
         -- every style. partyTargetPosition nil = beside stacked frames, below horizontal ones.
         partyTargetIncludeSelf     = false,     -- your own target beside your frame too
-        partyTargetHealthColorMode = "class",   -- "class" | "dark" | "classic" | "custom"
+        partyTargetHealthColorMode = "class",   -- "class" | "dark" | "classic" | "custom" | "customDynamic"
         partyTargetCustomFillColor = { r = 37/255, g = 193/255, b = 29/255 },
+        partyTargetDynamicColor100 = { r = 0, g = 1, b = 0 },
+        partyTargetDynamicColor50  = { r = 0xEC/255, g = 0xEC/255, b = 0x32/255 },
+        partyTargetDynamicColor0   = { r = 0xE3/255, g = 0x30/255, b = 0x30/255 },
         partyTargetBgClassColored  = false,
         partyTargetCustomBgColor   = { r = 17/255, g = 17/255, b = 17/255 },
         partyTargetBgDarkness      = 50,
+        partyTargetTextClassColored = false,
+        partyTargetCustomTextColor = { r = 1, g = 1, b = 1 },
         partyTargetOffsetX         = 0,         -- -100..100
         partyTargetOffsetY         = 0,
         partyTargetWidth           = 70,
@@ -797,12 +839,14 @@ local defaults = {
         partyHorizontal   = false,
         partyFlipGrowth   = false,  -- false=default growth, true=DOWN->UP / RIGHT->LEFT flip, "centered"=stack centered in the 5-slot container
         partyHideSelf     = false,
+        -- With Hide Self, your own pet hides too (Hide Self's cog); off keeps it in the slot after the last frame.
+        partyHideSelfPet  = false,
         partyUnlockPos    = nil,
         -- Party mirror of autoResizeTrackedBuffs ("Auto Resize Icons", Party tab); nil = on.
         partyAutoResizeTrackedBuffs = true,
         -- Party portrait (Party tab PORTRAIT section, EUI_RaidFrames_Portrait.lua):
         -- party only, one value under every style. Off by default.
-        partyPortraitStyle       = "none",      -- "none" | "attached" | "detached"
+        partyPortraitStyle       = "none",      -- "none" | "attached" | "detached" | "barOverlay"
         partyPortraitMode        = "2d",        -- Art Style: "2d" | "3d" | "class"
         partyPortraitClassStyle  = "modern",    -- class art set
         partyPortraitSide        = "left",      -- left|right|top|insideleft|insideright|insidecenter
@@ -815,8 +859,10 @@ local defaults = {
         partyPortraitBorderOpacity = 100,       -- 0..100
         partyPortraitBorderSize  = 7,           -- 1..7
         partyPortraitArtScale    = 100,         -- 2D Zoom 50..100
-        partyPortrait3dZoom      = 100,         -- 3D Zoom 100..500 (above 300: whole character)
+        partyPortrait3dZoom      = 100,         -- 3D Zoom 30..500 (above 300: whole character)
         partyPortraitCharScale   = 100,         -- Character Size % 50..200 (Inside, 3D)
+        partyPortraitOverlayOpacity = 25,       -- 5..100 (Health Bar Overlay, 3D)
+        partyPortraitOverlayOffsetZ = 0,        -- -50..50 (Health Bar Overlay, 3D)
     }
 }
 
@@ -1045,12 +1091,7 @@ end
 
 -- FFD: external weak-keyed lookup for state on header-managed buttons
 -- (SecureGroupHeader buttons are Blizzard-owned, never write custom keys)
-local FFD = setmetatable({}, { __mode = "k" })
-local function GetFFD(frame)
-    local d = FFD[frame]
-    if not d then d = {}; FFD[frame] = d end
-    return d
-end
+local FFD, GetFFD = EllesmereUI.NewFrameData()
 
 -------------------------------------------------------------------------------
 --  Physical pixel snapping. PP.Scale uses PanelPP.mult, which can be 1 even
@@ -1071,9 +1112,13 @@ local function PixelSnap(value)
 end
 
 -------------------------------------------------------------------------------
---  Font helper (matches UF/CDM pattern)
+--  Font helper. The frames' texts show other players' names, so they take the
+--  module font as a font family: the font draws the letters it has and the
+--  client's own faces draw Cyrillic, Korean and Chinese. A plain SetFont would
+--  pin a string's face for good, so every font write to these strings goes
+--  through here.
 -------------------------------------------------------------------------------
-local function ApplyFont(fs, size) EllesmereUI.ApplyModuleFont(fs, nil, size, "raidFrames") end
+local function ApplyFont(fs, size) EllesmereUI.ApplyModuleFontFamily(fs, nil, size, "raidFrames") end
 
 -------------------------------------------------------------------------------
 --  Health bar texture helpers
@@ -1174,13 +1219,40 @@ function ns.RF_CustomBorderOn(s)
     return ns.RF_EffBorderSize(s) > 0
 end
 
+-- The aggro border's corners round with a rounded frame's (owner report
+-- 2026-12-01: hover and target, which recolor the frame's own border, rounded;
+-- the aggro border, a border of its own on tf, stood square past the frame's
+-- corners). tf goes through the rounding engine as an owner of its own, with
+-- no body and itself as the border, so its red strips draw as one ring of
+-- their width at the frame's radius and corners. rounds: the frame's own pass
+-- rounds it (a radius above 0 on a style that rounds, not Compact Mode nor a
+-- stock look). bs: the width the border draws at, set before the pass, which
+-- fits the ring's inner corner to it; rec._thrRing keeps that width (rec: the
+-- button's FFD table, or the preview frame), so a paint at another width fits
+-- it again (RF_PaintThreat), and nil while the ring is off.
+function ns.RF_RoundThreat(tf, rec, s, rounds, bs)
+    if not (tf and PP) then return end
+    if rounds and bs and bs > 0 then
+        PP.UpdateBorder(tf, bs, 1, 0, 0, 1)
+        EllesmereUI.RoundCorners(tf, s.cornerRadius or 0, { roots = {}, border = tf, corners = s.cornerMask })
+        rec._thrRing = bs
+    elseif rec._thrRing then
+        EllesmereUI.RoundCorners(tf, 0)
+        rec._thrRing = nil
+    end
+end
+
 -- Threat highlight (aggro: status 2-3; Threat Borders size 0 = off): the red
 -- EllesmereUI border, or under a stock style the stock aggro rim. Color Custom
 -- Borders (threatCustomBorder, over a custom border only) recolors the frame's
 -- own border instead (ApplyBorderColor, below hover/target): no inner border is
 -- drawn and the slider size does not gate it. The border repaints only when the
--- aggro state flips; d is the FFD table, never the Blizzard button.
-function ns.RF_PaintThreat(d, s, unit)
+-- aggro state flips; d is the FFD table, never the Blizzard button. motion is
+-- the Relaxed Animations table (EllesmereUI_Motion.lua) from a threat event on
+-- the unit the button already shows, else nil: a border such an event shows
+-- fades in (the threat frame is ours and nothing else writes its alpha), and
+-- every other paint (a new unit, a full pass, a setting) shows it at once.
+function ns.RF_PaintThreat(d, s, unit, motion)
     local tf = d.threatFrame
     if not tf then return end
     local bs = s.threatBorderSize or 0
@@ -1206,7 +1278,11 @@ function ns.RF_PaintThreat(d, s, unit)
     end
     if on and not rc then
         PP.UpdateBorder(tf, bs, 1, 0, 0, 1)
-        tf:Show()
+        -- A ring fitted to another width (the size changed since the frame's
+        -- style pass) is fitted again.
+        local ring = d._thrRing
+        if ring and ring ~= bs then ns.RF_RoundThreat(tf, d, s, true, bs) end
+        if motion and not tf:IsShown() then tf:Show(); motion.Arrive(tf, "element") else tf:Show() end
     else
         tf:Hide()
     end
@@ -1237,7 +1313,7 @@ ns.RF_ApplyFillRotation = function(bar)
 end
 
 -- Inverted health fill: SetReverseFill swaps which SIDE of the seam the fill
--- texture paints -- missing health takes the bar colour and current health is
+-- texture paints -- missing health takes the bar color and current health is
 -- left to the background. Raid and party resolve through the caller's settings
 -- table (party gets its own when the Health Bar section is unsynced).
 ns.RF_IsInvertedFill = function(s)
@@ -1300,6 +1376,13 @@ ns.RF_ClearBarTints = function(bar, owner)
     end
 end
 
+-- One overlay off the bar's list: one that now covers the whole bar, which no
+-- fill change moves (the dispel overlay's Full and Gradient modes).
+ns.RF_UnregisterBarTint = function(bar, tex)
+    local reg = bar and bar._euiBarTints
+    if reg then reg[tex] = nil end
+end
+
 ns.RF_TintOverBarFill = function(tex, bar, r, g, b, a)
     if not tex then return end
     ns.RF_RegisterBarTint(bar, tex)
@@ -1311,10 +1394,10 @@ ns.RF_TintOverBarFill = function(tex, bar, r, g, b, a)
     -- Inherit the bar's configured Fill Opacity, so a tinted frame is as
     -- translucent as its untinted neighbours instead of the one solid bar in the
     -- group. Read from the stamp the style pass leaves, NOT from the live fill
-    -- colour: _ApplyHealthBg drives that alpha down to 0.3 offline and 0.5 dead,
+    -- color: _ApplyHealthBg drives that alpha down to 0.3 offline and 0.5 dead,
     -- and nothing repaints tints when a unit reconnects, so a tint painted during
     -- either would latch dimmed. Dark Mode is deliberately not inherited -- it
-    -- dims the fill texture, and a colour the user picked should not be
+    -- dims the fill texture, and a color the user picked should not be
     -- auto-dimmed.
     if bar then a = a * (bar._euiFillOpacity or 1) end
     local fill = bar and bar.GetStatusBarTexture and bar:GetStatusBarTexture()
@@ -1539,7 +1622,7 @@ ns._currentSizeTier = 20
 -- it writes through the Set<Name> function built below, which runs them all.
 -- broken: true while an EUI_RaidFrames_*.lua file loads; a file that fails
 -- leaves it set, and the files behind it return at their first lines.
-ns._internals = {
+EllesmereUI.NewInternals(ns, "_internals", {
     AbbreviateNumbers = AbbreviateNumbers, ABSORB_STYLE_ALPHA = ABSORB_STYLE_ALPHA,
     ABSORB_STYLE_TEX = ABSORB_STYLE_TEX, allButtons = allButtons, ApplyFont = ApplyFont,
     ApplyRoleIcon = ApplyRoleIcon, defaults = defaults, DISPEL_COLORS = DISPEL_COLORS,
@@ -1560,20 +1643,9 @@ ns._internals = {
     inCombatSetters = { function(v) inCombat = v end },
     readyCheckActiveSetters = {},
     framesVisibleSetters = {},
-    broken = false,
-}
--- Set<Name> hands a new value to every copy registered in <name>Setters.
-for setter, listName in pairs({ SetDB = "dbSetters", SetPP = "PPSetters",
-        SetContainerFrame = "containerFrameSetters", SetInCombat = "inCombatSetters",
-        SetReadyCheckActive = "readyCheckActiveSetters",
-        SetFramesVisible = "framesVisibleSetters" }) do
-    local list = ns._internals[listName]
-    ns._internals[setter] = function(v)
-        for i = 1, #list do list[i](v) end
-    end
-end
--- A re-import of a name this table lacks fails where the part file loads,
--- not later as a nil upvalue inside one of its functions.
-setmetatable(ns._internals, { __index = function(_, k)
-    error("ns._internals has no entry " .. tostring(k), 2)
-end })
+}, {
+    SetDB = "dbSetters", SetPP = "PPSetters",
+    SetContainerFrame = "containerFrameSetters", SetInCombat = "inCombatSetters",
+    SetReadyCheckActive = "readyCheckActiveSetters",
+    SetFramesVisible = "framesVisibleSetters",
+})

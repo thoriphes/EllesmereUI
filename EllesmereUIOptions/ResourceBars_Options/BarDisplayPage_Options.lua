@@ -6,11 +6,13 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 -------------------------------------------------------------------------------
 local ns = EllesmereUI._ModuleNS["EllesmereUIResourceBars"]
 if not ns then return end  -- module disabled: no options page
+local CreateFrame = EllesmereUI._Pool.CreateFrame
 
 -- Bar Display page
 function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
     local env = ns._ERB_OptEnv
     local DB, PP, Refresh, SmoothRefresh = env.DB, env.PP, env.Refresh, env.SmoothRefresh
+    local TexBgRowCfg = env.TexBgRowCfg
     local RebuildClass, RebuildPower, RebuildHealth, _clickMappings = env.RebuildClass, env.RebuildPower, env.RebuildHealth, env._clickMappings
     local _previewHeaderBuilder, CLASSIC_SYNC_KEYS, CLASSIC_MATCH_KEYS = env._previewHeaderBuilder, env.CLASSIC_SYNC_KEYS, env.CLASSIC_MATCH_KEYS
     local W = EllesmereUI.Widgets
@@ -21,6 +23,72 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
 
     -- Shared row references for sync icon flashTargets, filled per section
     local _syncRows = {}
+
+    -- Preview eye beside a section title: shows or hides that bar in the
+    -- preview header. Session state only (ns._erbPvHidden), so every bar
+    -- starts shown. Open eye = shown; a bar that cannot show (off, none for
+    -- this spec) gets a dimmed crossed eye whose tooltip names what it needs.
+    -- UpdatePreviewHeader re-reads every eye (ns._erbPvEyes): not every flip
+    -- that blocks a bar rebuilds the page. `after`: the title's Move in Unlock
+    -- Mode button, which the eye then follows instead of the title itself.
+    ns._erbPvHidden = ns._erbPvHidden or {}
+    if not EllesmereUI._prebuilding then ns._erbPvEyes = {} end
+    local function AddPreviewEye(hdr, label, key, after)
+        if EllesmereUI._prebuilding or not hdr then return end
+        local hidden = ns._erbPvHidden
+        local lbl
+        for _, rgn in ipairs({ hdr:GetRegions() }) do
+            if rgn.GetText and EllesmereUI.EnKey(rgn:GetText()) == label then
+                lbl = rgn; break
+            end
+        end
+        local eyeBtn = CreateFrame("Button", nil, hdr)
+        PP.Size(eyeBtn, 24, 24)
+        if after then
+            PP.Point(eyeBtn, "LEFT", after, "RIGHT", 4, 0)
+        elseif lbl then
+            PP.Point(eyeBtn, "LEFT", lbl, "RIGHT", 5, 0)
+        else
+            PP.Point(eyeBtn, "LEFT", hdr, "BOTTOMLEFT", 85, 8)
+        end
+        eyeBtn:SetFrameLevel(hdr:GetFrameLevel() + 5)
+        local eyeTex = eyeBtn:CreateTexture(nil, "OVERLAY")
+        eyeTex:SetAllPoints()
+        local function Blocked()
+            local p = DB()
+            return p and env.PreviewAvail(p, key) or nil
+        end
+        -- A button the pool dressed again since (another page) is not this eye any more.
+        local gen = EllesmereUI._Pool.Gen(eyeBtn)
+        local function RefreshEye()
+            if EllesmereUI._Pool.Gen(eyeBtn) ~= gen then return end
+            local blocked = Blocked()
+            local shown = not blocked and not hidden[key]
+            -- The art is named the other way round: EYE_INVISIBLE_ICON is the open eye.
+            eyeTex:SetTexture(shown and EllesmereUI.EYE_INVISIBLE_ICON or EllesmereUI.EYE_VISIBLE_ICON)
+            EllesmereUI.SetGlyphAlpha(eyeBtn, blocked and 0.15 or 0.4)
+        end
+        ns._erbPvEyes[key] = RefreshEye
+        RefreshEye()
+        eyeBtn:SetScript("OnClick", function()
+            if Blocked() then return end
+            hidden[key] = not hidden[key] or nil
+            env.UpdatePreviewHeader()
+        end)
+        eyeBtn:SetScript("OnEnter", function(self)
+            local blocked = Blocked()
+            if blocked then
+                EllesmereUI.ShowWidgetTooltip(self, blocked)
+                return
+            end
+            EllesmereUI.SetGlyphAlpha(self, 0.7)
+            EllesmereUI.ShowWidgetTooltip(self, hidden[key] and EllesmereUI.L("Show in preview") or EllesmereUI.L("Hide in preview"))
+        end)
+        eyeBtn:SetScript("OnLeave", function()
+            RefreshEye()
+            EllesmereUI.HideWidgetTooltip()
+        end)
+    end
 
     -- Bar texture dropdown values from the _ERB globals. SharedMedia is re-appended here because options open later than init, so SM packs that register textures lazily are available by now.
     EllesmereUI.AppendSharedMediaTextures(
@@ -64,9 +132,13 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
 
     EllesmereUI:SetContentHeader(_previewHeaderBuilder)
 
-    -- _clickMappings is ONE module-shared table read by the LIVE preview header's clicks, so a hidden search pre-build must NOT wipe it out from under whichever ERB page is being viewed.
+    -- _clickMappings is ONE module-shared table read by the LIVE preview headers' clicks: this page
+    -- clears only its own keys (the Cast Bar page's cached preview keeps its own), and a hidden
+    -- search pre-build clears nothing.
     if not EllesmereUI._prebuilding then
-        wipe(_clickMappings)
+        _clickMappings.classResource, _clickMappings.countText = nil, nil
+        _clickMappings.power, _clickMappings.health = nil, nil
+        _clickMappings.arcaneSoul = nil
     end
 
     -- Per-spec editing lives in the shared Spec Overrides system (spec groups + editing-as); legacy Advanced data migrates via MigrateRBAdvancedProfile.
@@ -125,6 +197,8 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
               p.health[k] = v
               p.primary[k] = v
           end,
+          -- The option lanes write all three bars: undo covers the profile.
+          undoRoot = function() return DB() end,
           onChanged = function()
               MirrorVisModes()
               Refresh()
@@ -158,7 +232,7 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
                 local p = DB(); if not p then return end
                 if p[k] then p[k].smoothBars = v end
                 if _G._ERB_ApplySmoothing then _G._ERB_ApplySmoothing() end
-            end)
+            end, nil, nil, nil, nil, nil, { undo = true })
         PP.Point(cbDD, "RIGHT", rightRgn, "RIGHT", -20, 0)
         rightRgn._control = cbDD
         rightRgn._lastInline = nil
@@ -218,36 +292,84 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
               EllesmereUI:RefreshPage()
           end }
     );  y = y - h
-    -- Background inline swatch is color-only: opacity lives in the slider, a view over the same bgA keys.
-    if not EllesmereUI._prebuilding then
-        local rgn = bgRow._rightRegion
-        local ctrl = rgn._control
-        local bgSwatch, bgUpdateSwatch = EllesmereUI.BuildColorSwatch(
-            rgn, bgRow:GetFrameLevel() + 3,
-            function()
-                local p = DB()
-                if p and p.splitBg == true then
-                    return p.secondary.barBgR or 0, p.secondary.barBgG or 0,
-                           p.secondary.barBgB or 0
-                end
-                return (p and p.health.bgR or 0x11/255), (p and p.health.bgG or 0x11/255),
-                       (p and p.health.bgB or 0x11/255)
+    -- A bar background's Gradient swatch (the parent's gradient swatch), first in a
+    -- Background row's inline list. Keys on each bar the row writes:
+    -- <pre>GradientEnabled / <pre>GradientDir / <pre>GradientColor ({ r, g, b }, the
+    -- end at the Background opacity), pre "bg" on Health and Power, "barBg" on the
+    -- class resource (its full-bar backdrop); off by default, painted by
+    -- ns.ERB_PaintBarBg. targets() lists { table, pre } pairs, the first the one
+    -- read; Start is that bar's Background color.
+    local function BgGradientSwatch(targets, o)
+        local function First()
+            local list = targets()
+            local t = list and list[1]
+            if t then return t[1], t[2] end
+        end
+        local function Each(fn)
+            local list = targets(); if not list then return end
+            for i = 1, #list do fn(list[i][1], list[i][2]) end
+        end
+        return { tooltip = "Gradient",
+            disabled = o and o.disabled, disabledTooltip = o and o.disabledTooltip,
+            rawTooltip = o and o.rawTooltip,
+            getValue = function()
+                local t, pre = First()
+                local gc = t and t[pre .. "GradientColor"]
+                if gc then return gc.r, gc.g, gc.b end
+                return 0.20, 0.20, 0.80
             end,
-            function(r, g, b)
-                local p = DB(); if not p then return end
-                if p.splitBg == true then
-                    p.secondary.barBgR, p.secondary.barBgG, p.secondary.barBgB = r, g, b
-                else
-                    p.health.bgR, p.health.bgG, p.health.bgB = r, g, b
-                    p.primary.bgR, p.primary.bgG, p.primary.bgB = r, g, b
-                    p.secondary.barBgR, p.secondary.barBgG, p.secondary.barBgB = r, g, b
-                end
+            setValue = function(r, g, b)
+                Each(function(t, pre) t[pre .. "GradientColor"] = { r = r, g = g, b = b } end)
                 SmoothRefresh()
-                EllesmereUI:RefreshPage()
             end,
-            nil, 20)
-        PP.Point(bgSwatch, "RIGHT", ctrl, "LEFT", -8, 0)
-        EllesmereUI.RegisterWidgetRefresh(bgUpdateSwatch)
+            gradientPicker = {
+                enabled = function()
+                    local t, pre = First()
+                    return (t and t[pre .. "GradientEnabled"]) and true or false
+                end,
+                setEnabled = function(on)
+                    Each(function(t, pre) t[pre .. "GradientEnabled"] = on and true or false end)
+                    SmoothRefresh()
+                end,
+                dir = function()
+                    local t, pre = First()
+                    return t and t[pre .. "GradientDir"] or "HORIZONTAL"
+                end,
+                setDir = function(dir)
+                    Each(function(t, pre) t[pre .. "GradientDir"] = dir end)
+                    SmoothRefresh()
+                end,
+                start = function()
+                    local t, pre = First()
+                    if not t then return 0, 0, 0, 1 end
+                    return t[pre .. "R"] or 0, t[pre .. "G"] or 0, t[pre .. "B"] or 0, 1
+                end,
+                setStart = function(r, g, b)
+                    Each(function(t, pre) t[pre .. "R"], t[pre .. "G"], t[pre .. "B"] = r, g, b end)
+                    SmoothRefresh()
+                end,
+                snapshot = function()
+                    local list = targets(); if not list then return nil end
+                    local restores = {}
+                    for i = 1, #list do
+                        local t, pre = list[i][1], list[i][2]
+                        restores[i] = EllesmereUI.KeySnapshot(t, nil, pre .. "GradientEnabled", pre .. "GradientDir",
+                            pre .. "GradientColor", pre .. "R", pre .. "G", pre .. "B")
+                    end
+                    return function()
+                        for i = 1, #restores do restores[i]() end
+                        SmoothRefresh()
+                    end
+                end,
+            } }
+    end
+
+    -- Background inline swatches: the Gradient, then the color (opacity lives in the
+    -- slider, a view over the same bgA keys). Unified, both write Health, Power and the
+    -- class resource's full-bar backdrop together; split, the class resource's only.
+    -- The list sits outside the search pre-build guard: the gradient swatch is indexed there.
+    do
+        local rgn = bgRow._rightRegion
 
         -- Split cog. The feature is an options-side VIEW: the bars already read their own keys
         -- at runtime (health.bg*, primary.bg*, secondary.barBg*) and the unified row just writes
@@ -259,7 +381,6 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
         -- by the show wrapper on first open.
         local _, splitCogShow
         _, splitCogShow = EllesmereUI.BuildInlineCog(rgn, {
-            anchorTo = bgSwatch,
             title = "Background",
             minWidth = 290,
             rows = {
@@ -283,11 +404,66 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
                               hp.bgR, hp.bgG, hp.bgB, hp.bgA
                           p.secondary.barBgR, p.secondary.barBgG, p.secondary.barBgB, p.secondary.barBgA =
                               hp.bgR, hp.bgG, hp.bgB, hp.bgA
+                          -- The Gradient re-unifies with it (written only where it differs).
+                          local gc = hp.bgGradientColor
+                          for _, d in ipairs({ { p.primary, "bg" }, { p.secondary, "barBg" } }) do
+                              local t, pre = d[1], d[2]
+                              if t[pre .. "GradientEnabled"] ~= hp.bgGradientEnabled then
+                                  t[pre .. "GradientEnabled"] = hp.bgGradientEnabled
+                              end
+                              if t[pre .. "GradientDir"] ~= hp.bgGradientDir then
+                                  t[pre .. "GradientDir"] = hp.bgGradientDir
+                              end
+                              local tc = t[pre .. "GradientColor"]
+                              if gc and not (tc and tc.r == gc.r and tc.g == gc.g and tc.b == gc.b) then
+                                  t[pre .. "GradientColor"] = { r = gc.r, g = gc.g, b = gc.b }
+                              elseif not gc and tc then
+                                  t[pre .. "GradientColor"] = nil
+                              end
+                          end
                           SmoothRefresh()
                       end
                       EllesmereUI:RefreshPage(true)
                   end },
             },
+        })
+
+        local function Split() local p = DB(); return p and p.splitBg == true end
+        EllesmereUI.BuildInlineSwatches(rgn, {
+            BgGradientSwatch(function()
+                local p = DB(); if not p then return nil end
+                if p.splitBg == true then return { { p.secondary, "barBg" } } end
+                return { { p.health, "bg" }, { p.primary, "bg" }, { p.secondary, "barBg" } }
+            end, {
+                -- Split, this row is the class resource's alone, whose backdrop Dark Mode keeps flat.
+                disabled = function()
+                    local p = DB()
+                    return (p and p.splitBg == true and p.secondary.darkTheme) and true or false
+                end,
+                disabledTooltip = "This option requires Class Resource Bar Dark Mode to be off. Dark Mode colors can be adjusted in Appearance -> Bars.",
+            }),
+            { tooltip = "Background Color",
+              getValue = function()
+                  local p = DB()
+                  if Split() then
+                      return p.secondary.barBgR or 0, p.secondary.barBgG or 0,
+                             p.secondary.barBgB or 0
+                  end
+                  return (p and p.health.bgR or 0x11/255), (p and p.health.bgG or 0x11/255),
+                         (p and p.health.bgB or 0x11/255)
+              end,
+              setValue = function(r, g, b)
+                  local p = DB(); if not p then return end
+                  if p.splitBg == true then
+                      p.secondary.barBgR, p.secondary.barBgG, p.secondary.barBgB = r, g, b
+                  else
+                      p.health.bgR, p.health.bgG, p.health.bgB = r, g, b
+                      p.primary.bgR, p.primary.bgG, p.primary.bgB = r, g, b
+                      p.secondary.barBgR, p.secondary.barBgG, p.secondary.barBgB = r, g, b
+                  end
+                  SmoothRefresh()
+                  EllesmereUI:RefreshPage()
+              end },
         })
     end
 
@@ -320,53 +496,49 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
                       EllesmereUI:RefreshPage()
                   end }
             );  y = y - h
-            if not EllesmereUI._prebuilding then
-                local rgn = splitRow._leftRegion
-                local ctrl = rgn._control
-                local hSwatch, hUpdateSwatch = EllesmereUI.BuildColorSwatch(
-                    rgn, splitRow:GetFrameLevel() + 3,
-                    function()
-                        local p = DB()
-                        return (p and p.health.bgR or 0x11/255), (p and p.health.bgG or 0x11/255),
-                               (p and p.health.bgB or 0x11/255)
-                    end,
-                    function(r, g, b)
-                        local p = DB(); if not p then return end
-                        p.health.bgR, p.health.bgG, p.health.bgB = r, g, b
-                        SmoothRefresh()
-                        EllesmereUI:RefreshPage()
-                    end,
-                    nil, 20)
-                PP.Point(hSwatch, "RIGHT", ctrl, "LEFT", -8, 0)
-                EllesmereUI.RegisterWidgetRefresh(hUpdateSwatch)
-            end
-            if not EllesmereUI._prebuilding then
-                local rgn = splitRow._rightRegion
-                local ctrl = rgn._control
-                local pSwatch, pUpdateSwatch = EllesmereUI.BuildColorSwatch(
-                    rgn, splitRow:GetFrameLevel() + 3,
-                    function()
-                        local p = DB()
-                        return (p and p.primary.bgR or 0x11/255), (p and p.primary.bgG or 0x11/255),
-                               (p and p.primary.bgB or 0x11/255)
-                    end,
-                    function(r, g, b)
-                        local p = DB(); if not p then return end
-                        p.primary.bgR, p.primary.bgG, p.primary.bgB = r, g, b
-                        SmoothRefresh()
-                        EllesmereUI:RefreshPage()
-                    end,
-                    nil, 20)
-                PP.Point(pSwatch, "RIGHT", ctrl, "LEFT", -8, 0)
-                EllesmereUI.RegisterWidgetRefresh(pUpdateSwatch)
-            end
+            -- Each row: its bar's background Gradient, then its color. Outside the
+            -- search pre-build guard: the gradient swatch is indexed there.
+            EllesmereUI.BuildInlineSwatches(splitRow._leftRegion, {
+                BgGradientSwatch(function()
+                    local p = DB(); return p and { { p.health, "bg" } } or nil
+                end),
+                { tooltip = "Background Color",
+                  getValue = function()
+                      local p = DB()
+                      return (p and p.health.bgR or 0x11/255), (p and p.health.bgG or 0x11/255),
+                             (p and p.health.bgB or 0x11/255)
+                  end,
+                  setValue = function(r, g, b)
+                      local p = DB(); if not p then return end
+                      p.health.bgR, p.health.bgG, p.health.bgB = r, g, b
+                      SmoothRefresh()
+                      EllesmereUI:RefreshPage()
+                  end },
+            })
+            EllesmereUI.BuildInlineSwatches(splitRow._rightRegion, {
+                BgGradientSwatch(function()
+                    local p = DB(); return p and { { p.primary, "bg" } } or nil
+                end),
+                { tooltip = "Background Color",
+                  getValue = function()
+                      local p = DB()
+                      return (p and p.primary.bgR or 0x11/255), (p and p.primary.bgG or 0x11/255),
+                             (p and p.primary.bgB or 0x11/255)
+                  end,
+                  setValue = function(r, g, b)
+                      local p = DB(); if not p then return end
+                      p.primary.bgR, p.primary.bgG, p.primary.bgB = r, g, b
+                      SmoothRefresh()
+                      EllesmereUI:RefreshPage()
+                  end },
+            })
         end
     end
 
     -- Row 3: Texture | Frame Strata. Each sets all three bars; its cog gives the health and
     -- power bars their own (Match Main follows the row). A bar's own texture is written
     -- through ns.ERB_SetBarTexture, which keeps splitTex in step (the runtime, the Style
-    -- page's slots and the Global Settings Textures page read it); a bar's own strata is
+    -- page's slots and the Resource Bars texture card on Appearance > Bars read it); a bar's own strata is
     -- health.frameStrata / primary.frameStrata. Match Main is stored false, not nil:
     -- profile sync copies only keys that exist.
     local strataValues = EllesmereUI.FRAME_STRATA_LABELS
@@ -374,16 +546,19 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
     local texRow
     texRow, h = W:DualRow(parent, y,
         { type = "dropdown", text = "Texture", values = hbtValues, order = hbtOrder,
+          -- For its cog: the one prompt there (Blizzard Class Resource Bar
+          -- Texture) only informs after a one-key write.
+          undoReload = true,
           getValue = function()
               local p = DB(); if not p then return "none" end
               return p.general.barTexture or "none"
           end,
           setValue = function(v)
               local p = DB(); if not p then return end
-              p.general.barTexture = v; SmoothRefresh()
+              ns.ERB_PickBarTexture(p.general, "barTexture", v); SmoothRefresh()
           end },
         { type = "dropdown", text = "Frame Strata",
-          tooltip = "Controls the order that overlapping elements display in. Set higher to show above other elements.",
+          tooltip = "Higher shows above other elements.",
           values = strataValues, order = strataOrder,
           getValue = function()
               local p = DB(); return p and p.general.frameStrata or "MEDIUM"
@@ -393,7 +568,7 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
               p.general.frameStrata = v; SmoothRefresh()
           end }
     );  y = y - h
-    if not EllesmereUI._prebuilding then
+    do
         local function BarTextureRow(label, barKey)
             local v, o = CopyTexDD()
             v.__match = "Match Main Texture"
@@ -408,10 +583,10 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
                     local was = p.splitTex == true
                     ns.ERB_SetBarTexture(p, barKey, val ~= "__match" and val)
                     SmoothRefresh()
-                    -- The Global Settings Textures page shows the health and power rows
-                    -- only while one has its own texture: drop its cached build on a flip.
+                    -- The Resource Bars texture card (Appearance > Bars) shows the health and
+                    -- power rows only while one has its own texture: drop its cached build on a flip.
                     if (p.splitTex == true) ~= was then
-                        EllesmereUI:InvalidateModulePageCache("_EUIGlobal")
+                        EllesmereUI:InvalidateModulePageCache(EllesmereUI.APPEARANCE_KEY)
                     end
                 end }
         end
@@ -439,7 +614,7 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
                 BarTextureRow("Health Texture", "health"),
                 BarTextureRow("Power Texture", "primary"),
                 { type = "toggle", label = "Blizzard Class Resource Bar Texture",
-                  tooltip = "Bar-style class resources (Insanity, Maelstrom, Astral Power, etc.) use Blizzard's default player frame bar artwork instead of the texture above.",
+                  tooltip = "Bar-style resources use Blizzard's artwork instead of the texture above.",
                   get = function()
                       local p = DB(); return (p and p.secondary.useBlizzardAtlas) or false
                   end,
@@ -455,6 +630,17 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
                           })
                       end
                   end },
+                { type = "toggle", label = "Continuous Texture for Pip Resources",
+                  tooltip = "Spreads the texture across all pips instead of repeating it.",
+                  get = function()
+                      local p = DB(); return (p and p.secondary.useContinuousTexture) or false
+                  end,
+                  set = function(v)
+                      local p = DB(); if not p then return end
+                      p.secondary.useContinuousTexture = v
+                      RebuildClass()
+                  end },
+                TexBgRowCfg("bars", SmoothRefresh),
             },
         })
         EllesmereUI.BuildInlineCog(texRow._rightRegion, {
@@ -476,7 +662,6 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
     if borderAllOn then
         borderAllCfg =
             { type = "toggle", text = "Border Around All",
-              tooltip = "Draws one frame around the resource bars instead of one per bar.",
               disabled = function()
                   local p = DB(); if not p then return true end
                   if p.general.classicBorderAll then return false end
@@ -501,16 +686,14 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
                   end
                   Refresh()
                   -- The size-match pads follow the shared scale.
-                  if EllesmereUI.ReapplyMatchPads then
-                      for i = 1, #CLASSIC_MATCH_KEYS do EllesmereUI.ReapplyMatchPads(CLASSIC_MATCH_KEYS[i]) end
-                  end
+                  for i = 1, #CLASSIC_MATCH_KEYS do EllesmereUI.ReapplyMatchPads(CLASSIC_MATCH_KEYS[i]) end
                   EllesmereUI:RefreshPage()
               end }
     end
     local blizzArtRow
     blizzArtRow, h = W:DualRow(parent, y,
         { type = "toggle", text = "Blizzard Class Resource Art",
-          tooltip = "Replaces the class resource bar with Blizzard's own class resource frame, such as Holy Power, Combo Points, Chi, Soul Shards, Arcane Charges, Essence or Runes.",
+          tooltip = "Uses Blizzard's own class resource frame instead of this bar.",
           -- Greyed on specs whose class resource Blizzard draws as a bar or not
           -- at all, and while the Unit Frames "Blizzard" class resource style
           -- holds that frame (Unit Frames wins it). Greyed only while off, so
@@ -545,13 +728,12 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
     );  y = y - h
     -- Inline scale cog on "Blizzard Class Resource Art". Greyed while the
     -- toggle is off (its setter refreshes the page).
-    if not EllesmereUI._prebuilding then
+    do
         local rgn = blizzArtRow._leftRegion
         local function artOff()
             local p = DB(); return not (p and p.secondary.blizzardClassArt)
         end
         EllesmereUI.BuildInlineCog(rgn, {
-            icon = EllesmereUI.RESIZE_ICON,
             disabled = artOff, disabledTooltip = "Blizzard Class Resource Art",
             title = "Blizzard Class Resource Art",
             rows = {
@@ -571,7 +753,7 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
     -- Inline cog on "Border Around All" (stock styles only): the separator
     -- line between the grouped bars. Greyed while the toggle is off (its
     -- setter refreshes the page).
-    if borderAllOn and not EllesmereUI._prebuilding then
+    if borderAllOn then
         local rgn = blizzArtRow._rightRegion
         local function groupOff()
             local p = DB(); return not (p and p.general.classicBorderAll)
@@ -619,7 +801,7 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
     local shiftRow
     shiftRow, h = W:DualRow(parent, y,
         { type = "toggle", text = "Expand Power Bar if No Resource",
-          tooltip = "When the class resource bar is not shown, this automatically adds the class resource height to the power bar.",
+          tooltip = "Adds the class resource's height to the power bar while it is not shown.",
           -- Mutually exclusive with "Shift Elements if No Resource": grey this while shift is set, but only when this is itself OFF so a legacy profile with both on can still turn this off (no deadlock).
           disabled = function()
               local p = DB(); if not p then return false end
@@ -657,7 +839,7 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
               EllesmereUI:RefreshPage()
           end },
         { type = "dropdown", text = "Shift Elements if No Resource",
-          tooltip = "Shifts any elements anchored to the class resource bar up or down to offset the missing class resource.",
+          tooltip = "Moves elements anchored to the class resource to close the gap.",
           -- Mutually exclusive with "Expand Power Bar if No Resource": grey this while expand is on,
           -- but only when this is itself OFF (== "None") so a legacy profile with both on can still
           -- turn this off (no deadlock). Independent of "Show Class Resource" -- the shift setting is
@@ -686,12 +868,12 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
     -- Inline reposition cog on "Expand Power Bar if No Resource": Extra Y Offset.
     -- Greyed whenever the expand cannot apply (the toggle off, the Power Bar
     -- off, or the bar Height Matched), with the toggle's own reasons.
-    if not EllesmereUI._prebuilding then
+    do
         local rgn = shiftRow._leftRegion
         local function heightMatched()
             return EllesmereUI.GetHeightMatchTarget and EllesmereUI.GetHeightMatchTarget("ERB_Power")
         end
-        EllesmereUI.BuildInlineCog(rgn, { icon = EllesmereUI.DIRECTIONS_ICON,
+        EllesmereUI.BuildInlineCog(rgn, {
             disabled = function()
                 local p = DB()
                 if not (p and p.primary.enabled and p.primary.expandIfNoResource) then return true end
@@ -718,9 +900,9 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
         })
     end
     -- Inline reposition cog on "Shift Elements if No Resource": Extra Y Offset
-    if not EllesmereUI._prebuilding then
+    do
         local rgn = shiftRow._rightRegion
-        EllesmereUI.BuildInlineCog(rgn, { icon = EllesmereUI.DIRECTIONS_ICON,
+        EllesmereUI.BuildInlineCog(rgn, {
             title = "Shift Offset",
             rows = {
                 { type = "slider", pixel = true, label = "Extra Y Offset", min = -50, max = 50, step = 1,
@@ -745,7 +927,7 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
     local shiftRow2
     shiftRow2, h = W:DualRow(parent, y,
         { type = "dropdown", text = "Shift Elements if No Power",
-          tooltip = "Shifts any elements anchored to the power bar up or down to offset the missing power bar. Applies both when the Power Bar is disabled and for specs that have no power (for example, Beast Mastery and Marksmanship Hunters, whose Focus shows as the class resource bar).",
+          tooltip = "Moves elements anchored to the power bar to close the gap, also for specs with no power.",
           -- Intentionally NOT disabled when the Power Bar is off: this setting is meant to fire precisely when the bar is disabled, so it must stay configurable in that state.
           values = { None = "None", Up = "Up", Down = "Down" },
           order = { "None", "Up", "Down" },
@@ -757,8 +939,7 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
               EllesmereUI:RefreshPage()
           end },
         { type = "toggle", text = "Hide Power Bar if Resource",
-          tooltip = "Hides the power bar whenever the class resource bar is showing.",
-          disabled = function() local p = DB(); return not (p and p.secondary.enabled) end,
+          disabled = function() local p = DB(); return EllesmereUI.ForeverDruidLacksCat() or not (p and p.secondary.enabled) end,
           disabledTooltip = "Class Resource",
           getValue = function() local p = DB(); return (p and p.secondary.hidePowerIfResource) and true or false end,
           setValue = function(v)
@@ -768,9 +949,9 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
           end }
     );  y = y - h
     -- Inline reposition cog on "Shift Elements if No Power": Extra Y Offset
-    if not EllesmereUI._prebuilding then
+    do
         local rgn = shiftRow2._leftRegion
-        EllesmereUI.BuildInlineCog(rgn, { icon = EllesmereUI.DIRECTIONS_ICON,
+        EllesmereUI.BuildInlineCog(rgn, {
             title = "Shift Offset",
             rows = {
                 { type = "slider", pixel = true, label = "Extra Y Offset", min = -50, max = 50, step = 1,
@@ -793,13 +974,14 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
     _, h = W:Spacer(parent, y, 16);  y = y - h
 
     -- CLASS RESOURCE BAR (header + Row 1 etc. now via the shared builder)
-    local classSection, classEnableRow, classResourceTextRow
-    y, classSection, classEnableRow, classResourceTextRow = ns.ERB_BuildClassResourceSection(parent, y, {
+    local classSection, classEnableRow, classResourceTextRow, classJump
+    y, classSection, classEnableRow, classResourceTextRow, classJump = ns.ERB_BuildClassResourceSection(parent, y, {
         cfg = function() return DB().secondary end, advanced = false, syncRows = _syncRows,
     })
+    AddPreviewEye(classSection, "CLASS RESOURCE BAR", "classResource", classJump)
 
     -- Row: Anchor to Cursor | Cursor Position (cog: X + Y). Appended outside the shared section builder, so it carries its own hidden-while-disabled gate (the builder's toggle rebuilds on flips)
-    if DB().secondary.enabled then
+    if DB().secondary.enabled and not EllesmereUI.ForeverDruidLacksCat() then
         local _, cursorH = EllesmereUI.BuildCursorAnchorRow({
             W = W, parent = parent, y = y,
             getData = function() local p = DB(); return p and p.secondary or {} end,
@@ -811,9 +993,11 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
     _, h = W:Spacer(parent, y, 16);  y = y - h
 
     -- POWER BAR (section header + Row 1 now via the shared builder)
-    y = ns.ERB_BuildPowerSection(parent, y, {
+    local powerSection, powerEnableRow, powerJump
+    y, powerSection, powerEnableRow, powerJump = ns.ERB_BuildPowerSection(parent, y, {
         cfg = function() return DB().primary end, advanced = false, syncRows = _syncRows,
     })
+    AddPreviewEye(powerSection, "POWER BAR", "power", powerJump)
 
     -- Row: Anchor to Cursor | Cursor Position (cog: X + Y). Appended outside the shared section builder, so it carries its own hidden-while-disabled gate (the builder's toggle rebuilds on flips)
     if DB().primary.enabled then
@@ -828,8 +1012,12 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
     -- Row 7: Power Type override (spec-dependent, like UF Power Type dropdown). Hidden with the rest of the Power section while the bar is off.
     if DB().primary.enabled then
         local _, playerClass = UnitClass("player")
+        -- A spec's third label is an extra choice ("always": Balance's Mana in
+        -- every form); tip = the row's tooltip for the class.
         local SPEC_POWER_ALTS = {
-            DRUID  = { [1] = { "Mana", "Astral Power" }, [2] = { "Energy", "Mana" }, [3] = { "Rage", "Mana" } },
+            DRUID  = { [1] = { "Match Form", "Astral Power", "Mana" },
+                       [2] = { "Match Form", "Mana" }, [3] = { "Match Form", "Mana" }, [4] = { "Match Form", "Mana" },
+                       tip = "Match Form follows your form: Energy, Rage or Mana." },
             PRIEST = { [3] = { "Mana", "Insanity" } },
             SHAMAN = { [1] = { "Mana", "Maelstrom" } },
             EVOKER = { [3] = { "Ebon Might", "Mana" } },
@@ -840,11 +1028,12 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
             local spec = GetSpecialization and GetSpecialization()
             local data = spec and classAlts[spec]
             if data then
-                local ptValues = { ["default"] = data[1], ["alt"] = data[2] }
+                local ptValues = { ["default"] = data[1], ["alt"] = data[2], ["always"] = data[3] }
                 local ptOrder  = { "default", "alt" }
+                if data[3] then ptOrder[3] = "always" end
                 local powerTypeRow
                 powerTypeRow, h = W:DualRow(parent, y,
-                    { type="dropdown", text="Power Type",
+                    { type="dropdown", text="Power Type", tooltip = classAlts.tip,
                       values = ptValues, order = ptOrder,
                       -- Stored by SPEC ID, not the GetSpecialization() index:
                       -- one profile holds one set, so an index key collides
@@ -859,6 +1048,7 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
                           if not sid then return "default" end
                           local p = DB(); if not p then return "default" end
                           local ov = p.primary.powerTypeOverride
+                          if ov and ov[sid] == "mana" then return "always" end
                           if ov and ov[sid] then return "alt" end
                           return "default"
                       end,
@@ -872,6 +1062,9 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
                           if v == "alt" then
                               if not p.primary.powerTypeOverride then p.primary.powerTypeOverride = {} end
                               p.primary.powerTypeOverride[sid] = true
+                          elseif v == "always" then
+                              if not p.primary.powerTypeOverride then p.primary.powerTypeOverride = {} end
+                              p.primary.powerTypeOverride[sid] = "mana"
                           else
                               if p.primary.powerTypeOverride then p.primary.powerTypeOverride[sid] = nil end
                           end
@@ -902,7 +1095,7 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
             -- Off or one of two modes: a view over manaRegenSpark (on/off) and
             -- manaRegenSparkMode (nil = 5-Second Rule), so saved choices read as before.
             local sparkCfg = { type="dropdown", text="Mana Regen Spark",
-                  tooltip="5-Second Rule sweeps a spark across the bar for 5 seconds after you spend mana, until mana regen resumes. Regen Ticks then keeps sweeping every 2 seconds while mana regenerates.",
+                  tooltip="Sweeps a spark across the bar to show mana regen timing.",
                   values = { off = "Off", fsr = "5-Second Rule", ticks = "Regen Ticks" },
                   order = { "off", "fsr", "ticks" },
                   getValue = function()
@@ -917,7 +1110,6 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
                       RebuildPower()
                   end }
             local costCfg = { type="toggle", text="Spell Cost Prediction",
-                  tooltip="While you cast, shows on the bar the mana the spell will cost.",
                   getValue = function()
                       local p = DB(); return p and p.primary.powerCostPrediction == true or false
                   end,
@@ -944,12 +1136,12 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
                 }, { disabled = function()
                          local p = DB(); return not (p and p.primary.powerCostPrediction == true)
                      end,
-                     disabledTooltip = "Spell Cost Prediction", size = 20 })
+                     disabledTooltip = "Spell Cost Prediction" })
             end
             if playerClass == "DRUID" then
                 _, h = W:DualRow(parent, y,
                     { type="dropdown", text="Power Type",
-                      tooltip="Mana keeps the bar on Mana in Bear and Cat Form.",
+                      tooltip="Match Form follows your form: Energy, Rage or Mana.",
                       values = { ["default"] = "Match Form", ["alt"] = "Mana" },
                       order = { "default", "alt" },
                       getValue = function()
@@ -1004,7 +1196,6 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
                 local fdmRow
                 fdmRow, h = W:DualRow(parent, y,
                     { type="toggle", text="Mana Bar while Shapeshifted",
-                      tooltip="Shows a thin mana bar with the Power Bar while in Bear and Cat Form.",
                       disabled = FdmTypeMana,
                       disabledTooltip = "This option requires Power Type to be set to Match Form",
                       getValue = function()
@@ -1019,18 +1210,19 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
                       disabled = FdmOff,
                       disabledTooltip = FdmOffTip,
                       values = { none = "None", smart = "Smart Text", curpp = "Power Value", curmaxpp = "Power Value / Max", perpp = "Power %", both = "Power Value | Power %" },
-                      order = { "none", "smart", "curpp", "curmaxpp", "perpp", "both" },
+                      -- WoW Forever lists no Smart Text (EllesmereUI.PowerTextFormat).
+                      order = EllesmereUI.PowerTextFormatOrder({ "none", "smart", "curpp", "curmaxpp", "perpp", "both" }),
                       getValue = function()
-                          local t = FdmCfg(); return t and t.textFormat or "none"
+                          local t = FdmCfg(); return EllesmereUI.PowerTextFormat(t and t.textFormat or "none")
                       end,
                       setValue = function(v)
                           local t = FdmCfg(); if not t then return end
                           t.textFormat = v
                           RefreshFDM(); EllesmereUI:RefreshPage()
                       end }); y = y - h
-                if not EllesmereUI._prebuilding then
+                do
                     -- Placement cog: position, gap, height, offsets
-                    EllesmereUI.BuildInlineCog(fdmRow._leftRegion, { icon = EllesmereUI.DIRECTIONS_ICON,
+                    EllesmereUI.BuildInlineCog(fdmRow._leftRegion, {
                         disabled = FdmOff,
                         disabledTooltip = FdmOffTip,
                         title = "Mana Bar",
@@ -1038,7 +1230,7 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
                             { type = "dropdown", label = "Position",
                               values = { below = "Below", above = "Above", inside = "Inside" },
                               order = { "below", "above", "inside" },
-                              tooltip = "On a vertical Power Bar, Below is the right side and Above is the left side.",
+                              tooltip = "On a vertical bar, Below is right and Above is left.",
                               get = function() local t = FdmCfg(); return t and t.position or "below" end,
                               set = function(v)
                                   local t = FdmCfg(); if not t then return end
@@ -1074,54 +1266,8 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
                               end },
                         },
                     })
-                    -- Text colour, left of the Mana Bar Text dropdown: custom colour
-                    -- or the mana colour, like the Power Text swatches. The text cog
-                    -- below chains left of them.
-                    EllesmereUI.BuildInlineSwatches(fdmRow._rightRegion, {
-                        { tooltip = "Custom Colored",
-                          hasAlpha = true,
-                          getValue = function()
-                              local t = FdmCfg()
-                              if not t then return 1, 1, 1, 1 end
-                              return t.textFillR or 1, t.textFillG or 1, t.textFillB or 1, t.textFillA or 1
-                          end,
-                          setValue = function(r, g, b, a)
-                              local t = FdmCfg(); if not t then return end
-                              t.textFillR, t.textFillG, t.textFillB, t.textFillA = r, g, b, a
-                              RefreshFDM()
-                          end,
-                          onClick = function(self)
-                              local t = FdmCfg(); if not t then return end
-                              if t.textCustomColored == false then
-                                  t.textCustomColored = true; RefreshFDM()
-                                  EllesmereUI:RefreshPage()
-                                  return
-                              end
-                              if self._eabOrigClick then self._eabOrigClick(self) end
-                          end,
-                          refreshAlpha = function()
-                              local t = FdmCfg()
-                              return (t and t.textCustomColored == false) and 0.3 or 1
-                          end },
-                        { tooltip = "Mana Colored",
-                          getValue = function()
-                              local pc = _G._ERB_PowerColors and _G._ERB_PowerColors.MANA
-                              if pc then return pc[1], pc[2], pc[3], 1 end
-                              return 0x23/255, 0x8F/255, 0xE7/255, 1
-                          end,
-                          setValue = function() end,
-                          onClick = function()
-                              local t = FdmCfg(); if not t then return end
-                              t.textCustomColored = false; RefreshFDM()
-                              EllesmereUI:RefreshPage()
-                          end,
-                          refreshAlpha = function()
-                              local t = FdmCfg()
-                              return (t and t.textCustomColored == false) and 1 or 0.3
-                          end },
-                    }, { disabled = FdmTextDis, disabledTooltip = FdmTextDisTip, size = 20 })
                     -- Text cog: the Power Text cog's options plus Text Size
-                    EllesmereUI.BuildInlineCog(fdmRow._rightRegion, { icon = EllesmereUI.DIRECTIONS_ICON,
+                    EllesmereUI.BuildInlineCog(fdmRow._rightRegion, {
                         disabled = FdmTextDis,
                         disabledTooltip = FdmTextDisTip,
                         title = "Mana Bar Text",
@@ -1141,7 +1287,6 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
                             { type = "dropdown", label = "Anchor",
                               values = { LEFT = "Left", CENTER = "Center", RIGHT = "Right" },
                               order = { "LEFT", "CENTER", "RIGHT" },
-                              tooltip = "Anchor the text inside the bar. The X/Y offsets move it from there.",
                               get = function() local t = FdmCfg(); return t and t.textAnchor or "CENTER" end,
                               set = function(v)
                                   local t = FdmCfg(); if not t then return end
@@ -1161,6 +1306,53 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
                               end },
                         },
                     })
+                    if not EllesmereUI._prebuilding then
+                        -- Text color, left of the text cog: custom color or the
+                        -- mana color, like the Power Text swatches.
+                        EllesmereUI.BuildInlineSwatches(fdmRow._rightRegion, {
+                            { tooltip = "Custom Colored",
+                              hasAlpha = true,
+                              getValue = function()
+                                  local t = FdmCfg()
+                                  if not t then return 1, 1, 1, 1 end
+                                  return t.textFillR or 1, t.textFillG or 1, t.textFillB or 1, t.textFillA or 1
+                              end,
+                              setValue = function(r, g, b, a)
+                                  local t = FdmCfg(); if not t then return end
+                                  t.textFillR, t.textFillG, t.textFillB, t.textFillA = r, g, b, a
+                                  RefreshFDM()
+                              end,
+                              onClick = function(self)
+                                  local t = FdmCfg(); if not t then return end
+                                  if t.textCustomColored == false then
+                                      t.textCustomColored = true; RefreshFDM()
+                                      EllesmereUI:RefreshPage()
+                                      return
+                                  end
+                                  if self._eabOrigClick then self._eabOrigClick(self) end
+                              end,
+                              refreshAlpha = function()
+                                  local t = FdmCfg()
+                                  return (t and t.textCustomColored == false) and 0.3 or 1
+                              end },
+                            { tooltip = "Mana Colored",
+                              getValue = function()
+                                  local pc = _G._ERB_PowerColors and _G._ERB_PowerColors.MANA
+                                  if pc then return pc[1], pc[2], pc[3], 1 end
+                                  return 0x23/255, 0x8F/255, 0xE7/255, 1
+                              end,
+                              setValue = function() end,
+                              onClick = function()
+                                  local t = FdmCfg(); if not t then return end
+                                  t.textCustomColored = false; RefreshFDM()
+                                  EllesmereUI:RefreshPage()
+                              end,
+                              refreshAlpha = function()
+                                  local t = FdmCfg()
+                                  return (t and t.textCustomColored == false) and 1 or 0.3
+                              end },
+                        }, { disabled = FdmTextDis, disabledTooltip = FdmTextDisTip })
+                    end
                 end
                 if SCP then
                     local costRow
@@ -1182,9 +1374,11 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
     _, h = W:Spacer(parent, y, 16);  y = y - h
 
     -- HEALTH BAR (section header + Row 1 now via the shared builder)
-    y = ns.ERB_BuildHealthSection(parent, y, {
+    local healthSection, healthEnableRow, healthJump
+    y, healthSection, healthEnableRow, healthJump = ns.ERB_BuildHealthSection(parent, y, {
         cfg = function() return DB().health end, advanced = false, syncRows = _syncRows,
     })
+    AddPreviewEye(healthSection, "HEALTH BAR", "health", healthJump)
 
     -- Row: Anchor to Cursor | Cursor Position (cog: X + Y). Appended outside the shared section builder, so it carries its own hidden-while-disabled gate (the builder's toggle rebuilds on flips)
     if DB().health.enabled then
@@ -1201,40 +1395,45 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
     -- ARCANE SOUL (SUNFURY)
     -- Mage-only: the section is absent entirely for every other class rather
     -- than built and disabled, since nothing in it can ever apply to them.
+    -- Absent on WoW Forever too, which has no Arcane spec or Sunfury.
     -- The spec/hero-tree gate itself lives in the module (it changes at
     -- runtime); this only decides whether the controls exist at all.
-    if select(2, UnitClass("player")) == "MAGE" then
+    local asSection, asEnableRow
+    if select(2, UnitClass("player")) == "MAGE" and not EllesmereUI.IS_FOREVER then
         -- Straight to the module: this display is not part of the bar build,
         -- so a full ApplyAll would rebuild every bar to retint one string.
+        -- The preview header shows the same sample, so it follows too.
         local function RefreshAS()
             if ns.AS_Apply then ns.AS_Apply() end
+            env.UpdatePreviewHeader()
         end
         local asOff = function() local p = DB(); return p and not p.arcaneSoul.enabled end
         local AS_TIP = "Arcane Soul Helper"
 
-        _, h = W:SectionHeader(parent, "ARCANE SOUL (SUNFURY)", y);  y = y - h
+        asSection, h = W:SectionHeader(parent, "ARCANE SOUL (SUNFURY)", y);  y = y - h
+        local asJump = EllesmereUI.BuildSectionUnlockJump(asSection, { key = "EUI_ArcaneSoul", disabled = asOff, disabledTooltip = AS_TIP })
+        AddPreviewEye(asSection, "ARCANE SOUL (SUNFURY)", "arcaneSoul", asJump)
 
         -- Row: Enable Arcane Soul Helper (+ position cog) | Show Threshold
-        local asEnableRow
         asEnableRow, h = W:DualRow(parent, y,
             { type = "toggle", text = "Enable Arcane Soul Helper",
-              tooltip = "Shows a countdown to the Arcane Soul window over the last seconds of Arcane Surge, then the time left inside it. Sunfury Arcane Mages only.",
+              tooltip = "Countdown to the Arcane Soul window. Sunfury Arcane Mages only.",
               getValue = function() local p = DB(); return p and p.arcaneSoul.enabled end,
               setValue = function(v)
                   local p = DB(); if not p then return end
                   p.arcaneSoul.enabled = v; RefreshAS(); EllesmereUI:RefreshPage()
               end },
             { type = "slider", text = "Show Threshold", min = 1, max = 15, step = 1,
-              tooltip = "Seconds of Arcane Surge left when the countdown appears. Always in seconds, including in GCD mode.",
+              tooltip = "Always in seconds, even in GCD mode.",
               disabled = asOff, disabledTooltip = AS_TIP,
               getValue = function() local p = DB(); return p and p.arcaneSoul.threshold or 5 end,
               setValue = function(v) local p = DB(); if not p then return end; p.arcaneSoul.threshold = v; RefreshAS() end }
         );  y = y - h
 
         -- Inline position cog (X/Y + unlock) on Enable, as on the GCD Bar page
-        if not EllesmereUI._prebuilding then
+        do
             local rgn = asEnableRow._leftRegion
-            EllesmereUI.BuildInlineCog(rgn, { icon = EllesmereUI.DIRECTIONS_ICON,
+            EllesmereUI.BuildInlineCog(rgn, {
                 disabled = function() local p = DB(); return p and not p.arcaneSoul.enabled end,
                 disabledTooltip = AS_TIP,
                 title = "Arcane Soul Position",
@@ -1288,7 +1487,7 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
         end
         _, h = W:DualRow(parent, y,
             { type = "dropdown", text = "Countdown Format",
-              tooltip = "Seconds counts the time down in tenths. GCD Count counts whole global cooldowns instead, so inside Arcane Soul it reads as the number of Arcane Barrages that still fit, ending on a coloured LAST. Seconds + GCD in Soul mixes the two: tenths counting down to the window, Barrage count once it opens.",
+              tooltip = "GCD Count shows how many Arcane Barrages still fit inside Arcane Soul.",
               disabled = asOff, disabledTooltip = AS_TIP,
               values = asFormatValues, order = asFormatOrder,
               getValue = function() local p = DB(); return p and p.arcaneSoul.countMode or "seconds" end,
@@ -1388,6 +1587,9 @@ function ns.ERB_BuildBarDisplayPage(pageName, parent, yOffset)
         _clickMappings.classResource = { section = classSection, target = classEnableRow }
         -- The Resource Text row lives inside the shared class-resource section builder, so it must be returned from there -- naming a local from that scope here silently resolves to nil and the count-text click does nothing.
         _clickMappings.countText = { section = classSection, target = classResourceTextRow, slotSide = "left" }
+        _clickMappings.power = { section = powerSection, target = powerEnableRow }
+        _clickMappings.health = { section = healthSection, target = healthEnableRow }
+        if asSection then _clickMappings.arcaneSoul = { section = asSection, target = asEnableRow } end
     end
 
     return math.abs(y)

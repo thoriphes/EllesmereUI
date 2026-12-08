@@ -24,6 +24,15 @@ local MakeFont   = EllesmereUI.MakeFont
 local MakeBorder = EllesmereUI.MakeBorder
 local MODEL      = EllesmereUI._ModuleNS["EllesmereUIForeverEssentials"]._MacroModel
 local B, S, MM   = MODEL.B, MODEL.S, MODEL.MM
+-- Page reuse: the frames this file builds go through the options frame pool
+-- (EllesmereUI_FramePool.lua, the options addon's first file), which hands a
+-- kept page its previous build's frames back reset to new; on any other
+-- parent it is the plain CreateFrame. The page's event frame, kept across
+-- builds, leaves the pool once made (Pool.Keep); the header's icon grid is
+-- never pooled (LayoutGrid); deferred work on a pooled frame checks its
+-- dress (Pool.Gen).
+local CreateFrame = EllesmereUI._Pool.CreateFrame
+local PoolKeep, PoolGen = EllesmereUI._Pool.Keep, EllesmereUI._Pool.Gen
 
 local function L(s) return EllesmereUI.L(s) end
 
@@ -109,8 +118,9 @@ end
 local function TextBox(parent, w, h)
     local box = CreateFrame("Frame", nil, parent)
     box:SetSize(w, h)
-    SolidTex(box, "BACKGROUND", 0, 0, 0, 0.5):SetAllPoints()
-    local brd = MakeBorder(box, 1, 1, 1, 0.2, PP)
+    local boxBg = SolidTex(box, "BACKGROUND", 0, 0, 0, 0.5)
+    boxBg:SetAllPoints()
+    local brd = EllesmereUI.MakeRoundedBorder(box, 1, 1, 1, 0.2, boxBg)
     local sf = CreateFrame("ScrollFrame", nil, box)
     sf:SetPoint("TOPLEFT", 10, -8)
     sf:SetSize(w - 22, h - 16)
@@ -284,7 +294,11 @@ local function AttachSuggest(box, onPick, list)
     -- A plain mouse down drops the box's focus before a row of the list gets
     -- that press (a modified click keeps the focus), so the list closes a frame
     -- later: a pick on it still lands, a press anywhere else still closes it.
+    -- A page rebuild in between may dress the box again: the close then
+    -- belongs to the old dress and does nothing.
+    local dressGen = PoolGen(box)
     local function CloseIfUnfocused()
+        if PoolGen(box) ~= dressGen then return end
         if suggestOwner == box and not box:HasFocus() then HideSuggest() end
     end
     box:HookScript("OnEditFocusLost", function()
@@ -296,117 +310,21 @@ local function AttachSuggest(box, onPick, list)
 end
 
 -------------------------------------------------------------------------------
---  Icon picker (popup shell): "?" first, then this open's spellbook icons,
---  then every macro icon the game offers, read once per session (repeats
---  allowed, as in Blizzard's own list). Never Blizzard's
---  IconDataProviderMixin: driven from here it would write the file state
---  Blizzard's macro window shares and force a full collect.
+--  Icon picker: the suite's (EllesmereUI.ShowIconPicker) with "?" first, then
+--  this open's spellbook icons (each once), then every icon the game offers.
 -------------------------------------------------------------------------------
-local picker, baseIcons
-
-local function PickerIcon(i)
-    if i == 1 then return MM.QUESTION end
-    local spells = picker.spells
-    if i - 1 <= #spells then return spells[i - 1] end
-    return baseIcons[i - 1 - #spells]
-end
-
-local function PickerClick(self)
-    local onPick = picker.onPick
-    picker.Close()
-    if onPick then onPick(self.value) end
-end
+local pickerHandle   -- this page's open of the shared picker
 
 local function OpenPicker(onPick)
-    local COLS, ROWS, SIZE = 10, 6, 40
-    if not picker then
-        local p = {}
-        function p.Close()
-            p.dimmer:Hide()
-            p.spells, p.onPick = nil, nil   -- the spell list lives only while it is open
-        end
-        p.dimmer, p.popup = EllesmereUI.BuildPopupShell("EUIMacroIconPicker", {
-            w = COLS * SIZE + 40, h = ROWS * SIZE + 132, bump = 1, onEscape = p.Close, onDimmerDown = p.Close,
-        })
-        local popup = p.popup
-        local title = MakeFont(popup, 16, "", 1, 1, 1)
-        title:SetPoint("TOP", popup, "TOP", 0, -20)
-        title:SetText(EllesmereUI.L("Choose Icon"))
-        local sub = MakeFont(popup, 12, nil, 1, 1, 1, EllesmereUI.TEXT_DIM_A)
-        sub:SetPoint("TOP", title, "BOTTOM", 0, -8)
-        sub:SetText(EllesmereUI.L("The question mark shows the spell's icon (with #showtooltip)."))
-        p.buttons = {}
-        for i = 1, COLS * ROWS do
-            local b = NewCell(popup)
-            b:SetSize(SIZE - 4, SIZE - 4)
-            b:SetFrameLevel(popup:GetFrameLevel() + 2)   -- above the scroll frame below
-            b:SetPoint("TOPLEFT", 20 + ((i - 1) % COLS) * SIZE, -70 - floor((i - 1) / COLS) * SIZE)
-            -- Left clicks only, and no drag: a drag would swallow the click.
-            b:RegisterForClicks("LeftButtonUp")
-            b:RegisterForDrag()
-            b.plus:Hide()
-            b:SetScript("OnClick", PickerClick)
-            p.buttons[i] = b
-        end
-        -- The shared scroll bar on an empty scroll frame under the grid: its
-        -- child is as tall as every icon row, and the scroll value picks the
-        -- first row the grid shows (the grid itself stays put).
-        local sf = CreateFrame("ScrollFrame", nil, popup)
-        sf:SetFrameLevel(popup:GetFrameLevel() + 1)
-        sf:SetPoint("TOPLEFT", popup, "TOPLEFT", 20, -70)
-        sf:SetSize(COLS * SIZE + 12, ROWS * SIZE)
-        p.child = CreateFrame("Frame", nil, sf)
-        p.child:SetSize(COLS * SIZE, ROWS * SIZE)
-        sf:SetScrollChild(p.child)
-        p.updateThumb, p.scrollTo = EllesmereUI.AttachSmoothScrollbar(sf, {
-            step = SIZE, child = p.child,
-            onScroll = function(v)
-                local off = floor(v / SIZE + 0.5) * COLS
-                if off ~= p.offset then
-                    p.offset = off
-                    p.Update()
-                end
-            end,
-        })
-        function p.Update()
-            for i, b in ipairs(p.buttons) do
-                local icon = PickerIcon(p.offset + i)
-                b.value = icon
-                if icon then
-                    b.icon:SetTexture(IconPath(icon))
-                    b.selected = icon == p.current
-                    b.Paint(false)
-                    b:Show()
-                else
-                    b:Hide()
-                end
-            end
-        end
-        p.cancel = EllesmereUI.MakePopupButton(popup, "BOTTOM", popup, "BOTTOM", 0, 18,
-            1, 1, 1, 0.75, 1, 1, 1, 1, 1, 1, 1, 0.25, 1, 1, 1, 0.5)
-        p.cancel._lbl:SetText(EllesmereUI.L("Cancel"))
-        p.cancel:SetScript("OnClick", p.Close)
-        picker = p
-    end
-    if not baseIcons then
-        baseIcons = {}
-        GetLooseMacroIcons(baseIcons)
-        GetLooseMacroItemIcons(baseIcons)
-        GetMacroIcons(baseIcons)
-        GetMacroItemIcons(baseIcons)
-    end
-    local spells, seen = {}, {}
+    local lead, seen = { MM.QUESTION }, {}
     for _, s in ipairs(S.List()) do
-        if s.icon and not seen[s.icon] then seen[s.icon] = true; spells[#spells + 1] = s.icon end
+        if s.icon and not seen[s.icon] then seen[s.icon] = true; lead[#lead + 1] = s.icon end
     end
-    picker.spells, picker.offset, picker.onPick, picker.current = spells, 0, onPick, cur.icon
-    picker.cancel._resetAnim()
-    picker.Update()
-    picker.dimmer:Show()
-    -- The bar's range: one row per COLS icons, back at the top on every open.
-    picker.child:SetHeight(math.ceil((1 + #spells + #baseIcons) / COLS) * SIZE)
-    picker.scrollTo(0)
-    picker.updateThumb()
+    pickerHandle = EllesmereUI.ShowIconPicker({
+        title = EllesmereUI.L("Choose Icon"),
+        subtitle = EllesmereUI.L("The question mark shows the spell's icon (with #showtooltip)."),
+        current = cur.icon, lead = lead, onPick = onPick,
+    })
 end
 
 -------------------------------------------------------------------------------
@@ -579,7 +497,8 @@ local function PostCell(rgn, cfg)
         if rgn._control then rgn._control:Hide() end
         local cb = cfg._cb
         local dd, refresh = EllesmereUI.BuildVisOptsCBDropdown(rgn, 170, rgn:GetFrameLevel() + 2, cb.items,
-            cb.get, cb.set, nil, 14, nil, nil, cb.onClosed, { noAllLabel = true })
+            cb.get, cb.set, nil, 14, nil, nil, cb.onClosed,
+            { undo = true, undoDeep = cb.undoDeep, undoAfter = cb.undoAfter, noAllLabel = true })
         PP.Point(dd, "RIGHT", rgn, "RIGHT", -20, 0)
         rgn._control = dd
         EllesmereUI.RegisterWidgetRefresh(refresh)
@@ -673,7 +592,7 @@ local function LineRows(body, y, ctx, l)
         if K.reset then
             Add(Input("Reset", function() return l.reset end, function(t) l.reset = t; Changed() end, {
                 ph = "target/combat/8",
-                tip = "When the sequence starts over: target (target change), combat (leaving combat), shift/ctrl/alt or seconds. Separate several with /." }))
+                tip = "When the sequence restarts: target, combat, shift/ctrl/alt or seconds. Separate with /." }))
         end
     end
 
@@ -683,7 +602,7 @@ local function LineRows(body, y, ctx, l)
         local v = l.variants[k]
         if k > 1 then
             Add({ type = "label", text = EllesmereUI.Lf("Else: Variant %d", k),
-                tooltip = "Variants are checked top to bottom: the first one whose conditions match is used. A variant without conditions is the fallback.",
+                tooltip = "The first variant whose conditions match is used; one with none is the fallback.",
                 _remove = function() table.remove(l.variants, k); ctx.onChange(true) end })
         end
         if K.key == "targetmarker" then
@@ -711,6 +630,10 @@ local function LineRows(body, y, ctx, l)
                 "The line only runs while the left ones are true and the right (Not) ones are false.")
             cond._cb = {
                 items = CondItems(),
+                -- Unticking drops the condition's value: undo puts back the
+                -- whole line (value and order), then rebuilds the editor.
+                undoDeep = function() return v end,
+                undoAfter = function() ctx.onChange(true) end,
                 get = function(key, neg)
                     local pk = key:match("^p:(.+)$")
                     if pk then
@@ -953,7 +876,11 @@ end
 -- Returns the grid's height.
 local function LayoutGrid(g, hdr, y, w, count, bind)
     if not g.frame then
-        local f = CreateFrame("Frame", nil, hdr)
+        -- Kept for the session and never pooled (the global CreateFrame): the
+        -- panel detaches it before each header build (a kept header root's
+        -- EUI_NS.DropRootForeign, the plain header's clear) and it is
+        -- re-parented below.
+        local f = _G.CreateFrame("Frame", nil, hdr)
         local scroll = CreateFrame("ScrollFrame", nil, f)
         scroll:SetAllPoints()
         scroll:SetClipsChildren(true)
@@ -1235,15 +1162,17 @@ end
 -- click under way opened stays.
 local function ClosePopupsIfHidden()
     if shown then return end
-    if picker then picker.Close() end
+    EllesmereUI.CloseIconPicker(pickerHandle)
     if menuOwner and EllesmereUI.ContextMenuOwner() == menuOwner then EllesmereUI.CloseContextMenu() end
 end
 
 -- One event frame, re-parented into each build of the page: its show and hide
 -- are the page's, so the events are registered only while the page is shown.
+-- Made under the page and kept out of its pool (Pool.Keep): a later build of
+-- the page hides it with the page instead of handing it out again.
 local function WatchEvents(parent)
     if not evf then
-        evf = CreateFrame("Frame")
+        evf = PoolKeep(CreateFrame("Frame", nil, parent))
         evf._searchIgnore = true  -- the inline search never hides it
         evf:SetScript("OnEvent", OnEvent)
         evf:SetScript("OnShow", function(self)
@@ -1267,7 +1196,7 @@ local function WatchEvents(parent)
             ReadText()
             self:UnregisterAllEvents()
             HideSuggest()
-            if (picker and picker.dimmer:IsShown())
+            if EllesmereUI.IconPickerShown(pickerHandle)
                 or (menuOwner and EllesmereUI.ContextMenuOwner() == menuOwner) then
                 C_Timer.After(0, ClosePopupsIfHidden)
             end
@@ -1295,7 +1224,6 @@ local function BuildMacroBody(parent, y, enable)
         end, { width = 170, ph = "Max. 16 characters", maxLetters = MM.MAX_NAME }),
         { type = "dropdown", text = "Saved For", values = { account = "Account", char = "Character" },
           order = LIST_ORDER,
-          tooltip = "Account macros exist on all your characters, character macros only on this one.",
           getValue = function() return cur.perChar and "char" or "account" end,
           setValue = function(v) cur.perChar = v == "char"; Dirty() end,
           -- A saved macro moves through Move, which warns that its bar buttons go.
@@ -1310,7 +1238,7 @@ local function BuildMacroBody(parent, y, enable)
               end)
           end,
           _icon = function() return cur.icon end },
-        { type = "toggle", text = "Show Spell Tooltip", tooltip = "#showtooltip: the button shows the spell's icon and tooltip.",
+        { type = "toggle", text = "Show Spell Tooltip",
           getValue = function() return cur.model.tooltip end,
           setValue = function(v) cur.model.tooltip = v; ApplyEdit(false) end },
         Input("Tooltip Spell", function() return cur.model.tooltipSpell end,
@@ -1368,7 +1296,7 @@ _G._EUI_BuildForeverMacrosPage = function(pageName, parent, yOffset)
     parent._showRowDivider = true
     _, h = W:SectionHeader(parent, "MACRO", y);  y = y - h
     local enable = { type = "toggle", text = "Enable Macro Manager",
-        tooltip = "Edit your macros by click: a line editor with every option and the live macro text. /euimacros opens this page.",
+        tooltip = "A click-by-click macro editor. /euimacros opens this page.",
         getValue = KIT.Enabled,
         setValue = function(v)
             KIT.Cfg().enabled = v

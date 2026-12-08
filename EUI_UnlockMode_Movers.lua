@@ -22,6 +22,94 @@ local DeselectMover, GetActionBarVisualSize, SortMoverFrameLevels = UM.DeselectM
 
 local _mouseHeld = false       -- true while left mouse button is held down anywhere
 
+local function OverlapUsesScroll(method)
+    return method == "scroll" or method == "shiftscroll" or method == "controlscroll" or method == "altscroll"
+end
+
+local function OverlapModifierDown(method)
+    if method == "scroll" then return true end
+    if method == "shiftscroll" then return IsShiftKeyDown() end
+    if method == "controlscroll" then return IsControlKeyDown() end
+    if method == "altscroll" then return IsAltKeyDown() end
+    return false
+end
+
+local function OverlapScrollDown()
+    local method = EllesmereUI.GetUnlockOverlapMethod()
+    return OverlapUsesScroll(method) and OverlapModifierDown(method)
+end
+
+function UM.UpdateMoverMouseWheel()
+    local method = EllesmereUI.GetUnlockOverlapMethod()
+    local active = UM.isUnlocked and UM.arrowKeyFrame and UM.arrowKeyFrame:IsShown()
+        and OverlapUsesScroll(method)
+    if UM.arrowKeyFrame then
+        if active and method ~= "scroll" then
+            UM.arrowKeyFrame:RegisterEvent("MODIFIER_STATE_CHANGED")
+        else
+            UM.arrowKeyFrame:UnregisterEvent("MODIFIER_STATE_CHANGED")
+        end
+    end
+    local enabled = active and OverlapModifierDown(method) or false
+    for _, m in pairs(movers) do
+        m:EnableMouseWheel(enabled)
+        if m._linkBtns then
+            for _, btn in ipairs(m._linkBtns) do btn:EnableMouseWheel(enabled) end
+        end
+        if m._cogBtn then m._cogBtn:EnableMouseWheel(enabled) end
+    end
+end
+EllesmereUI.RefreshUnlockOverlapMethod = UM.UpdateMoverMouseWheel
+
+-- Rotate only the overlay levels; the real elements and saved layout stay put.
+local function CycleOverlappingMovers(current, delta)
+    if not UM.isUnlocked or InCombatLockdown() or _mouseHeld or delta == 0
+        or not OverlapScrollDown() then return end
+    local hits = {}
+    for _, m in pairs(movers) do
+        if m._dragging then return end
+        if m:IsShown() and m:IsMouseOver() then
+            hits[#hits + 1] = { mover = m, base = m._baseLevel, raised = m._raisedLevel }
+        end
+    end
+    if #hits < 2 then return end
+    table.sort(hits, function(a, b)
+        if a.base == b.base then return a.mover._barKey < b.mover._barKey end
+        return a.base > b.base
+    end)
+    local index
+    for i, hit in ipairs(hits) do
+        if hit.mover == current then index = i; break end
+    end
+    if not index then return end
+    index = (index - 1 + (delta > 0 and -1 or 1)) % #hits + 1
+    local target = hits[index].mover
+    for i = 1, #hits do
+        local m = hits[(index + i - 2) % #hits + 1].mover
+        m._baseLevel = hits[i].base
+        m._raisedLevel = hits[i].raised
+        m._cycleLowered = m ~= target
+        m._hoverPending = false
+    end
+    -- Raise first so none of the lowered overlays can take mouse focus midway.
+    target:SetFrameLevel(target._raisedLevel + 100)
+    local ar, ag, ab = GetAccent()
+    EllesmereUI.HideWidgetTooltip()
+    for _, hit in ipairs(hits) do
+        local m = hit.mover
+        if m ~= target then
+            if m._forceCollapse then m._forceCollapse() end
+            m:SetFrameLevel(m._baseLevel)
+            if m._cogBtn then m._cogBtn:SetFrameLevel(m._baseLevel + 10) end
+            if not m._selected then
+                if not UM.darkOverlaysEnabled then m:SetAlpha(MOVER_ALPHA) end
+                m._brd:SetColor(ar, ag, ab, 0.6)
+            end
+        end
+    end
+    target:GetScript("OnEnter")(target)
+end
+
 -- True while any part of a frame's rect reads secret: all of it when the frame
 -- rides an engine aura container, its size alone when only one edge does (a
 -- Blizzard Style unit frame's box around its aura stack). Nothing measures it then.
@@ -87,7 +175,7 @@ end
 
 -- Clickable row: a highlight texture and a left label. Comes back with no
 -- scripts, the highlight clear, the label idle grey, anchored on its left only
--- and wrapping, and the arrow and flyout of an earlier use hidden.
+-- and wrapping, and the arrow, check box and flyout of an earlier use hidden.
 function MenuPool.Item(menu, y, h)
     local p = menu._pool
     local n = p.nItems + 1
@@ -120,9 +208,40 @@ function MenuPool.Item(menu, y, h)
     lbl:SetWordWrap(true)
     lbl:SetTextColor(0.75, 0.75, 0.75, 0.9)
     if it._arrow then it._arrow:Hide() end
+    if it._check then it._check:Hide() end
     if it._sub then it._sub:Hide() end
     it:Show()
     return it, hl, lbl
+end
+
+-- Check box on a pooled row's left (the suite's checkbox look, filled in the
+-- menu's linked orange while checked); the label moves to its right. dim
+-- greys the box on a row that cannot be picked.
+function MenuPool.Check(it, checked, dim)
+    local box = it._check
+    if not box then
+        box = CreateFrame("Frame", nil, it)
+        box:SetSize(12, 12)
+        box:SetPoint("LEFT", it, "LEFT", 10, 0)
+        local bg = box:CreateTexture(nil, "BACKGROUND")
+        bg:SetAllPoints()
+        bg:SetColorTexture(0.114, 0.106, 0.099, 1)
+        box._brd = EllesmereUI.MakeBorder(box, 0.4, 0.4, 0.4, 0.6)
+        local fill = box:CreateTexture(nil, "ARTWORK")
+        EllesmereUI.PP.SetInside(fill, box, 2, 2)
+        fill:SetColorTexture(1, 0.7, 0.3, 1)
+        box._fill = fill
+        it._check = box
+    end
+    box._fill:SetShown(checked and true or false)
+    if checked then box._brd:SetColor(1, 0.7, 0.3, 0.8)
+    else box._brd:SetColor(0.4, 0.4, 0.4, 0.6) end
+    box:SetAlpha(dim and 0.3 or 1)
+    box:Show()
+    local lbl = it._lbl
+    lbl:ClearAllPoints()
+    lbl:SetPoint("LEFT", box, "RIGHT", 6, 0)
+    return box
 end
 
 -- Right-pointing arrow on a pooled row (a row that opens a flyout).
@@ -237,9 +356,8 @@ local function CreateMover(barKey)
     local existing = movers[barKey]
 
     -- Skip elements that are intentionally hidden or currently anchored
-    -- (keepMoverWhenAnchored elements keep a position-locked mover instead).
-    if elem and ((elem.isHidden and elem.isHidden())
-        or (elem.isAnchored and elem.isAnchored() and not elem.keepMoverWhenAnchored)) then
+    if elem and ((elem.isHidden and elem.isHidden(barKey))
+        or (elem.isAnchored and elem.isAnchored())) then
         if existing then existing:Hide() end
         return nil
     end
@@ -265,10 +383,11 @@ local function CreateMover(barKey)
     mover:SetMovable(true)
     mover:RegisterForDrag("LeftButton")
     mover:EnableMouse(true)
-    mover:SetScript("OnMouseDown", function(self, button)
-        if button == "LeftButton" then _mouseHeld = true end
-    end)
-    -- OnMouseUp is set later (after link buttons are created) to also handle link drag forwarding
+    local function OnMoverWheel(_, delta) CycleOverlappingMovers(mover, delta) end
+    mover:EnableMouseWheel(OverlapScrollDown())
+    mover:SetScript("OnMouseWheel", OnMoverWheel)
+    -- OnMouseDown and OnMouseUp are set later (after link buttons are created):
+    -- a press on the body arms the same press-started drag the link buttons use.
 
     -- Background (matches cogwheel dark color at 75% opacity). Elements may
     -- override the base color via their moverBg definition field; the base is
@@ -370,6 +489,10 @@ local function CreateMover(barKey)
 
     -- Store link buttons on mover so OnLeave can check if any are hovered
     mover._linkBtns = { wmBtn, hmBtn, atBtn, gdBtn }
+    for _, btn in ipairs(mover._linkBtns) do
+        btn:EnableMouseWheel(OverlapScrollDown())
+        btn:SetScript("OnMouseWheel", OnMoverWheel)
+    end
 
     -- Font strings inside each button (accent colored, drop shadow)
     local wmFS = wmBtn:CreateFontString(nil, "OVERLAY")
@@ -451,11 +574,13 @@ local function CreateMover(barKey)
     -- width calc all read this so they never drift apart. `fb` = fallback width.
     local function ActiveLinks()
         local t = {}
+        -- A match resizes this element through its own setter, so each match
+        -- button shows only when that setter exists.
         if canMatchSource then
-            t[#t + 1] = { btn = wmBtn, fs = wmFS, fb = 50 }
-            t[#t + 1] = { btn = hmBtn, fs = hmFS, fb = 55 }
+            if not elem or elem.setWidth then t[#t + 1] = { btn = wmBtn, fs = wmFS, fb = 50 } end
+            if not elem or elem.setHeight then t[#t + 1] = { btn = hmBtn, fs = hmFS, fb = 55 } end
         end
-        if canAnchorTo and not ns.IsMoverPosLocked(barKey) then
+        if canAnchorTo then
             t[#t + 1] = { btn = atBtn, fs = atFS, fb = 45 }
         end
         if canGrow then
@@ -571,6 +696,7 @@ local function CreateMover(barKey)
             end
             -- Anchor mover to bar TOPLEFT for pixel-perfect overlay
             EllesmereUI._unlockAttachMover(self2, b, bk, il, it)
+            UM.PointPicker.Refresh(self2)
         end)
     end
 
@@ -618,11 +744,18 @@ local function CreateMover(barKey)
         gdFS:SetTextColor(1, 0.7, 0.3, 0.85)
     end
 
+    -- Accent change (accent callback below): later repaints read the new color; the
+    -- resting border takes it now, a hovered or selected one on leave, link texts on hover.
+    function mover._applyAccent()
+        ar, ag, ab = GetAccent()
+        if not mover._selected and UM.hoveredMover ~= mover then brd:SetColor(ar, ag, ab, 0.6) end
+    end
+
     -- Update the name label color based on anchor state
     local function RefreshAnchoredIdle()
         -- A link on an element that places itself (ownsPosition) is inert.
         local ai = not (elem and elem.ownsPosition) and GetAnchorInfo(barKey) or nil
-        isAnchored = ai ~= nil or ns.IsMoverPosLocked(barKey)
+        isAnchored = ai ~= nil
         nameFS:SetText(EllesmereUI.L(label))
         if isAnchored then
             nameFS:SetTextColor(1, 0.7, 0.3, 0.85)
@@ -934,34 +1067,47 @@ local function CreateMover(barKey)
     -- Forward drag from link buttons to the mover using OnMouseDown/Up instead of
     -- WoW's drag system: RegisterForDrag fires OnDragStop as soon as the button
     -- moves (happens when the hover row collapses on drag start), breaking the drag
-    -- immediately; OnMouseDown/Up bypass that. To avoid collapsing the action row on a plain click, defer drag start until the cursor moves 3px.
+    -- immediately; OnMouseDown/Up bypass that. To avoid collapsing the action row on a plain click, defer drag start until the cursor moves past a small threshold.
+    -- The mover body uses the same press start: WoW's own drag start comes only
+    -- after the cursor has travelled a while, so a body drag began late. The
+    -- press point is kept as the grab point (_pressX/_pressY, read by
+    -- OnDragStart), so the element catches up with the cursor as it starts.
     local linkDragPending = false
     local linkDragStartX, linkDragStartY = 0, 0
+    local linkDragThresh = 1
+    local BODY_DRAG_THRESH = 3  -- UIParent units: a click that wobbles stays a click
 
-    local function LinkMouseDown(btn, button)
-        if button ~= "LeftButton" then return end
+    local function ArmPressDrag(thresh)
         local sc = UIParent:GetEffectiveScale()
         linkDragStartX, linkDragStartY = GetCursorPosition()
         linkDragStartX = linkDragStartX / sc
         linkDragStartY = linkDragStartY / sc
+        linkDragThresh = thresh
         linkDragPending = true
+        mover._pressX, mover._pressY = linkDragStartX, linkDragStartY
         -- Poll for movement threshold before committing to drag
         mover:SetScript("OnUpdate", function(s)
             if not linkDragPending then return end
             local sc2 = UIParent:GetEffectiveScale()
             local mx, my = GetCursorPosition()
             mx = mx / sc2; my = my / sc2
-            if abs(mx - linkDragStartX) > 1 or abs(my - linkDragStartY) > 1 then
+            if abs(mx - linkDragStartX) > linkDragThresh or abs(my - linkDragStartY) > linkDragThresh then
                 linkDragPending = false
+                EllesmereUI.HideWidgetTooltip()
                 -- Now fire the real drag start
                 local script = mover:GetScript("OnDragStart")
                 if script then script(mover) end
             end
         end)
     end
+    local function LinkMouseDown(btn, button)
+        if button ~= "LeftButton" then return end
+        ArmPressDrag(1)
+    end
     local function LinkMouseUp(btn, button)
         if button ~= "LeftButton" then return end
         linkDragPending = false
+        mover._pressX, mover._pressY = nil, nil
         if mover._dragging then
             local script = mover:GetScript("OnDragStop")
             if script then script(mover) end
@@ -976,15 +1122,21 @@ local function CreateMover(barKey)
     hmBtn:SetScript("OnMouseUp",   LinkMouseUp)
     atBtn:SetScript("OnMouseDown", LinkMouseDown)
     atBtn:SetScript("OnMouseUp",   LinkMouseUp)
+    mover:SetScript("OnMouseDown", function(self, button)
+        if button == "LeftButton" then
+            _mouseHeld = true
+            ArmPressDrag(BODY_DRAG_THRESH)
+        end
+    end)
     -- Also catch mouse release on the mover itself during a link-initiated drag.
     -- When the user drags far from the link button, the release happens over the
     -- mover (or nowhere), so the link button's OnMouseUp never fires.
     mover:SetScript("OnMouseUp", function(self, button)
         if button == "LeftButton" then
             _mouseHeld = false
-            if linkDragPending or self._dragging then
-                LinkMouseUp(self, button)
-            end
+            -- Ends a drag, or drops the press poll of a press that never
+            -- became one (a click, or a start refused in combat).
+            LinkMouseUp(self, button)
         end
     end)
 
@@ -1050,7 +1202,6 @@ local function CreateMover(barKey)
 
     atBtn:SetScript("OnClick", function()
         EllesmereUI.HideWidgetTooltip()
-        if ns.IsMoverPosLocked(barKey) then return end
         if GetAnchorInfo(barKey) then
             ClearAnchorInfo(barKey)
             -- Capture current screen position so Save & Exit persists it.
@@ -1079,6 +1230,7 @@ local function CreateMover(barKey)
         UM.pickModeMover = mover
         ShowPickText("Click any element\nto anchor to it")
         FadeOverlayForSelectElement(true)
+        UM.PointPicker.Begin(mover)
     end)
 
     gdBtn:SetScript("OnClick", function()
@@ -1087,7 +1239,7 @@ local function CreateMover(barKey)
         if not UM.growDropdownFrame then
             UM.growDropdownFrame = CreateFrame("Frame", nil, UM.unlockFrame)
             UM.growDropdownFrame:SetFrameStrata("FULLSCREEN_DIALOG")
-            UM.growDropdownFrame:SetFrameLevel(260)
+            UM.SetMoverOverlayLevel(UM.growDropdownFrame, 10)
             UM.growDropdownFrame:SetClampedToScreen(true)
             UM.growDropdownFrame:EnableMouse(true)
             -- Built once: background, border, the title and the divider under it.
@@ -1108,8 +1260,9 @@ local function CreateMover(barKey)
         if not UM.growDropdownCatcher then
             UM.growDropdownCatcher = CreateFrame("Button", nil, UM.unlockFrame)
             UM.growDropdownCatcher:SetFrameStrata("FULLSCREEN_DIALOG")
-            UM.growDropdownCatcher:SetFrameLevel(259)
+            UM.SetMoverOverlayLevel(UM.growDropdownCatcher, 9)
             UM.growDropdownCatcher:SetAllPoints(UIParent)
+            UM.growDropdownCatcher._umCatcher = true  -- not an element for the hover bar
             UM.growDropdownCatcher:RegisterForClicks("AnyUp")
             UM.growDropdownCatcher:SetScript("OnClick", function()
                 UM.growDropdownFrame:Hide()
@@ -1379,8 +1532,8 @@ local function CreateMover(barKey)
         -- bar) must NOT be shown. Mirrors the CreateMover guard so blanket
         -- `for _, m in pairs(movers) do m:Sync() end` loops can't re-show a mover
         -- CreateMover intentionally hid. Action bars resolve elem == nil (no-op); isHidden is read live, so an un-hidden element still syncs.
-        if elem and ((elem.isHidden and elem.isHidden())
-                  or (elem.isAnchored and elem.isAnchored() and not elem.keepMoverWhenAnchored)) then
+        if elem and ((elem.isHidden and elem.isHidden(bk))
+                  or (elem.isAnchored and elem.isAnchored())) then
             self:Hide()
             return
         end
@@ -1566,9 +1719,12 @@ local function CreateMover(barKey)
 
     -- Drag handlers: manual cursor-based positioning for live snap + live bar movement
     mover:SetScript("OnDragStart", function(self)
+        -- The press start (ArmPressDrag) usually begins the drag first; WoW's
+        -- own drag start for the same press comes later and is ignored.
+        if self._dragging then return end
         if InCombatLockdown() then return end
-        -- Position-locked: the module's anchor option owns this bar's position
-        if ns.IsMoverPosLocked(self._barKey) then SelectMover(self); return end
+        if UM.pickMode == "pointAnchor" then return end
+        if UM.PointPicker.Active() then CancelPickMode() end
         -- Anchored bars can be dragged -- the offset from parent is updated on drop
         SelectMover(self)
         self:SetAlpha(UM.darkOverlaysEnabled and 1 or MOVER_DRAG)
@@ -1596,6 +1752,16 @@ local function CreateMover(barKey)
                 self._dragIT, self._dragIB = (t or 0) * es, (bt or 0) * es
             end
         end
+        -- Below-frame extra (see Sync), UIParent units: the mover wraps it, so
+        -- its center sits half of it below the bar's own center.
+        self._dragExtra = 0
+        if elem and elem.getBottomExtra then
+            local bEx = UM.GetBarFrame(self._barKey)
+            local ex = elem.getBottomExtra(self._barKey) or 0
+            if bEx and ex ~= 0 then
+                self._dragExtra = ex * bEx:GetEffectiveScale() / UIParent:GetEffectiveScale()
+            end
+        end
         -- Snap links away instantly during drag (no animation -- it fights with drag positioning)
         hoverState = 0
         hoverTarget = 0
@@ -1605,10 +1771,16 @@ local function CreateMover(barKey)
         -- Record offset from cursor to mover center at drag start
         -- Use stored moverCX/moverCY (base-size center) so expanding/collapsing
         -- hover state does not corrupt the offset when dragging from a link button
+        -- The grab point is the press (ArmPressDrag) when there is one, so the
+        -- cursor's travel before the start is not lost.
         local scale = UIParent:GetEffectiveScale()
-        local curX, curY = GetCursorPosition()
-        curX = curX / scale
-        curY = curY / scale
+        local curX, curY = self._pressX, self._pressY
+        self._pressX, self._pressY = nil, nil
+        if not (curX and curY) then
+            curX, curY = GetCursorPosition()
+            curX = curX / scale
+            curY = curY / scale
+        end
         local cx = (moverCX ~= 0 or moverCY ~= 0) and moverCX or (self:GetLeft() + self:GetRight()) / 2
         local cy = (moverCX ~= 0 or moverCY ~= 0) and moverCY or (self:GetTop() + self:GetBottom()) / 2 - UIParent:GetHeight()
         cy = cy + UIParent:GetHeight()  -- convert back to screen-space Y for drag math
@@ -1622,6 +1794,15 @@ local function CreateMover(barKey)
         local halfH0 = self:GetHeight() / 2
         self._dragHalfW = halfW0
         self._dragHalfH = halfH0
+        -- A grab on the hover-expanded panel can lie outside the collapsed rect;
+        -- keep the grab point inside it so the cursor can push the bar to the edge.
+        -- The start stays the element's own center (the Shift lock holds it and
+        -- OnDragStop's moved check compares with it); the jump the clamp makes is
+        -- kept apart, so the Shift axis is picked from the cursor's own travel.
+        local offX = max(-halfW0, min(halfW0, self._dragOffX))
+        local offY = max(-halfH0, min(halfH0, self._dragOffY))
+        self._dragJumpX, self._dragJumpY = offX - self._dragOffX, offY - self._dragOffY
+        self._dragOffX, self._dragOffY = offX, offY
         local snap0X, snap0Y = SnapPosition(self._barKey, cx, cy, halfW0, halfH0)
         local bar0 = UM.GetBarFrame(self._barKey)
         if bar0 and not InCombatLockdown() then
@@ -1631,7 +1812,7 @@ local function CreateMover(barKey)
             local barHW0 = (bar0:GetWidth() or 0) * 0.5
             local barHH0 = (bar0:GetHeight() or 0) * 0.5
             local barX0 = (snap0X + (self._dragIR - self._dragIL) * 0.5) * ratio0 - barHW0
-            local barY0 = (snap0Y + (self._dragIT - self._dragIB) * 0.5 - UIParent:GetHeight() - (self._dragCenterYOff or 0)) * ratio0 + barHH0
+            local barY0 = (snap0Y + (self._dragIT - self._dragIB) * 0.5 + self._dragExtra * 0.5 - UIParent:GetHeight() - (self._dragCenterYOff or 0)) * ratio0 + barHH0
             local PPd = EllesmereUI and EllesmereUI.PP
             if PPd and PPd.SnapForES then
                 local lockX, lockY = EllesmereUI._snapAxisLocked()
@@ -1676,8 +1857,8 @@ local function CreateMover(barKey)
             -- Shift-axis-lock: constrain to one axis based on initial drag direction
             if IsShiftKeyDown() then
                 if not s._shiftAxis then
-                    local adx = abs(rawCX - s._dragStartCX)
-                    local ady = abs(rawCY - s._dragStartCY)
+                    local adx = abs(rawCX - s._dragJumpX - s._dragStartCX)
+                    local ady = abs(rawCY - s._dragJumpY - s._dragStartCY)
                     -- Determine axis once movement exceeds 3px threshold
                     if adx > 3 or ady > 3 then
                         s._shiftAxis = (adx >= ady) and "X" or "Y"
@@ -1717,7 +1898,7 @@ local function CreateMover(barKey)
                 local barHW = (bar:GetWidth() or 0) * 0.5
                 local barHH = (bar:GetHeight() or 0) * 0.5
                 local barX = (snapCX + (s._dragIR - s._dragIL) * 0.5) * ratio - barHW
-                local barY = (snapCY + (s._dragIT - s._dragIB) * 0.5 - UIParent:GetHeight() - (s._dragCenterYOff or 0)) * ratio + barHH
+                local barY = (snapCY + (s._dragIT - s._dragIB) * 0.5 + s._dragExtra * 0.5 - UIParent:GetHeight() - (s._dragCenterYOff or 0)) * ratio + barHH
                 local PPd = EllesmereUI and EllesmereUI.PP
                 if PPd and PPd.SnapForES then
                     -- When an edge snap is active, skip SnapForES on that axis.
@@ -1785,6 +1966,11 @@ local function CreateMover(barKey)
 
     mover:SetScript("OnDragStop", function(self)
         self:SetScript("OnUpdate", nil)
+        -- One stop per drag: the release reaches here from the mouse-up and,
+        -- when WoW's own drag also started, from WoW too.
+        if not self._dragging then return end
+        -- The release that ends a drag is no click (see OnClick).
+        self._dragStopTime = GetTime()
         self._dragging = false
         _mouseHeld = false
         self:SetAlpha(UM.darkOverlaysEnabled and 1 or MOVER_HOVER)
@@ -1875,8 +2061,14 @@ local function CreateMover(barKey)
         -- moves don't snap this child back. Read actual child edges directly
         -- instead of computing from center+half to avoid float dust from (top+bottom)/2 - height/2 != bottom.
         local ai = GetAnchorInfo(self._barKey)
-        if ai then
-            local targetBar = UM.GetBarFrame(ai.target)
+        if ai and ai.mode == "POINT" then
+            local ox, oy = ns.PointAnchors.Capture(self._barKey, ai)
+            if ox then
+                ai.offsetX, ai.offsetY = ox, oy
+                UM.ApplyAnchorPosition(self._barKey, ai.target, nil, true)
+            end
+        elseif ai then
+            local targetBar = UM.GetAnchorTargetFrame(ai.target)
             if targetBar then
                 local tS = targetBar:GetEffectiveScale()
                 local uiScale = UIParent:GetEffectiveScale()
@@ -1993,6 +2185,7 @@ local function CreateMover(barKey)
     mover:SetScript("OnEnter", function(self)
         if not self._dragging then
             if _mouseHeld and not self._dragging then return end
+            self._cycleLowered = nil
             -- Collapse any other expanded mover before expanding this one
             if UM.hoveredMover and UM.hoveredMover ~= self and not UM.hoveredMover._dragging then
                 if UM.hoveredMover._hideOverlayText then UM.hoveredMover._hideOverlayText() end
@@ -2006,6 +2199,7 @@ local function CreateMover(barKey)
             -- Raise above all other movers
             self:SetFrameLevel(self._raisedLevel + 100)
             if self._cogBtn then self._cogBtn:SetFrameLevel(self:GetFrameLevel() + 10) end
+            UM.PointPicker.Enter(self)
             -- Select Element mode: white border highlight on hover targets
             if UM.selectElementPicker and UM.selectElementPicker ~= self then
                 self._brd:SetColor(1, 1, 1, 0.9)
@@ -2062,11 +2256,12 @@ local function CreateMover(barKey)
         end
     end)
     mover:SetScript("OnLeave", function(self)
+        UM.PointPicker.Leave(self)
         if not self._dragging then
             -- Delay so hovering child buttons (cog, link buttons) doesn't flicker
             C_Timer.After(0.12, function()
-                if self._dragging then return end
-                if self:IsMouseOver() then
+                if self._dragging or self._cycleLowered then return end
+                if self:IsMouseOver() or self._pointHandleHovered then
                     self:SetFrameLevel(self._raisedLevel + 100)
                     self._brd:SetColor(1, 1, 1, 0.9)
                     if not UM.darkOverlaysEnabled then self:SetAlpha(MOVER_HOVER) end
@@ -2104,6 +2299,10 @@ local function CreateMover(barKey)
 
     -- Left-click to select
     mover:SetScript("OnClick", function(self, button)
+        -- A press-started drag can end before WoW's own drag start, and WoW then
+        -- sends the release as a click: it would toggle the selection off.
+        if button == "LeftButton" and self._dragStopTime == GetTime() then return end
+        if UM.PointPicker.BodyClick(self, button) then return end
         if button == "LeftButton" then
             -- Width Match / Height Match / Anchor To pick mode handling
             -- Clicking the source mover itself cancels the pick mode
@@ -2312,7 +2511,7 @@ local function CreateMover(barKey)
                     if not UM.anchorDropdownFrame then
                         UM.anchorDropdownFrame = CreateFrame("Frame", nil, UM.unlockFrame)
                         UM.anchorDropdownFrame:SetFrameStrata("FULLSCREEN_DIALOG")
-                        UM.anchorDropdownFrame:SetFrameLevel(260)
+                        UM.SetMoverOverlayLevel(UM.anchorDropdownFrame, 10)
                         UM.anchorDropdownFrame:SetClampedToScreen(true)
                         UM.anchorDropdownFrame:EnableMouse(true)
                         -- Built once: background, border and both title styles (the
@@ -2337,8 +2536,9 @@ local function CreateMover(barKey)
                     if not UM.anchorDropdownCatcher then
                         UM.anchorDropdownCatcher = CreateFrame("Button", nil, UM.unlockFrame)
                         UM.anchorDropdownCatcher:SetFrameStrata("FULLSCREEN_DIALOG")
-                        UM.anchorDropdownCatcher:SetFrameLevel(259)
+                        UM.SetMoverOverlayLevel(UM.anchorDropdownCatcher, 9)
                         UM.anchorDropdownCatcher:SetAllPoints(UIParent)
+                        UM.anchorDropdownCatcher._umCatcher = true  -- not an element for the hover bar
                         UM.anchorDropdownCatcher:RegisterForClicks("AnyUp")
                         UM.anchorDropdownCatcher:SetScript("OnClick", function()
                             UM.anchorDropdownFrame:Hide()
@@ -2652,6 +2852,7 @@ local function CreateMover(barKey)
             -- mode is next entered, so the overlay reappears then. Purely a visual
             -- toggle on the overlay -- it never touches the underlying element.
             if IsShiftKeyDown() then
+                if UM.pickModeMover == self and UM.PointPicker.Active() then CancelPickMode() end
                 self._tempHidden = true
                 self._hoverPending = false
                 if UM.selectedMover == self then DeselectMover() end
@@ -2675,7 +2876,8 @@ local function CreateMover(barKey)
     local ICON_PATH = "Interface\\AddOns\\EllesmereUI\\media\\icons\\"
     local ARROW_ICON  = ICON_PATH .. "eui-arrow.png"
     local ARROW_RIGHT_ICON = ICON_PATH .. "right-arrow.png"
-    local COGS_ICON   = EllesmereUI.COGS_ICON or (ICON_PATH .. "cogs-3.png")
+    -- The cogwheel art (EllesmereUI.COGS_ICON is the settings panel's cog).
+    local COGS_ICON   = ICON_PATH .. "cogs-3.png"
     local ACT_SZ = 22       -- cog button size
     local ACT_PAD = 3       -- gap between cog and dropdown
     local DD_W = 150        -- dropdown width
@@ -2685,6 +2887,8 @@ local function CreateMover(barKey)
     cogBtn:SetFrameLevel(mover:GetFrameLevel() + 10)
     cogBtn:RegisterForClicks("AnyUp")
     cogBtn:EnableMouse(true)
+    cogBtn:EnableMouseWheel(OverlapScrollDown())
+    cogBtn:SetScript("OnMouseWheel", OnMoverWheel)
     cogBtn:SetSize(ACT_SZ, ACT_SZ)
     do
         local bg = cogBtn:CreateTexture(nil, "BACKGROUND")
@@ -2841,7 +3045,7 @@ local function CreateMover(barKey)
         end
         snapMenu = snapMenu or CreateFrame("Frame", nil, UM.unlockFrame)
         snapMenu:SetFrameStrata("FULLSCREEN_DIALOG")
-        snapMenu:SetFrameLevel(250)
+        UM.SetMoverOverlayLevel(snapMenu)
         snapMenu:SetClampedToScreen(true)
         snapMenu:SetSize(DD_W, 10)
         snapMenu:SetPoint("TOPLEFT", mover, "TOPRIGHT", 4, 0)
@@ -2996,7 +3200,7 @@ local function CreateMover(barKey)
                 end
                 regSub = regSub or CreateFrame("Frame", nil, UM.unlockFrame)
                 regSub:SetFrameStrata("FULLSCREEN_DIALOG")
-                regSub:SetFrameLevel(260)
+                UM.SetMoverOverlayLevel(regSub, 10)
                 regSub:SetClampedToScreen(true)
                 regSub:SetSize(DD_W, 10)
                 regSub:SetPoint("TOPLEFT", rgItem, "TOPRIGHT", 2, 0)
@@ -3089,8 +3293,9 @@ local function CreateMover(barKey)
         if not snapClickCatcher then
             snapClickCatcher = CreateFrame("Button", nil, UM.unlockFrame)
             snapClickCatcher:SetFrameStrata("FULLSCREEN_DIALOG")
-            snapClickCatcher:SetFrameLevel(249)  -- just below snapMenu (250)
+            UM.SetMoverOverlayLevel(snapClickCatcher, -1)
             snapClickCatcher:SetAllPoints(UIParent)
+            snapClickCatcher._umCatcher = true  -- not an element for the hover bar
             snapClickCatcher:RegisterForClicks("AnyUp")
             snapClickCatcher:SetScript("OnClick", function()
                 CloseSnapMenu()
@@ -3181,6 +3386,8 @@ local function CreateMover(barKey)
 
     local function BuildCogMenu()
         if mover._cogEdgeSub then mover._cogEdgeSub:Hide() end
+        -- A fresh build shows the links as they stand (see CloseEdgeSub).
+        mover._cogEdgeDirty = nil
         -- Cleared up front: the rows below point these at this open's boxes, and
         -- a box from an earlier open may now serve another row.
         mover._syncCogPos = nil
@@ -3188,7 +3395,7 @@ local function CreateMover(barKey)
         if not cogMenu then
             cogMenu = CreateFrame("Frame", nil, UM.unlockFrame)
             cogMenu:SetFrameStrata("FULLSCREEN_DIALOG")
-            cogMenu:SetFrameLevel(250)
+            UM.SetMoverOverlayLevel(cogMenu)
             -- Built once: background, border and the arrow-key hint at the top.
             MenuPool.Chrome(cogMenu)
             local hintFS = cogMenu:CreateFontString(nil, "OVERLAY")
@@ -3202,7 +3409,7 @@ local function CreateMover(barKey)
             cogMenu._hintFS = hintFS
         end
         cogMenu:SetFrameStrata("FULLSCREEN_DIALOG")
-        cogMenu:SetFrameLevel(250)
+        UM.SetMoverOverlayLevel(cogMenu)
         cogMenu:SetClampedToScreen(true)
         cogMenu:SetSize(DD_W + 60, 10)
         cogMenu:SetPoint("TOPLEFT", cogBtn, "BOTTOMLEFT", 0, -2)
@@ -3227,8 +3434,16 @@ local function CreateMover(barKey)
             yOff = yOff - 9
         end
 
-        -- "Element Options" -- navigate to this element's settings page (top of menu)
-        local settingsMapping = EllesmereUI._ELEMENT_SETTINGS_MAP[barKey]
+        -- "Element Options" -- navigate to this element's settings page (top of menu).
+        -- An element's own elementOptions (a plugin's) wins, but only in the map
+        -- entry's shape, its module and page strings: a malformed table would
+        -- raise inside the panel's navigation.
+        local ownOptions = elem and elem.elementOptions
+        if type(ownOptions) ~= "table" or type(ownOptions.module) ~= "string"
+            or type(ownOptions.page) ~= "string" then
+            ownOptions = nil
+        end
+        local settingsMapping = ownOptions or EllesmereUI._ELEMENT_SETTINGS_MAP[barKey]
         -- Cooldown Manager bars use dynamic per-bar keys ("CDM_<key>" / "TBB_<idx>"),
         -- so they miss the exact lookup; resolve them to their shared tab entry by prefix.
         if not settingsMapping then
@@ -3305,10 +3520,18 @@ local function CreateMover(barKey)
                 -- and the options sliders -- physical pixels (ToPixels) diverge from the actual setting at non-1.0 UI scales.
                 box:SetNumber(floor((initVal or 0) + 0.5))
 
-                -- Disable if this element is width/height matched
+                -- Disable if this element is width/height matched, or its size is
+                -- another tool's (sizeNote: the box shows the size, greyed).
                 local isWidth = (axis == "Width")
                 local matchTarget = isWidth and EllesmereUI.GetWidthMatchTarget(barKey) or (not isWidth and EllesmereUI.GetHeightMatchTarget(barKey))
-                if matchTarget then
+                if elem.sizeNote then
+                    box:Disable()
+                    box:SetTextColor(0.4, 0.4, 0.4, 0.7)
+                    box:SetScript("OnEnter", function()
+                        EllesmereUI.ShowWidgetTooltip(box, EllesmereUI.L(elem.sizeNote))
+                    end)
+                    box:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
+                elseif matchTarget then
                     box:Disable()
                     box:SetTextColor(0.4, 0.4, 0.4, 0.7)
                     local targetName = UM.GetBarLabel(matchTarget) or matchTarget
@@ -3325,7 +3548,7 @@ local function CreateMover(barKey)
                     local val = math.max(1, math.floor(self:GetNumber() + 0.5))
                     local sb = UM.GetBarFrame(barKey)
                     local savedAlpha = sb and EllesmereUI._GetFFD(sb).restoreAlpha
-                    if sb and not savedAlpha then EllesmereUI._UnlockSetBarAlpha(sb, 0) end
+                    if sb and not savedAlpha then EllesmereUI._UnlockBlankBar(sb) end
                     if axis == "Width" then
                         if elem.setWidth then elem.setWidth(barKey, val) end
                         for childKey, targetKey in pairs(MatchH.GetWidthMatchDB() or {}) do
@@ -3341,7 +3564,7 @@ local function CreateMover(barKey)
                     self:ClearFocus()
                     EllesmereUI.RecenterBarAnchor(barKey)
                     if sb and not savedAlpha then
-                        C_Timer.After(0, function() EllesmereUI._UnlockSetBarAlpha(sb, 1) end)
+                        C_Timer.After(0, function() EllesmereUI._UnlockUnblankBar(sb) end)
                     end
                     local bm = movers[barKey]
                     if bm then bm:SyncSize() end
@@ -3378,8 +3601,10 @@ local function CreateMover(barKey)
             -- so a resize here would write the SHARED module setting mid-session
             -- while looking like a per-group edit. Users resize from the options panel instead.
             if not isCDMBar and not EllesmereUI._specialUnlockGroup then
-                wBox = MakeSizeRow("Width",  curW)
-                hBox = MakeSizeRow("Height", curH)
+                -- A size row shows only when the element has its setter, or
+                -- (greyed) when its size is another tool's (sizeNote).
+                wBox = (elem.setWidth or elem.sizeNote) and MakeSizeRow("Width", curW) or nil
+                hBox = (elem.setHeight or elem.sizeNote) and MakeSizeRow("Height", curH) or nil
                 -- Re-read both boxes after an Extra Width / Height commit.
                 mover._syncCogSize = function()
                     if not elem.getSize then return end
@@ -3577,6 +3802,10 @@ local function CreateMover(barKey)
                 do
                     local _, lbl = MakeAnchorRow(EllesmereUI.Lf("Anchored to: %1$s", tgtName))
                     lbl:SetTextColor(0.55, 0.55, 0.55, 0.9)
+                end
+                if aiM.mode == "POINT" then
+                    local _, lbl = MakeAnchorRow(ns.PointAnchors.Description(aiM))
+                    lbl:SetTextColor(1, 0.35, 0.35, 0.9)
                 end
                 -- Offset X / Offset Y: typed values, Enter applies, Escape reverts.
                 -- Physical pixels in the box, units in the record, like the X/Y
@@ -3787,8 +4016,14 @@ local function CreateMover(barKey)
         -- The minimap and kin carry it while EllesmereUI owns their position. Only a
         -- Blizzard-owned position must stay out, or the two fight over the frame.
         local NO_SCREEN_ANCHOR = { QueueStatus = true }   -- Blizzard Edit Mode owns it
-        if not NO_SCREEN_ANCHOR[barKey] and not ns.IsMoverPosLocked(barKey)
-           and not (registeredElements[barKey] and registeredElements[barKey].ownsPosition) then
+        -- An element that places itself (ownsPosition: main chat) takes no
+        -- screen-edge link either; one that keeps its own screen relation
+        -- (getScreenPoint / setScreenPoint) gets the same menu through those.
+        local seElem = registeredElements[barKey]
+        local ownScreen = seElem and seElem.ownsPosition and seElem.getScreenPoint
+            and seElem.setScreenPoint and seElem or nil
+        if not NO_SCREEN_ANCHOR[barKey]
+           and (ownScreen or not (seElem and seElem.ownsPosition)) then
             -- Primary link to a screen edge. The capture comes first: on an
             -- offset-less link ApplyAnchorPosition's side-snap branch stores the FLUSH
             -- offsets (0/0) before its no-move capture runs, and the next apply would
@@ -3837,16 +4072,49 @@ local function CreateMover(barKey)
                 if mover.RefreshAnchoredText then mover:RefreshAnchoredText() end
             end
             -- The side says where the element sits relative to the strip, so it is
-            -- the opposite of the edge it hugs. The last row carries no key: it
-            -- clears the link, which is what centered means here -- the element
+            -- the opposite of the edge it hugs; opp is the edge across the screen,
+            -- which a checked edge greys out. The last row carries no key: it
+            -- clears the links, which is what centered means here -- the element
             -- follows the screen center again, like every unanchored element.
             local EDGE_ITEMS = {
-                { key = "SCREEN_LEFT",   side = "RIGHT",  text = "Left" },
-                { key = "SCREEN_RIGHT",  side = "LEFT",   text = "Right" },
-                { key = "SCREEN_TOP",    side = "BOTTOM", text = "Top" },
-                { key = "SCREEN_BOTTOM", side = "TOP",    text = "Bottom" },
+                { key = "SCREEN_LEFT",   side = "RIGHT",  opp = "SCREEN_RIGHT",  text = "Left" },
+                { key = "SCREEN_RIGHT",  side = "LEFT",   opp = "SCREEN_LEFT",   text = "Right" },
+                { key = "SCREEN_TOP",    side = "BOTTOM", opp = "SCREEN_BOTTOM", text = "Top" },
+                { key = "SCREEN_BOTTOM", side = "TOP",    opp = "SCREEN_TOP",    text = "Bottom" },
                 { text = "Center" },
             }
+
+            -- The point an element with its own screen relation is left with when
+            -- an edge is checked (on) or unchecked: Left and Right set or clear its
+            -- horizontal half, Top and Bottom its vertical one. No edge is Center.
+            local function ScreenPointWith(cur, edgeKey, on)
+                if not edgeKey then return "CENTER" end
+                cur = cur or "CENTER"
+                local v = cur:match("TOP") or cur:match("BOTTOM") or ""
+                local h = cur:match("LEFT") or cur:match("RIGHT") or ""
+                if edgeKey == "SCREEN_LEFT" then h = on and "LEFT" or ""
+                elseif edgeKey == "SCREEN_RIGHT" then h = on and "RIGHT" or ""
+                elseif edgeKey == "SCREEN_TOP" then v = on and "TOP" or ""
+                else v = on and "BOTTOM" or "" end
+                local p = v .. h
+                return p ~= "" and p or "CENTER"
+            end
+
+            -- The cross-axis edge goes and the primary link takes its axis back.
+            -- Rebase the link's offsets from the live rect first, or the element
+            -- jumps to wherever that axis pointed before the edge took over.
+            local function DropCrossEdge(ai)
+                ai.edge = nil
+                EllesmereUI._anchorLinksStamp = (EllesmereUI._anchorLinksStamp or 0) + 1
+                local offX, offY = EllesmereUI._CaptureAnchorOffsets(barKey, ai.target, ai.side)
+                if offX ~= nil then ai.offsetX, ai.offsetY = offX, offY end
+                -- Growth bars: the pin outranks the offsets on its axis, so recapture
+                -- it from the current position too, the way the drag-stop path does.
+                if EllesmereUI._unlockCaptureGrowPin then
+                    EllesmereUI._unlockCaptureGrowPin(barKey, ai, ai.side)
+                end
+                UM.ApplyAnchorPosition(barKey, ai.target, ai.side, nil, true)
+            end
 
             -- Center: drop the SCREEN anchors only. A link to another element stays,
             -- that one belongs to the link button.
@@ -3869,22 +4137,31 @@ local function CreateMover(barKey)
                         end
                     end
                 else
-                    -- The element link takes its axis back. Rebase its offsets from the
-                    -- live rect first, or the element jumps to wherever that axis
-                    -- pointed before the edge took over.
-                    ai.edge = nil
-                    EllesmereUI._anchorLinksStamp = (EllesmereUI._anchorLinksStamp or 0) + 1
-                    local offX, offY = EllesmereUI._CaptureAnchorOffsets(barKey, ai.target, ai.side)
-                    if offX ~= nil then ai.offsetX, ai.offsetY = offX, offY end
-                    -- Growth bars: the pin outranks the offsets on its axis, so recapture
-                    -- it from the current position too, the way the drag-stop path does.
-                    if EllesmereUI._unlockCaptureGrowPin then
-                        EllesmereUI._unlockCaptureGrowPin(barKey, ai, ai.side)
-                    end
-                    UM.ApplyAnchorPosition(barKey, ai.target, ai.side, nil, true)
+                    DropCrossEdge(ai)
                 end
                 UM.hasChanges = true
                 if mover.RefreshAnchoredText then mover:RefreshAnchoredText() end
+            end
+
+            -- Unchecking an edge drops that edge alone. A primary edge hands its
+            -- slot to the cross-axis edge when there is one (the link a pick of
+            -- that edge makes); a lone primary edge goes the way Center takes it.
+            local function DropScreenEdge(edgeKey)
+                if InCombatLockdown() then return end
+                local ai = GetAnchorInfo(barKey)
+                if not ai then return end
+                local cross = ai.edge
+                if cross and cross.key == edgeKey then
+                    DropCrossEdge(ai)
+                    UM.hasChanges = true
+                    if mover.RefreshAnchoredText then mover:RefreshAnchoredText() end
+                elseif ai.target == edgeKey then
+                    if cross and cross.key then
+                        LinkToScreenEdge(cross.key, cross.side)
+                    else
+                        ClearScreenAnchor()
+                    end
+                end
             end
 
             -- Divider: the screen anchor is a state, not another one-shot action.
@@ -3894,10 +4171,29 @@ local function CreateMover(barKey)
             local seItem, seLbl, seHl = MakeActionItem("Relative to Screen", function() end)
             local seArrow = MenuPool.Arrow(seItem, ARROW_RIGHT_ICON, 0.7)
             -- Linked to an edge: the row wears the same orange as an anchored mover.
-            local aiSE = GetAnchorInfo(barKey)
-            local seLinked = aiSE and ((aiSE.target and EllesmereUI.IsScreenEdgeKey(aiSE.target))
-                or (aiSE.edge and aiSE.edge.key ~= nil))
-            if seLinked then seLbl:SetTextColor(1, 0.7, 0.3, 1) end
+            local function SERestColor()
+                local linked
+                if ownScreen then
+                    linked = ownScreen.getScreenPoint(barKey) ~= "CENTER"
+                else
+                    local ai = GetAnchorInfo(barKey)
+                    linked = ai and ((ai.target and EllesmereUI.IsScreenEdgeKey(ai.target))
+                        or (ai.edge and ai.edge.key ~= nil))
+                end
+                if linked then seLbl:SetTextColor(1, 0.7, 0.3, 1)
+                else seLbl:SetTextColor(0.75, 0.75, 0.75, 0.9) end
+            end
+            SERestColor()
+
+            -- Leaving the flyout closes it. A check made in it changed the links
+            -- the cog menu's anchor rows show, so the menu is built again then:
+            -- built under the cursor, it would push the flyout away mid-pick.
+            local function CloseEdgeSub(sub)
+                sub:Hide()
+                if mover._cogEdgeDirty and cogMenu and cogMenu:IsShown() then
+                    BuildCogMenu()
+                end
+            end
 
             local function ShowEdgeSub()
                 -- Built once per mover and kept on it, parented to unlockFrame;
@@ -3907,58 +4203,94 @@ local function CreateMover(barKey)
                     seSub = CreateFrame("Frame", nil, UM.unlockFrame)
                     mover._cogEdgeSub = seSub
                     seSub:SetFrameStrata("FULLSCREEN_DIALOG")
-                    seSub:SetFrameLevel(cogMenu:GetFrameLevel() + 4)
+                    UM.SetMoverOverlayLevel(seSub, 4)
                     MenuPool.Chrome(seSub)
                 end
                 seSub:SetFrameStrata("FULLSCREEN_DIALOG")
-                seSub:SetFrameLevel(cogMenu:GetFrameLevel() + 4)
+                UM.SetMoverOverlayLevel(seSub, 4)
                 seSub:SetClampedToScreen(true)
                 seSub:ClearAllPoints()
                 seSub:SetPoint("TOPLEFT", seItem, "TOPRIGHT", 2, 0)
                 MenuPool.Begin(seSub, false)
-                -- Two rows can be active at once: a primary edge plus the cross-axis
-                -- one. Center is active exactly while neither exists.
+                -- Two rows can be checked at once: a primary edge plus the cross-axis
+                -- one. Center is checked exactly while neither exists.
                 local curAi = GetAnchorInfo(barKey)
                 local curT = curAi and curAi.target
                 curT = (curT and EllesmereUI.IsScreenEdgeKey(curT)) and curT or nil
                 local curEdge = curAi and curAi.edge and curAi.edge.key or nil
+                local centered = curAi == nil
+                if ownScreen then
+                    -- Its point gives both rows: the horizontal half and the
+                    -- vertical one.
+                    local p = ownScreen.getScreenPoint(barKey) or "CENTER"
+                    curT = (p:find("LEFT", 1, true) and "SCREEN_LEFT")
+                        or (p:find("RIGHT", 1, true) and "SCREEN_RIGHT") or nil
+                    curEdge = (p:find("TOP", 1, true) and "SCREEN_TOP")
+                        or (p:find("BOTTOM", 1, true) and "SCREEN_BOTTOM") or nil
+                    centered = p == "CENTER"
+                end
+                -- A check box per row, and the flyout stays open: a click checks or
+                -- unchecks a row and the rows are drawn again in place.
+                local foci = GetMouseFoci()
                 local seY = -4
                 for i = 1, #EDGE_ITEMS do
                     local e = EDGE_ITEMS[i]
-                    -- Center is the active row exactly while nothing is linked.
-                    local isCur = (e.key ~= nil and (e.key == curT or e.key == curEdge))
-                        or (e.key == nil and curAi == nil)
+                    local checked = (e.key ~= nil and (e.key == curT or e.key == curEdge))
+                        or (e.key == nil and centered)
+                    -- An edge cannot join the one across the screen from it, and
+                    -- Center has nothing to clear while no screen edge is checked
+                    -- (an element linked to another element only).
+                    local disabled
+                    if e.key then
+                        disabled = e.opp == curT or e.opp == curEdge
+                    else
+                        disabled = not centered and curT == nil and curEdge == nil
+                    end
                     local r, g, b, a = 0.75, 0.75, 0.75, 0.9
-                    if isCur then r, g, b, a = 1, 0.7, 0.3, 1 end
+                    if checked then r, g, b, a = 1, 0.7, 0.3, 1 end
+                    if disabled then a = 0.3 end
                     local si, sHl, sLbl = MenuPool.Item(seSub, seY, ITEM_H)
-                    sHl:SetColorTexture(1, 1, 1, isCur and 0.04 or 0)
+                    MenuPool.Check(si, checked, disabled)
+                    sHl:SetColorTexture(1, 1, 1, checked and 0.04 or 0)
                     sLbl:SetTextColor(r, g, b, a)
                     sLbl:SetPoint("RIGHT", si, "RIGHT", -8, 0)
                     sLbl:SetWordWrap(false)
                     sLbl:SetText(EllesmereUI.L(e.text))
-                    si:SetScript("OnEnter", function()
-                        sHl:SetColorTexture(1, 1, 1, 0.08)
-                        if isCur then sLbl:SetTextColor(1, 0.8, 0.5, 1)
-                        else sLbl:SetTextColor(1, 1, 1, 1) end
-                        -- Preview: show the line the element would hold on to.
-                        if e.key then EllesmereUI._ShowScreenEdgeMarker(e.key) end
-                    end)
-                    si:SetScript("OnLeave", function()
-                        sHl:SetColorTexture(1, 1, 1, isCur and 0.04 or 0)
-                        sLbl:SetTextColor(r, g, b, a)
-                        if e.key then EllesmereUI._HideScreenEdgeMarker(e.key) end
-                    end)
-                    si:SetScript("OnClick", function()
-                        CloseCogMenu()
-                        if e.key then
-                            SetScreenAnchor(e.key, e.side)
-                            -- Confirmation: the menu is gone, so the line is the only
-                            -- feedback that the pick landed on that edge.
-                            EllesmereUI._ShowScreenEdgeMarker(e.key, true)
-                        else
-                            ClearScreenAnchor()
+                    if not disabled then
+                        local function OnEnter()
+                            sHl:SetColorTexture(1, 1, 1, 0.08)
+                            if checked then sLbl:SetTextColor(1, 0.8, 0.5, 1)
+                            else sLbl:SetTextColor(1, 1, 1, 1) end
+                            -- Preview: show the line the element would hold on to.
+                            if e.key then EllesmereUI._ShowScreenEdgeMarker(e.key) end
                         end
-                    end)
+                        si:SetScript("OnEnter", OnEnter)
+                        si:SetScript("OnLeave", function()
+                            sHl:SetColorTexture(1, 1, 1, checked and 0.04 or 0)
+                            sLbl:SetTextColor(r, g, b, a)
+                            if e.key then EllesmereUI._HideScreenEdgeMarker(e.key) end
+                        end)
+                        si:SetScript("OnClick", function()
+                            if InCombatLockdown() or (checked and not e.key) then return end
+                            if ownScreen then
+                                ownScreen.setScreenPoint(barKey,
+                                    ScreenPointWith(ownScreen.getScreenPoint(barKey), e.key, not checked))
+                            elseif not e.key then
+                                ClearScreenAnchor()
+                            elseif checked then
+                                DropScreenEdge(e.key)
+                            else
+                                SetScreenAnchor(e.key, e.side)
+                            end
+                            mover._cogEdgeDirty = true
+                            -- The anchor rows' offset boxes read the links live.
+                            if mover._syncCogPos then mover._syncCogPos() end
+                            SERestColor()
+                            ShowEdgeSub()
+                        end)
+                        -- The row just clicked is still under the cursor.
+                        if foci and foci[1] == si then OnEnter() end
+                    end
                     seY = seY - ITEM_H
                 end
                 MenuPool.End(seSub)
@@ -3971,7 +4303,7 @@ local function CreateMover(barKey)
                 seSub:SetScript("OnLeave", function(self)
                     C_Timer.After(0.05, function()
                         if self:IsShown() and not self:IsMouseOver() and not seItem:IsMouseOver() then
-                            self:Hide()
+                            CloseEdgeSub(self)
                         end
                     end)
                 end)
@@ -3989,13 +4321,12 @@ local function CreateMover(barKey)
             end)
             seItem:SetScript("OnLeave", function()
                 seHl:SetColorTexture(1, 1, 1, 0)
-                seLbl:SetTextColor(0.75, 0.75, 0.75, 0.9)
                 seArrow:SetAlpha(0.7)
-                if seLinked then seLbl:SetTextColor(1, 0.7, 0.3, 1) end
+                SERestColor()
                 C_Timer.After(0.05, function()
                     local sub = mover._cogEdgeSub
                     if sub and sub:IsShown() and not sub:IsMouseOver() and not seItem:IsMouseOver() then
-                        sub:Hide()
+                        CloseEdgeSub(sub)
                     end
                 end)
             end)
@@ -4095,11 +4426,11 @@ local function CreateMover(barKey)
                             sub = CreateFrame("Frame", nil, cogMenu)
                             item._sub = sub
                             sub:SetFrameStrata("FULLSCREEN_DIALOG")
-                            sub:SetFrameLevel(cogMenu:GetFrameLevel() + 4)
+                            UM.SetMoverOverlayLevel(sub, 4)
                             MenuPool.Chrome(sub)
                         end
                         sub:SetFrameStrata("FULLSCREEN_DIALOG")
-                        sub:SetFrameLevel(cogMenu:GetFrameLevel() + 4)
+                        UM.SetMoverOverlayLevel(sub, 4)
                         sub:SetClampedToScreen(true)
                         -- Build UPWARD: the subnav's bottom is pinned level
                         -- with the row, so added rows extend toward the top.
@@ -4219,8 +4550,9 @@ local function CreateMover(barKey)
         if not cogClickCatcher then
             cogClickCatcher = CreateFrame("Button", nil, UM.unlockFrame)
             cogClickCatcher:SetFrameStrata("FULLSCREEN_DIALOG")
-            cogClickCatcher:SetFrameLevel(249)
+            UM.SetMoverOverlayLevel(cogClickCatcher, -1)
             cogClickCatcher:SetAllPoints(UIParent)
+            cogClickCatcher._umCatcher = true  -- not an element for the hover bar
             cogClickCatcher:RegisterForClicks("AnyUp")
             cogClickCatcher:SetScript("OnClick", function()
                 CloseCogMenu()
@@ -4290,6 +4622,8 @@ local function CreateMover(barKey)
     mover:HookScript("OnDragStart", function()
         EllesmereUI.HideWidgetTooltip()
     end)
+    -- Element filter (EUI_UnlockMode_Filter.lua): a new or re-shown mover stays hidden while filtered.
+    if UM.FilterOnShow then mover:HookScript("OnShow", UM.FilterOnShow); UM.FilterOnShow(mover) end
 
     movers[barKey] = mover
     return mover
@@ -4314,7 +4648,7 @@ do
                 -- re-enabled mid-session -- the drop half always worked, the
                 -- restore half never did). Session temp-hides
                 -- (Shift+Right-Click) stay respected.
-                if elem.isHidden and elem.isHidden() then
+                if elem.isHidden and elem.isHidden(key) then
                     movers[key]:Hide()
                 elseif not movers[key]:IsShown() and not movers[key]._tempHidden then
                     movers[key]:Sync()
@@ -4338,6 +4672,12 @@ do
         end
     end
 end
+
+-- Overlays outlive a session; an accent change repaints their accent parts (runs only on a change).
+EllesmereUI.RegAccent({ type = "callback", fn = function()
+    for _, m in pairs(movers) do m._applyAccent() end
+    for _, ov in pairs(UM._blizzOwnedOverlays) do ov._applyAccent() end
+end })
 
 UM.CreateMover = CreateMover
 end

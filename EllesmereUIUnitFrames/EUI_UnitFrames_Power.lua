@@ -8,6 +8,10 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 --  ns._internals; db is set through I.dbSetters.
 -------------------------------------------------------------------------------
 local _, ns = ...
+-- The options page pool's table (EllesmereUI_PixelPerfect.lua makes it; the
+-- options addon fills it in place): read through this file local, never the
+-- public slot.
+local POOL = EllesmereUI._Pool
 
 local issecretvalue = issecretvalue
 local PP = EllesmereUI.PP
@@ -18,6 +22,7 @@ local UnsnapTex, healthBarTextures = I.UnsnapTex, I.healthBarTextures
 local ApplyBarGradient, ApplyPowerBarAlpha = I.ApplyBarGradient, I.ApplyPowerBarAlpha
 local EUI_IsSmartPowerPercent = I.EUI_IsSmartPowerPercent
 local PLAYER_POWER_DEFAULT, PLAYER_POWER_ALT = I.PLAYER_POWER_DEFAULT, I.PLAYER_POWER_ALT
+local ClassColorSourceUnit = I.ClassColorSourceUnit
 local db
 I.dbSetters[#I.dbSetters + 1] = function(v) db = v end
 
@@ -33,7 +38,7 @@ I.dbSetters[#I.dbSetters + 1] = function(v) db = v end
 -- border is above 0 and its style has seam art; flipped for a bar above health.
 -- It rides power._pbSeam, our own frame anchored to the power bar, built on first
 -- enable and parented outside the bar clip so its ends can overlap the border,
--- tinted with the frame border colour, which FrameBorderEnter / Leave recolour
+-- tinted with the frame border color, which FrameBorderEnter / Leave recolor
 -- with the border. Thickness follows the border's edge (exact size, else the
 -- step's), height and offsets snapped at the bar's effective scale; re-laid on
 -- every pass (a pass on a zero-height bar leaves no resolved rect) and, for an
@@ -72,15 +77,20 @@ function ns.UpdatePowerSeam(power, s, stock, preview)
     local owner = power:GetParent()
     while owner and not (owner.unifiedBorder or owner._border) do owner = owner:GetParent() end
     local border = owner and (owner.unifiedBorder or owner._border)
-    local parent = owner or power
+    -- Hide Empty Power Bar hosts the seam in its text clip (power._epHost), so
+    -- the seam goes with the bar; seam._owner keeps the frame for the layout.
+    local parent = power._epHost or owner or power
     if not seam then
-        seam = CreateFrame("Frame", nil, parent)
+        -- Through the options frame pool: a real frame for a live bar, handed
+        -- back by the pool on the options preview's next build.
+        seam = POOL.CreateFrame("Frame", nil, parent)
         seam._tex = seam:CreateTexture(nil, "ARTWORK")
         power._pbSeam = seam
     elseif seam:GetParent() ~= parent then
         seam:SetParent(parent)
     end
     seam._power = power
+    seam._owner = owner or power
     seam:ClearAllPoints()
     seam:SetAllPoints(power)
     -- Above the fills and the unit frame border, on the border's strata; capped
@@ -90,8 +100,9 @@ function ns.UpdatePowerSeam(power, s, stock, preview)
     seam:SetFrameLevel(math.max(power:GetFrameLevel() + 1,
         border and math.min(border:GetFrameLevel() + 1, owner:GetFrameLevel() + 11) or 0))
     local key, size = b.borderTexture, sizeOverride or b.borderSize or 1
-    local px
-    if not sizeOverride then px = EllesmereUI.BorderPx(b.borderSizePx, size, key) end
+    -- The exact size rides along while the step is the source's own (BorderPx checks),
+    -- as the frame border's does.
+    local px = EllesmereUI.BorderPx(b.borderSizePx, size, key)
     seam._key, seam._step, seam._px, seam._path = key, size, px, path
     seam._above = (s.powerPosition == "above")
     local c = b.borderColor
@@ -120,7 +131,7 @@ function ns.UF_LayoutPowerSeam(seam)
         t._path = seam._path
     end
     local raise = PP.SnapForES(thick * 5 / 32, es)
-    local portraitSeam = seam:GetParent()._portraitSeparator
+    local portraitSeam = (seam._owner or seam:GetParent())._portraitSeparator
     local leftInset, rightInset = 0, 0
     if portraitSeam and portraitSeam:IsShown() then
         -- Leave one physical pixel clear where the portrait divider meets the seam.
@@ -144,7 +155,7 @@ end
 
 -- Attached portrait divider: reuse the border style's vertical companion art.
 -- A sibling of the portrait avoids clipping the strip where it crosses into the
--- bars. Built only on opt-in; layout and colour updates use existing passes.
+-- bars. Built only on opt-in; layout and color updates use existing passes.
 function ns.UpdatePortraitSeparator(frame, portrait, s, side, attached, stock, preview, borderSettings)
     local seam = frame._portraitSeparator
     local power = frame.Power or frame._power
@@ -166,7 +177,8 @@ function ns.UpdatePortraitSeparator(frame, portrait, s, side, attached, stock, p
         return
     end
     if not seam then
-        seam = CreateFrame("Frame", nil, frame)
+        -- Options frame pool: a real frame for a live frame (as above).
+        seam = POOL.CreateFrame("Frame", nil, frame)
         seam._tex = seam:CreateTexture(nil, "ARTWORK")
         frame._portraitSeparator = seam
     end
@@ -176,8 +188,9 @@ function ns.UpdatePortraitSeparator(frame, portrait, s, side, attached, stock, p
     seam:SetFrameLevel(math.max(frame:GetFrameLevel() + (preview and 4 or 9),
         border and border:GetFrameLevel() + 1 or 0))
     seam._key, seam._step = b.borderTexture, size
-    seam._px = nil
-    if not sizeOverride then seam._px = EllesmereUI.BorderPx(b.borderSizePx, size, seam._key) end
+    -- The exact size rides along while the step is the donor's own (BorderPx checks), as the
+    -- frame border's does (PR #3619): an override at the donor's step keeps it.
+    seam._px = EllesmereUI.BorderPx(b.borderSizePx, size, seam._key)
     seam._right = side == "right"
     local c = b.borderColor
     seam._tex:SetVertexColor(c and c.r or 0, c and c.g or 0, c and c.b or 0, b.borderAlpha or 1)
@@ -199,7 +212,7 @@ function ns.UpdatePowerBorder(power, settings)
     if not power or not settings then return end
     -- Before the lazy return below: the seam has its own host.
     local seamOn = ns.UpdatePowerSeam(power, settings)
-    local pos = settings.powerPosition or "below"
+    local pos = ns.UF_PowerPos(settings)
     local isDet = (pos == "detached_top" or pos == "detached_bottom")
     local isAttached = (pos == "above" or pos == "below")
     local size = settings.powerBorderSize or 0
@@ -207,7 +220,8 @@ function ns.UpdatePowerBorder(power, settings)
     if not border then
         -- Nothing to render and nothing to hide: stay lazy.
         if not ((isDet or isAttached) and size > 0) then return end
-        border = CreateFrame("Frame", nil, power)
+        -- Options frame pool: a real frame for a live bar (see UpdatePowerSeam).
+        border = POOL.CreateFrame("Frame", nil, power)
         power._pbBorder = border
     end
     -- Re-anchored every pass: a pass that lands while the power bar is zero-height
@@ -228,6 +242,18 @@ function ns.UpdatePowerBorder(power, settings)
     EllesmereUI.ApplyBorderStyle(border, size, c.r, c.g, c.b, alpha, style,
         settings.powerBorderOffsetX, settings.powerBorderOffsetY,
         settings.powerBorderShiftX, settings.powerBorderShiftY, "unitframes", size, nil, px)
+    -- Border Gradient (powerBorderGradientEnabled / Dir / Color; unset = off):
+    -- from the border color to its own color through the painted style's
+    -- painter, over the flat color the apply just wrote (a rounded ring follows
+    -- the painter). A style without a painter, or Border Size 0, stays flat.
+    if settings.powerBorderGradientEnabled and size > 0 then
+        local paint = EllesmereUI.GetBorderGradientPainter(style)
+        if paint then
+            local e = settings.powerBorderGradientColor or ns.UF_BorderGradientDefault
+            paint(border, c.r, c.g, c.b, e.r, e.g, e.b, alpha,
+                settings.powerBorderGradientDir == "VERTICAL" and "VERTICAL" or "HORIZONTAL")
+        end
+    end
     local edges = PP.GetBorders(border)
     if edges then
         edges._hideLeft = isAttached or nil
@@ -273,11 +299,12 @@ function ns.UF_PowerCostColor(s)
     return EllesmereUI.SpellCostPrediction.Color(s)
 end
 
--- True while the player power bar draws: a position other than None, and a
--- height above 0 in the EUI look (a stock style draws the attached bar at its
--- own height). Spell Cost Prediction and the mana regen spark gate on it.
+-- True while the player power bar draws: a position other than None (under a
+-- stock style: Hide Power Bar off), and a height above 0 in the EUI look (a
+-- stock style draws the attached bar at its own height). Spell Cost
+-- Prediction and the mana regen spark gate on it.
 function ns.UF_PowerBarDraws(settings)
-    local pos = settings.powerPosition or "below"
+    local pos = ns.UF_PowerPos(settings)
     return pos ~= "none" and ((settings.powerHeight or 6) > 0
         or (ns.UF_Blizz() and (pos == "below" or pos == "above")))
 end
@@ -339,6 +366,33 @@ function ns.UF_PowerValSync(frame)
     ns.Engine.SetChannelOn(frame, "powerval", on)
 end
 
+-- A main frame's Power element under a stock style with Hide Power Bar on
+-- paints nothing while no text zone reads power (Engine.ElementOn), and the
+-- player's power value channel follows the element (UF_PowerValSync). A zone
+-- that reads power keeps it on: the player's value pass, which repaints those
+-- zones at full rate, and the power type they format run through it. Run on
+-- every text zone change (the reload pass re-applies the power text, so a
+-- Hide Power Bar change reaches it there). Every other frame, and the
+-- EllesmereUI look, keeps the element as it is.
+function ns.UF_PowerElementSync(frame)
+    local base = frame._euiBaseUnit
+    if not frame.Power or not (base == "player" or base == "target" or base == "focus") then return end
+    local want = not (ns.UF_Blizz() and ns.UF_PowerPos(GetSettingsForUnit(base)) == "none")
+    if not want then
+        local zones = frame._euiTextZones
+        if zones then
+            for i = 1, #zones do
+                if zones[i].power then want = true break end
+            end
+        end
+    end
+    if ns.Engine.ElementOn(frame, "Power") ~= want then
+        if want then frame:EnableElement("Power") else frame:DisableElement("Power") end
+    elseif base == "player" then
+        ns.UF_PowerValSync(frame)
+    end
+end
+
 -- Gray-out classification for the power bar's PostUpdate: true for a generic
 -- melee NPC (no real power). One function, run through pcall with the unit.
 function ns.UF_PowerShouldGray(u)
@@ -358,8 +412,97 @@ function ns.UF_PowerShouldGray(u)
     return true
 end
 
+-- Class Colored power fill (powerClassColored): players and AI party members use
+-- their class color, the pet its owner's; NPCs return false and keep the power color.
+-- Returns ok, r, g, b; r/g/b may be SECRET (see ns.ResolveBgClassColor).
+ns.UF_PowerClassColor = function(unit)
+    local cu = ClassColorSourceUnit(unit, unit)
+    if not (UnitIsPlayer(cu) or (UnitInPartyIsAI and UnitInPartyIsAI(cu))) then return false end
+    return ns.ResolveBgClassColor(cu)
+end
+
+-- Power bar background (a solid color texture; under Textured Background the
+-- bar texture tinted by it, ns.UF_TexBgTint): from its color (r, g, b) to the
+-- unit's background Gradient color while s.powerBgGradientEnabled is on
+-- (powerBgGradientDir / powerBgGradientColor; unset = off), else that color
+-- flat, both through EllesmereUI.Gradient.Solid. s = nil paints flat: the
+-- ordinary-enemy gray is a state color and never takes the gradient. A
+-- gradient paints only when a color or the direction changed since this
+-- background's last gradient, so the power-colored repaint on every power
+-- update writes nothing while nothing changed; force paints anyway (after a
+-- pass that may have swapped the texture, ns.UF_TexBgTint). Opacity stays the
+-- texture's own (Bar Background, customPowerBgAlpha). Every writer of a power
+-- background's color goes through here. unit: the unit the bar shows (nil: the
+-- player), read only while powerBgGradientEndMode is set (the end color follows
+-- that unit's power color: ns.UF_GradientEndRGB).
+function ns.UF_PaintPowerBg(bg, s, r, g, b, force, unit)
+    local m = bg._euiPbgM
+    if s and s.powerBgGradientEnabled then
+        local gc = s.powerBgGradientColor
+        local er, eg, eb = 0.20, 0.20, 0.80
+        if gc then er, eg, eb = gc.r or 0.20, gc.g or 0.20, gc.b or 0.80 end
+        local endMode = s.powerBgGradientEndMode
+        if endMode then er, eg, eb = ns.UF_GradientEndRGB(endMode, unit, unit, er, eg, eb) end
+        local dir = (s.powerBgGradientDir == "VERTICAL") and "VERTICAL" or "HORIZONTAL"
+        -- A secret color is never compared or kept as painted: the painter draws
+        -- it flat and the next call paints again.
+        local plain = not (issecretvalue(r) or issecretvalue(g) or issecretvalue(b))
+        if plain and not force and m and m.on and m.dir == dir and m.r == r and m.g == g
+            and m.b == b and m.er == er and m.eg == eg and m.eb == eb then
+            return
+        end
+        if not m then
+            m = {}
+            bg._euiPbgM = m
+        end
+        m.on, m.dir, m.r, m.g, m.b, m.er, m.eg, m.eb = plain, dir, r, g, b, er, eg, eb
+        EllesmereUI.Gradient.Solid(bg, dir, r, g, b, 1, er, eg, eb, 1)
+        return
+    end
+    if m then m.on = false end
+    EllesmereUI.Gradient.Solid(bg, nil, r, g, b, 1)
+end
+
+-- The options preview's power background (a texture of its own, never
+-- swapped): the bar texture at path tinted, else the color texture, with the
+-- Gradient as the live bar draws it.
+function ns.UF_PaintPowerBgPreview(tex, s, path, r, g, b)
+    if path then
+        ns.UF_TexBgPaint(tex, path, r, g, b, 1)
+        if s and s.powerBgGradientEnabled then
+            local gc = s.powerBgGradientColor
+            local er, eg, eb = (gc and gc.r) or 0.20, (gc and gc.g) or 0.20, (gc and gc.b) or 0.80
+            -- End mode: the player's power color here (the preview's own).
+            local endMode = s.powerBgGradientEndMode
+            if endMode then er, eg, eb = ns.UF_GradientEndRGB(endMode, nil, nil, er, eg, eb) end
+            EllesmereUI.Gradient.Repaint(tex, s.powerBgGradientDir, r, g, b, 1, er, eg, eb, 1)
+        end
+        return
+    end
+    if tex._euiTexPath then
+        tex._euiTexPath = nil
+        tex:SetVertexColor(1, 1, 1, 1)
+    end
+    ns.UF_PaintPowerBg(tex, s, r, g, b, true)
+end
+
+-- A custom-colored power background whose Gradient end follows a mode
+-- (powerBgGradientEndMode) repaints on the bar's color pass, as a power-colored
+-- one does, so the end tracks the shown unit (the memo writes nothing while
+-- nothing changed). Never over the ordinary-enemy gray. Called only while the
+-- End mode is set.
+function ns.UF_PowerBgFollowEnd(bar, s, unit)
+    if bar._grayedOut or not s.powerBgGradientEnabled then return end
+    local c = s.customPowerBgColor
+    if c then
+        ns.UF_PaintPowerBg(bar.bg, s, c.r, c.g, c.b, nil, unit)
+    else
+        ns.UF_PaintPowerBg(bar.bg, s, 17/255, 17/255, 17/255, nil, unit)
+    end
+end
+
 local function CreatePowerBar(frame, unit, settings)
-    local powerPos = settings.powerPosition or "below"
+    local powerPos = ns.UF_PowerPos(settings)
 
     local power = CreateFrame("StatusBar", nil, frame)
     local isDetached = (powerPos == "detached_top" or powerPos == "detached_bottom")
@@ -409,9 +552,9 @@ local function CreatePowerBar(frame, unit, settings)
     PP.Point(bg, "BOTTOMRIGHT", power, "BOTTOMRIGHT", 0, 0)
     local initBg = settings.customPowerBgColor
     if initBg then
-        bg:SetColorTexture(initBg.r, initBg.g, initBg.b, 1)
+        ns.UF_PaintPowerBg(bg, settings, initBg.r, initBg.g, initBg.b, nil, unit)
     else
-        bg:SetColorTexture(17/255, 17/255, 17/255, 1)
+        ns.UF_PaintPowerBg(bg, settings, 17/255, 17/255, 17/255, nil, unit)
     end
     UnsnapTex(bg)
     power.bg = bg
@@ -433,29 +576,43 @@ local function CreatePowerBar(frame, unit, settings)
         if not s2 then return end
         local useP = s2.powerPercentPowerColor ~= false
         local bR, bG, bB
+        -- PLAIN stand-ins for bR, which is secret for a restricted unit's class color.
+        local haveBase, baseSecret = false, false
         if not useP then
             local cf = s2.customPowerFillColor
             if cf then bR, bG, bB = cf.r, cf.g, cf.b else bR, bG, bB = 0, 0, 1 end
+            haveBase = true
         else
-            -- Secret-safe: player via the clean token, non-player via the clean integer
-            -- power type, so the custom color applies on EVERY unit without depending
-            -- on oUF's colors.power sync. Unmapped power types return nil (keep oUF's).
-            bR, bG, bB = EllesmereUI.ResolveUnitPowerColor(unit)
+            if s2.powerClassColored then
+                haveBase, bR, bG, bB = ns.UF_PowerClassColor(unit)
+                baseSecret = haveBase and issecretvalue(bR)
+            end
+            if not haveBase then
+                -- Secret-safe: player via the clean token, non-player via the clean integer
+                -- power type, so the custom color applies on EVERY unit without depending
+                -- on oUF's colors.power sync. Unmapped power types return nil (keep oUF's).
+                bR, bG, bB = EllesmereUI.ResolveUnitPowerColor(unit)
+                haveBase = bR ~= nil
+            end
         end
-        if s2.powerGradientEnabled and bR then
+        -- SetGradient rejects secrets; a secret base falls through to the flat paint.
+        if s2.powerGradientEnabled and haveBase and not baseSecret then
             local gc = s2.powerGradientColor
             -- Bake Bar Opacity into the gradient endpoint alphas (a gradient
             -- overrides region alpha).
             local ga = s2.powerBarOpacity or 100
             if ga > 1.0 then ga = ga / 100 end
+            local er, eg, eb = gc and gc.r or 0.20, gc and gc.g or 0.20, gc and gc.b or 0.80
+            -- End mode (powerGradientEndMode; unset = the picked end color).
+            local endMode = s2.powerGradientEndMode
+            if endMode then er, eg, eb = ns.UF_GradientEndRGB(endMode, unit, unit, er, eg, eb, self._euiPTok) end
             ApplyBarGradient(self:GetStatusBarTexture(), s2.powerGradientDir or "HORIZONTAL",
-                bR, bG, bB, ga,
-                gc and gc.r or 0.20, gc and gc.g or 0.20, gc and gc.b or 0.80, ga)
+                bR, bG, bB, ga, er, eg, eb, ga)
         elseif not useP then
             local cf = s2.customPowerFillColor
             if cf then self:SetStatusBarColor(cf.r, cf.g, cf.b) else self:SetStatusBarColor(0, 0, 1) end
-        elseif bR then
-            -- Power-color mode without gradient: apply EUI's GLOBAL power color.
+        elseif haveBase then
+            -- Power/class-color mode without gradient: apply EUI's GLOBAL color.
             -- oUF.colors.power is not overridden, so oUF would otherwise leave the
             -- bar on its built-in default instead of the user's.
             self:SetStatusBarColor(bR, bG, bB)
@@ -467,8 +624,10 @@ local function CreatePowerBar(frame, unit, settings)
             local pr, pg, pb = EllesmereUI.ResolveUnitPowerColor(unit)
             if pr then
                 local f = EllesmereUI.GetPowerBgDarkenFactor()
-                self.bg:SetColorTexture(pr * f, pg * f, pb * f, 1)
+                ns.UF_PaintPowerBg(self.bg, s2, pr * f, pg * f, pb * f, nil, unit)
             end
+        elseif s2.powerBgGradientEndMode and self.bg then
+            ns.UF_PowerBgFollowEnd(self, s2, unit)
         end
         -- Keep power-percent text color in sync with THIS unit (fires on target/focus
         -- change + UNIT_DISPLAYPOWER, following the unit rather than creation-time
@@ -484,10 +643,16 @@ local function CreatePowerBar(frame, unit, settings)
 
     local customBg = settings.customPowerBgColor
     if customBg then
-        bg:SetColorTexture(customBg.r, customBg.g, customBg.b, 1)
+        ns.UF_PaintPowerBg(bg, settings, customBg.r, customBg.g, customBg.b, nil, unit)
     end
 
     power:SetReverseFill(settings.powerReverseFill and true or false)
+
+    -- Smooth bar interpolation (opt-in; Relaxed Animations' Bar Fill eases it too).
+    if settings.smoothPowerBars then
+        power.smoothing = Enum and Enum.StatusBarInterpolation
+            and Enum.StatusBarInterpolation.ExponentialEaseOut
+    end
 
     -- Power percent text overlay, parented to the frame (not power) so the bar
     -- clip container cannot clip it.
@@ -522,6 +687,9 @@ local function CreatePowerBar(frame, unit, settings)
 
     local function ApplyPowerPercentText(s)
         local pos = s.powerPercentText or "none"
+        -- Hide Power Bar (a stock style's main frames) takes the text down
+        -- with the bar, its zone included, so nothing reads power for it.
+        if ns.UF_Blizz() and ns.UF_IsMainSettings(s) and ns.UF_StockHidesPower(s) then pos = "none" end
         local sz  = s.powerPercentSize or 9
         local ox  = s.powerPercentX or 0
         local oy  = s.powerPercentY or 0
@@ -532,8 +700,9 @@ local function CreatePowerBar(frame, unit, settings)
         -- Anchor the text overlay to the HEALTH bar instead (always resolved), giving
         -- it real height in the row the power bar would occupy. _euiHeight0 leaves
         -- frames that never hit height 0 untouched; a positive height restores SetAllPoints.
-        if (s.powerHeight or 6) <= 0 then
-            local pPos = s.powerPosition or "below"
+        -- A stock style draws an attached bar at its track's own height.
+        local pPos = ns.UF_PowerPos(s)
+        if (s.powerHeight or 6) <= 0 and not (ns.UF_Blizz() and (pPos == "below" or pPos == "above")) then
             local anchorTo = frame.Health or power
             ppTextOvr:ClearAllPoints()
             if pPos == "above" or pPos == "detached_top" then
@@ -577,18 +746,20 @@ local function CreatePowerBar(frame, unit, settings)
         local pctSuffix = showPct and "%%" or ""
         local fmt = s.powerTextFormat or "perpp"
         local TP = ns.TextPieces
-        if fmt == "curpp" then
+        if fmt == "custom" then
+            -- Tag template (powerTextCustomFormat); a missing format shows nothing.
+            ns.SetTextZone(frame, ppFS, "custom", "powerText", s)
+        elseif fmt == "curpp" then
             ns.SetTextZoneRaw(frame, ppFS, "%s", { TP.curpp })
         elseif fmt == "curmaxpp" then
             ns.SetTextZoneRaw(frame, ppFS, "%s / %s", { TP.curpp, TP.maxpp })
         elseif fmt == "both" then
             ns.SetTextZoneRaw(frame, ppFS, "%s | %s" .. pctSuffix, { TP.curpp, TP.perpp })
         elseif fmt == "smart" then
-            -- Percent for mana-based specs, numeric otherwise; resolved at apply
-            -- time and re-applied on spec change via ReloadAndUpdate. WoW Forever
-            -- passes the player's forced power (druid Mana) so it follows the bar.
-            local isPercent = EUI_IsSmartPowerPercent(unit == "player" and EllesmereUI.IS_FOREVER == true
-                and EllesmereUI.GetPlayerPowerOverride() or nil)
+            -- Percent for mana-based specs, numeric otherwise (always numeric on
+            -- WoW Forever); resolved at apply time and re-applied on spec change
+            -- via ReloadAndUpdate.
+            local isPercent = EUI_IsSmartPowerPercent()
             if isPercent then
                 ns.SetTextZoneRaw(frame, ppFS, "%s" .. pctSuffix, { TP.perpp })
             else
@@ -616,7 +787,7 @@ local function CreatePowerBar(frame, unit, settings)
         local s = GetSettingsForUnit(u)
         if not s then return end
 
-        local pp = s.powerPosition or "below"
+        local pp = ns.UF_PowerPos(s)
         if pp == "none" or pp == "detached_top" or pp == "detached_bottom" then return end
 
         -- Classification check: generic melee NPCs get the gray bar.
@@ -626,8 +797,10 @@ local function CreatePowerBar(frame, unit, settings)
         if shouldGray and not self._grayedOut then
             self._grayedOut = true
             if self.bg then
-                self.bg:SetColorTexture(0.25, 0.25, 0.25, 1)
-                self.bg:SetAlpha(1)
+                -- Flat (no settings): the gray never takes the Gradient.
+                ns.UF_PaintPowerBg(self.bg, nil, 0.25, 0.25, 0.25)
+                -- Gray tints the bg; its opacity stays the user's Background Opacity.
+                self.bg:SetAlpha((s.customPowerBgAlpha or 100) / 100)
             end
         elseif not shouldGray and self._grayedOut then
             self._grayedOut = false
@@ -637,14 +810,14 @@ local function CreatePowerBar(frame, unit, settings)
                 local pr, pg, pb = EllesmereUI.ResolveUnitPowerColor(u)
                 if pr then
                     local f = EllesmereUI.GetPowerBgDarkenFactor()
-                    self.bg:SetColorTexture(pr * f, pg * f, pb * f, 1)
-                else self.bg:SetColorTexture(17/255, 17/255, 17/255, 1) end
+                    ns.UF_PaintPowerBg(self.bg, s, pr * f, pg * f, pb * f, nil, u)
+                else ns.UF_PaintPowerBg(self.bg, s, 17/255, 17/255, 17/255, nil, u) end
             else
                 local customBg = s.customPowerBgColor
                 if customBg then
-                    if self.bg then self.bg:SetColorTexture(customBg.r, customBg.g, customBg.b, 1) end
+                    if self.bg then ns.UF_PaintPowerBg(self.bg, s, customBg.r, customBg.g, customBg.b, nil, u) end
                 else
-                    if self.bg then self.bg:SetColorTexture(17/255, 17/255, 17/255, 1) end
+                    if self.bg then ns.UF_PaintPowerBg(self.bg, s, 17/255, 17/255, 17/255, nil, u) end
                 end
             end
             -- Bg alpha comes from customPowerBgAlpha (matching ApplyPowerBarAlpha),

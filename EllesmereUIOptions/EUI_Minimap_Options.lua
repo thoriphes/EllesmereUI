@@ -18,6 +18,13 @@ local PAGE_DMG_METERS    = "Damage Meters"
 local SECTION_CHAT    = "CHAT"
 local SECTION_MINIMAP = "DISPLAY"
 
+-- Page reuse: the frames this file builds go through the options frame pool
+-- (EllesmereUI_FramePool.lua, the options addon's first file), which hands a
+-- kept page its previous build's frames back reset to new; on any other
+-- parent it is the plain CreateFrame.
+local CreateFrame = EllesmereUI._Pool.CreateFrame
+local PoolIsIdle = EllesmereUI._Pool.IsIdle
+
 local initFrame = CreateFrame("Frame")
 initFrame:RegisterEvent("PLAYER_LOGIN")
 initFrame:SetScript("OnEvent", function(self)
@@ -90,7 +97,6 @@ initFrame:SetScript("OnEvent", function(self)
     ---------------------------------------------------------------------------
     --  Visibility row builder (reused across all pages)
     ---------------------------------------------------------------------------
-    local PP = EllesmereUI.PP
     -- One control for both halves (see EllesmereUI.BuildVisibilityRow): the mode axes
     -- and the option axes are Show/Hide lanes of the same list now. Storage is
     -- unchanged, so nothing else in this module had to move. The right DualRow slot
@@ -130,7 +136,9 @@ initFrame:SetScript("OnEvent", function(self)
         parent._showRowDivider = true
         EllesmereUI:ClearContentHeader()
 
-        _, h = W:SectionHeader(parent, SECTION_MINIMAP, y);  y = y - h
+        local hdr
+        hdr, h = W:SectionHeader(parent, SECTION_MINIMAP, y);  y = y - h
+        EllesmereUI.BuildSectionUnlockJump(hdr, { key = "EBS_Minimap" })
         y = EllesmereUI.BlizzStyle.Note(parent, y, "minimap")
 
         -- A square frame on the Forever client (the WoW Forever look's Forever
@@ -150,11 +158,12 @@ initFrame:SetScript("OnEvent", function(self)
 
         -- Row 1: Visibility | Shape. On the WoW Forever look its Border Style
         -- takes the slot, as the shape is part of it: Forever Circle ("circle"),
-        -- the variant's round map in Blizzard's Forever ring, or Forever Square
+        -- the variant's round map in Blizzard's Forever ring, Forever Square
         -- (the default there),
         -- the EllesmereUI look's square map in the bronze frame of Forever's
-        -- own windows. Blizzard Style on the Forever client has its own (below).
-        -- The two render different layouts and latch with the look, so a change
+        -- own windows, or Slim Square ("slim"), that map in the slim bronze
+        -- line. Blizzard Style on the Forever client has its own (below).
+        -- Each choice renders its own layout and latches with the look, so a change
         -- asks for a reload. A changed pick also moves the clock to that border's
         -- spot (BorderClock), the one the Style page's seed gives a first visit.
         -- Square: inside the map at its bottom, no offset (the title bar holds
@@ -168,20 +177,27 @@ initFrame:SetScript("OnEvent", function(self)
         end
         local shapeCfg
         if EllesmereUI.BlizzStyle.Forever("minimap") then
-            shapeCfg = { type="dropdown", text="Border Style",
-              tooltip="Forever Circle: the round map in WoW Forever's ring. Forever Square: the EllesmereUI square map in the bronze frame of WoW Forever's windows, with the zone name in its title bar. Applies after a UI reload.",
-              values = { circle = "Forever Circle", square = "Forever Square" },
-              order  = { "circle", "square" },
+            shapeCfg = { type="dropdown", text="Border Style", undoDeep=true,
+              tooltip="Applies after a UI reload.",
+              values = { circle = "Forever Circle", square = "Forever Square", slim = "Slim Square" },
+              order  = { "circle", "square", "slim" },
               disabled = function() return not EllesmereUI.ForeverHeavyOK() end,
               disabledTooltip = "This client is missing WoW Forever's window frame art.", rawTooltip = true,
-              getValue=function() local m = MinimapDB(); return (m and m.foreverBorder == "circle") and "circle" or "square" end,
+              getValue=function()
+                  local m = MinimapDB()
+                  local fb = m and m.foreverBorder
+                  return (fb == "circle" or fb == "slim") and fb or "square"
+              end,
               setValue=function(v)
                 local m = MinimapDB(); if not m then return end
-                -- Forever Square is the default: the round map saves "circle".
-                local square = v == "square"
+                -- Forever Square is the default: the round map saves "circle",
+                -- the slim square "slim".
+                local square = v ~= "circle"
                 if square ~= (m.foreverBorder ~= "circle") then BorderClock(m, square) end
-                m.foreverBorder = square and "square" or "circle"
-                if square == ns.MinimapFvSquare() then return end
+                m.foreverBorder = v
+                -- A reload only when the frame that renders changes (square
+                -- or not, heavy or slim): the module latches it.
+                if not ns.MinimapFvBorderChanged(m) then return end
                 EllesmereUI:ShowConfirmPopup({
                     title       = "Reload Required",
                     message     = "Border Style changed. A UI reload is needed to apply it.",
@@ -195,8 +211,8 @@ initFrame:SetScript("OnEvent", function(self)
             -- Circle (the WoW Forever look's Forever Circle exactly) or Square
             -- (the default there: the same square layout in the slim bronze
             -- line). Latched with the look, as above.
-            shapeCfg = { type="dropdown", text="Border Style",
-              tooltip="Circle: the round map in WoW Forever's ring. Square: the EllesmereUI square map in a thin bronze frame, with the zone name in its title bar. Applies after a UI reload.",
+            shapeCfg = { type="dropdown", text="Border Style", undoDeep=true,
+              tooltip="Applies after a UI reload.",
               values = { circle = "Circle", square = "Square" },
               order  = { "circle", "square" },
               getValue=function() local m = MinimapDB(); return (m and m.blizzBorder == "circle") and "circle" or "square" end,
@@ -233,7 +249,7 @@ initFrame:SetScript("OnEvent", function(self)
         -- Inline cog on Visibility: Opacity of the shown map (showing and hiding stay
         -- with Visibility). Greyed while the map never shows; the checklist refreshes
         -- the page on close, which re-runs the cog's disabled state.
-        if not EllesmereUI._prebuilding then
+        do
             EllesmereUI.BuildInlineCog(visRow._leftRegion, {
                 title = "Minimap Opacity",
                 disabled = function()
@@ -243,7 +259,6 @@ initFrame:SetScript("OnEvent", function(self)
                 disabledTooltip = "This option requires a Visibility other than Never",
                 rows = {
                     { type="slider", label="Opacity", min=10, max=100, step=1,
-                      tooltip="Fades the minimap while it is shown. Visibility still decides when it shows.",
                       get=function() local m = MinimapDB(); return (m and m.opacity) or 100 end,
                       set=function(v)
                           local m = MinimapDB(); if not m then return end
@@ -293,7 +308,7 @@ initFrame:SetScript("OnEvent", function(self)
                 end)
               end },
             { type="slider", text="Interactable Button Size", min=16, max=40, step=1,
-              tooltip="Size of mail, calendar, tracking, and minimap button group toggle",
+              tooltip="Size of the mail, calendar, tracking and group buttons.",
               getValue=function() local m = MinimapDB(); return m and m.interactableBtnSize or 21 end,
               setValue=function(v)
                 local m = MinimapDB(); if not m then return end
@@ -304,12 +319,12 @@ initFrame:SetScript("OnEvent", function(self)
         -- Icon Size in a cog on Size: Blizzard's Edit Mode Icon Size (the scale of
         -- the icons on the map), kept here and applied to the map itself, so the
         -- Edit Mode layout is never written. Unset shows Edit Mode's value.
-        if not EllesmereUI._prebuilding then
+        do
             EllesmereUI.BuildInlineCog(sizeRow._leftRegion, {
                 title = "Minimap Icons",
                 rows = {
                     { type="slider", label="Icon Size", min=50, max=200, step=10,
-                      tooltip="Size of the icons on the map, such as group members, quest objectives and gathering nodes. The same setting as Blizzard's Edit Mode Icon Size.",
+                      tooltip="Size of group, quest and gathering icons on the map.",
                       get=function()
                           local m = MinimapDB()
                           local v = m and m.iconScale
@@ -406,7 +421,7 @@ initFrame:SetScript("OnEvent", function(self)
         end
 
         -- Inline cog for border options (left region); only shown for textured styles
-        if not EllesmereUI._prebuilding then
+        do
             local rgn = borderRow._leftRegion
             local function BorderTex()
                 local m = MinimapDB(); return (m and m.borderTexture) or "solid"
@@ -415,7 +430,6 @@ initFrame:SetScript("OnEvent", function(self)
                 local m = MinimapDB(); return (m and m.borderSize) or 1
             end
             local cogBtn = EllesmereUI.BuildInlineCog(rgn, {
-                icon = EllesmereUI.DIRECTIONS_ICON,
                 title = "Border Options",
                 rows = {
                     { type = "slider", label = "Shift X", min = -10, max = 10, step = 1,
@@ -454,119 +468,222 @@ initFrame:SetScript("OnEvent", function(self)
                       end },
                 },
             })
-            local function UpdateCogVis()
-                local rect = ShapeUsesRectLayout() and not EllesmereUI.BlizzStyle.Get("minimap")
-                if rect and BorderTex() ~= "solid" then cogBtn:Show() else cogBtn:Hide() end
+            if not EllesmereUI._prebuilding then
+                local function UpdateCogVis()
+                    local rect = ShapeUsesRectLayout() and not EllesmereUI.BlizzStyle.Get("minimap")
+                    if rect and BorderTex() ~= "solid" then cogBtn:Show() else cogBtn:Hide() end
+                end
+                EllesmereUI.RegisterWidgetRefresh(UpdateCogVis)
+                UpdateCogVis()
             end
-            EllesmereUI.RegisterWidgetRefresh(UpdateCogVis)
-            UpdateCogVis()
         end
-        -- Inline accent + class + custom colour swatches on the Border Size
-        -- slider. Modes are mutually exclusive: class > accent > custom.
-        if not EllesmereUI._prebuilding then
-            local rgn = borderRow._rightRegion
-            local PPl = EllesmereUI.PP
-
-            -- Accent swatch (nearest the control): live theme accent.
-            local accentSwatch, updateAccent = EllesmereUI.BuildColorSwatch(
-                rgn, borderRow:GetFrameLevel() + 3,
-                function()
-                    local ar, ag, ab = EllesmereUI.GetAccentColor()
-                    return ar, ag, ab, 1
-                end,
-                function() end, false, 18)
-            accentSwatch:SetScript("OnClick", function()
-                local m = MinimapDB(); if not m then return end
-                m.useClassColor = true
-                m.borderUseClassColor = false
-                RefreshMinimap()
-                EllesmereUI:RefreshPage()
-            end)
-            PPl.Point(accentSwatch, "RIGHT", rgn._lastInline or rgn._control, "LEFT", -8, 0)
-            rgn._lastInline = accentSwatch
-
-            -- Class-colour swatch (to the left of accent): live player class colour.
-            local classSwatch, updateClass = EllesmereUI.BuildColorSwatch(
-                rgn, borderRow:GetFrameLevel() + 3,
-                function()
-                    local cc = EllesmereUI.GetClassColor(select(2, UnitClass("player")))
-                    if cc then return cc.r, cc.g, cc.b, 1 end
-                    return 1, 1, 1, 1
-                end,
-                function() end, false, 18)
-            classSwatch:SetScript("OnClick", function()
-                local m = MinimapDB(); if not m then return end
-                m.borderUseClassColor = true
-                m.useClassColor = false
-                RefreshMinimap()
-                EllesmereUI:RefreshPage()
-            end)
-            PPl.Point(classSwatch, "RIGHT", rgn._lastInline, "LEFT", -8, 0)
-            rgn._lastInline = classSwatch
-
-            -- Custom-colour swatch (outermost): stored custom colour.
-            local customSwatch, updateCustom = EllesmereUI.BuildColorSwatch(
-                rgn, borderRow:GetFrameLevel() + 3,
-                function()
-                    local m = MinimapDB()
-                    local c = m and m.borderColor
-                    if c then return c.r, c.g, c.b, (m.borderA) or 1 end
-                    -- Legacy: pre-style users' border colour keys
-                    if m then return m.borderR or 0, m.borderG or 0, m.borderB or 0, m.borderA or 1 end
-                    return 0, 0, 0, 1
-                end,
-                function(r, g, b, a)
-                    local m = MinimapDB(); if not m then return end
-                    m.borderColor = { r = r, g = g, b = b }
-                    m.borderA = a
-                    RefreshMinimap()
-                end,
-                true, 18)
-            -- Preserve BuildColorSwatch's picker click, but while class or accent
-            -- mode is on a click just switches back to custom mode instead.
-            local openPicker = customSwatch:GetScript("OnClick")
-            customSwatch:SetScript("OnClick", function(self)
-                local m = MinimapDB()
-                if m and (m.borderUseClassColor or m.useClassColor) then
-                    m.borderUseClassColor = false
-                    m.useClassColor = false
-                    RefreshMinimap()
-                    EllesmereUI:RefreshPage()
-                    return
+        -- The border's Gradient (the parent's gradient swatch, leftmost): from
+        -- the border color (Custom, Accent or Class) to the Gradient color.
+        -- Square and Rectangular paint it through the border engine for the
+        -- styles that have one, Circle on its disc; Textured Circle keeps its
+        -- ring flat.
+        local function MapBorderMode(m)
+            if m and m.borderUseClassColor then return "class" end
+            if m and m.useClassColor then return "accent" end
+            return "custom"
+        end
+        local function MapBorderApplied()
+            RefreshMinimap()
+            EllesmereUI:RefreshPage()
+        end
+        -- Selects the Class or Accent mode as the row's swatches do (the
+        -- picker's Start chips).
+        local function MapBorderSetMode(mode)
+            local m = MinimapDB(); if not m then return end
+            m.borderUseClassColor = mode == "class"
+            m.useClassColor = mode == "accent"
+            MapBorderApplied()
+        end
+        local borderGradient = { tooltip = "Gradient",
+            disabled = function()
+                if EllesmereUI.BlizzStyle.Get("minimap") then return true end
+                local m = MinimapDB(); if not m then return true end
+                if ShapeUsesRectLayout() then
+                    local tex = m.borderTexture
+                    return EllesmereUI.GetBorderGradientPainter((tex ~= nil and tex ~= "") and tex or "solid") == nil
                 end
-                if openPicker then openPicker(self) end
-            end)
-            PPl.Point(customSwatch, "RIGHT", rgn._lastInline, "LEFT", -8, 0)
-            rgn._lastInline = customSwatch
-
-            accentSwatch:HookScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(accentSwatch, "Accent Color") end)
-            accentSwatch:HookScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-            classSwatch:HookScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(classSwatch, "Class Color") end)
-            classSwatch:HookScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-            customSwatch:HookScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(customSwatch, "Custom Color") end)
-            customSwatch:HookScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-
-            local function UpdateState()
-                if updateAccent then updateAccent() end
-                if updateClass then updateClass() end
-                if updateCustom then updateCustom() end
-                -- Blizzard Style draws the stock ring: every border colour is inert.
+                return m.shape == "textured_circle"
+            end,
+            disabledTooltip = function()
                 if EllesmereUI.BlizzStyle.Get("minimap") then
-                    accentSwatch:SetAlpha(0.3); classSwatch:SetAlpha(0.3); customSwatch:SetAlpha(0.3)
-                    return
+                    return EllesmereUI.DisabledTooltip(EllesmereUI.BlizzStyle.Label("minimap"), "disabled")
                 end
                 local m = MinimapDB()
-                local useClass = m and m.borderUseClassColor
-                local useAccent = (not useClass) and m and m.useClassColor
-                accentSwatch:SetAlpha(useAccent and 1 or 0.3)
-                classSwatch:SetAlpha(useClass and 1 or 0.3)
-                customSwatch:SetAlpha((useClass or useAccent) and 0.3 or 1)
+                if not ShapeUsesRectLayout() and m and m.shape == "textured_circle" then
+                    return "Gradients are available for the Square, Rectangular and Circle shapes."
+                end
+                return EllesmereUI.BORDER_GRADIENT_STYLES_TIP
+            end,
+            rawTooltip = true,
+            getValue = function()
+                local m = MinimapDB()
+                local c = m and m.borderGradientColor
+                if c then return c.r, c.g, c.b end
+                return 0.20, 0.20, 0.80
+            end,
+            setValue = function(r, g, b)
+                local m = MinimapDB(); if not m then return end
+                m.borderGradientColor = { r = r, g = g, b = b }
+                RefreshMinimap()
+            end,
+            gradientPicker = EllesmereUI.GradientPickerKeys(MinimapDB, "borderGradientEnabled", "borderGradientDir",
+                RefreshMinimap, {
+                    start = function()
+                        local m = MinimapDB()
+                        local a = (m and m.borderA) or 1
+                        local mode = MapBorderMode(m)
+                        if mode == "class" then
+                            local cc = EllesmereUI.GetClassColor(select(2, UnitClass("player")))
+                            if cc then return cc.r, cc.g, cc.b, a end
+                            return 1, 1, 1, a
+                        elseif mode == "accent" then
+                            local ar, ag, ab = EllesmereUI.GetAccentColor()
+                            return ar, ag, ab, a
+                        end
+                        local c = m and m.borderColor
+                        if c then return c.r, c.g, c.b, a end
+                        if m then return m.borderR or 0, m.borderG or 0, m.borderB or 0, a end
+                        return 0, 0, 0, 1
+                    end,
+                    setStart = function(r, g, b, a)
+                        local m = MinimapDB(); if not m then return end
+                        local switched = MapBorderMode(m) ~= "custom"
+                        m.borderColor = { r = r, g = g, b = b }
+                        m.borderA = a
+                        if switched then
+                            m.borderUseClassColor = false
+                            m.useClassColor = false
+                            MapBorderApplied()
+                        else
+                            RefreshMinimap()
+                        end
+                    end,
+                    startHasAlpha = true,
+                    startNote = function()
+                        local mode = MapBorderMode(MinimapDB())
+                        if mode == "accent" then return "Accent Color. Picking a color switches the border to Custom Color." end
+                        if mode == "class" then return "Class Colored. Picking a color switches the border to Custom Color." end
+                    end,
+                    -- Start's chips: the row's Class and Accent swatches, in the row's order.
+                    startModes = {
+                        { id = "class", label = "Class", follows = "Follows your class color",
+                          on = function() return MapBorderMode(MinimapDB()) == "class" end,
+                          set = function() MapBorderSetMode("class") end,
+                          color = function()
+                              local cc = EllesmereUI.GetClassColor(select(2, UnitClass("player")))
+                              if cc then return cc.r, cc.g, cc.b end
+                              return 1, 1, 1
+                          end },
+                        { id = "accent", label = "Accent", follows = "Follows the accent color",
+                          on = function() return MapBorderMode(MinimapDB()) == "accent" end,
+                          set = function() MapBorderSetMode("accent") end,
+                          color = function() return EllesmereUI.GetAccentColor() end },
+                    },
+                    -- The Custom Color as stored (its swatch's color), also while on a mode.
+                    startCustom = function()
+                        local m = MinimapDB()
+                        local c = m and m.borderColor
+                        if c then return c.r, c.g, c.b, m.borderA or 1 end
+                        if m then return m.borderR or 0, m.borderG or 0, m.borderB or 0, m.borderA or 1 end
+                        return 0, 0, 0, 1
+                    end,
+                    -- End's chips: the Gradient's end follows the same colors
+                    -- (borderGradientEndMode, unset = the picked color).
+                    endModes = EllesmereUI.GradientEndModes(MinimapDB, "borderGradientEndMode", RefreshMinimap,
+                        { "class", "accent" }, nil, { class = "Follows your class color" }),
+                    snapshot = function()
+                        local m = MinimapDB()
+                        if not m then return function() end end
+                        return EllesmereUI.KeySnapshot(m, MapBorderApplied, "borderGradientEnabled", "borderGradientDir",
+                            "borderGradientColor", "borderGradientEndMode", "borderColor", "borderA",
+                            "borderUseClassColor", "useClassColor")
+                    end,
+                }) }
+
+        -- Inline accent + class + custom color swatches on the Border Size
+        -- slider, left of them the Gradient. Modes are mutually exclusive:
+        -- class > accent > custom. Dimmed while the Gradient is on; a click then
+        -- turns it off. Blizzard Style draws the stock ring: every border color
+        -- is inert.
+        do
+            local function ModeAlpha(mode)
+                return function() return MapBorderMode(MinimapDB()) == mode and 1 or 0.3 end
             end
-            EllesmereUI.RegisterWidgetRefresh(UpdateState)
-            UpdateState()
-            EllesmereUI.BlizzStyle.BlockInline("minimap", accentSwatch)
-            EllesmereUI.BlizzStyle.BlockInline("minimap", classSwatch)
-            EllesmereUI.BlizzStyle.BlockInline("minimap", customSwatch)
+            EllesmereUI.BuildInlineSwatches(borderRow._rightRegion, {
+                borderGradient,
+                -- Custom-color swatch (outermost): stored custom color.
+                { tooltip = "Custom Color", hasAlpha = true,
+                  getValue = function()
+                      local m = MinimapDB()
+                      local c = m and m.borderColor
+                      if c then return c.r, c.g, c.b, (m.borderA) or 1 end
+                      -- Legacy: pre-style users' border color keys
+                      if m then return m.borderR or 0, m.borderG or 0, m.borderB or 0, m.borderA or 1 end
+                      return 0, 0, 0, 1
+                  end,
+                  setValue = function(r, g, b, a)
+                      local m = MinimapDB(); if not m then return end
+                      m.borderColor = { r = r, g = g, b = b }
+                      m.borderA = a
+                      RefreshMinimap()
+                  end,
+                  -- Preserve BuildColorSwatch's picker click, but while class or accent
+                  -- mode is on a click just switches back to custom mode instead.
+                  onClick = function(self)
+                      local m = MinimapDB()
+                      if m and (m.borderUseClassColor or m.useClassColor) then
+                          m.borderUseClassColor = false
+                          m.useClassColor = false
+                          RefreshMinimap()
+                          EllesmereUI:RefreshPage()
+                          return
+                      end
+                      if self._eabOrigClick then self._eabOrigClick(self) end
+                  end,
+                  refreshAlpha = ModeAlpha("custom") },
+                -- Class-color swatch (to the left of accent): live player class color.
+                { tooltip = "Class Color", hasAlpha = false,
+                  getValue = function()
+                      local cc = EllesmereUI.GetClassColor(select(2, UnitClass("player")))
+                      if cc then return cc.r, cc.g, cc.b, 1 end
+                      return 1, 1, 1, 1
+                  end,
+                  setValue = function() end,
+                  onClick = function()
+                      local m = MinimapDB(); if not m then return end
+                      m.borderUseClassColor = true
+                      m.useClassColor = false
+                      RefreshMinimap()
+                      EllesmereUI:RefreshPage()
+                  end,
+                  refreshAlpha = ModeAlpha("class") },
+                -- Accent swatch (nearest the control): live theme accent.
+                { tooltip = "Accent Color", hasAlpha = false,
+                  getValue = function()
+                      local ar, ag, ab = EllesmereUI.GetAccentColor()
+                      return ar, ag, ab, 1
+                  end,
+                  setValue = function() end,
+                  onClick = function()
+                      local m = MinimapDB(); if not m then return end
+                      m.useClassColor = true
+                      m.borderUseClassColor = false
+                      RefreshMinimap()
+                      EllesmereUI:RefreshPage()
+                  end,
+                  refreshAlpha = ModeAlpha("accent") },
+            }, {
+                size = 18,
+                -- BlizzStyle.BlockInline's blocker and tooltip.
+                disabled = function() return EllesmereUI.BlizzStyle.Get("minimap") and true or false end,
+                disabledTooltip = function() return EllesmereUI.BlizzStyle.Label("minimap") end,
+                requireState = "disabled",
+            })
         end
 
         -- Reset Zoom (+ seconds) | Rotate Minimap. Off (default) keeps the
@@ -574,7 +691,7 @@ initFrame:SetScript("OnEvent", function(self)
         local fmRow
         fmRow, h = W:DualRow(parent, y,
             { type="slider", text="Reset Zoom", min=0, max=15, step=1,
-              tooltip="Automatically zoom back out to maximum distance after this many seconds of no manual zoom change. 0 disables the reset.",
+              tooltip="Seconds before the map zooms back out. 0 is off.",
               getValue=function() local m = MinimapDB(); return m and m.zoomResetSeconds or 0 end,
               setValue=function(v)
                 local m = MinimapDB(); if not m then return end
@@ -599,10 +716,12 @@ initFrame:SetScript("OnEvent", function(self)
             suffix:SetFont(EllesmereUI.EXPRESSWAY, 11, "")
             suffix:SetTextColor(1, 1, 1, 0.35)
             local rzLabel
+            -- An idle pooled region keeps its last build's text: skip it.
             local regions = { rgn:GetRegions() }
             for i = 1, #regions do
                 local reg = regions[i]
-                if reg and reg.GetText and EllesmereUI.EnKey(reg:GetText()) == "Reset Zoom" then
+                if reg and reg.GetText and not PoolIsIdle(reg)
+                    and EllesmereUI.EnKey(reg:GetText()) == "Reset Zoom" then
                     rzLabel = reg
                     break
                 end
@@ -639,7 +758,6 @@ initFrame:SetScript("OnEvent", function(self)
               getValue = function() return "__placeholder" end,
               setValue = function() end },
             { type="slider", text="In-Group Button Size", min=14, max=40, step=1,
-              tooltip="Size of addon minimap buttons in the flyout grid",
               getValue=function() local m = MinimapDB(); return m and m.addonBtnSize or 24 end,
               setValue=function(v)
                 local m = MinimapDB(); if not m then return end
@@ -647,6 +765,22 @@ initFrame:SetScript("OnEvent", function(self)
                 RefreshMinimap()
               end }
         );  y = y - h
+
+        -- Inline cog on In-Group Button Size: Show as List
+        do
+            EllesmereUI.BuildInlineCog(ungroupRow._rightRegion, {
+                title = "Addon Buttons",
+                rows = {
+                    { type = "toggle", label = "Show as List",
+                      get = function() local m = MinimapDB(); return m and m.flyoutAsList or false end,
+                      set = function(v)
+                          local m = MinimapDB(); if not m then return end
+                          m.flyoutAsList = v
+                          RefreshMinimap()
+                      end },
+                },
+            })
+        end
 
         -- Replace placeholder dropdown with checkbox dropdown
         if not EllesmereUI._prebuilding then
@@ -665,8 +799,7 @@ initFrame:SetScript("OnEvent", function(self)
                 for _, btn in ipairs(btns) do
                     local name = btn:GetName()
                     if name and vis[btn] ~= false then
-                        local label = name:gsub("^LibDBIcon10_", ""):gsub("^Lib_GPI_Minimap_", ""):gsub("MinimapButton$", ""):gsub("_MinimapButton$", "")
-                        items[#items + 1] = { key = name, label = label }
+                        items[#items + 1] = { key = name, label = (ns.MinimapButtonLabel(btn)) }
                     end
                 end
                 local function OrderOf(key)
@@ -709,7 +842,7 @@ initFrame:SetScript("OnEvent", function(self)
                     end
                     FullRebuildMinimap()
                 end,
-                {
+                { undoDeep = true, undoAfter = function() FullRebuildMinimap() end,
                     hint = "Drag to Reorder Buttons",
                     setOrder = function(orderedKeys)
                         local m = MinimapDB(); if not m or not m.ungroupedButtons then return end
@@ -721,8 +854,7 @@ initFrame:SetScript("OnEvent", function(self)
                         FullRebuildMinimap()
                     end,
                 })
-            local PP = EllesmereUI.PP
-            PP.Point(cbDD, "RIGHT", leftRgn, "RIGHT", -20, 0)
+            EllesmereUI.PanelPP.Point(cbDD, "RIGHT", leftRgn, "RIGHT", -20, 0)
             leftRgn._control = cbDD
             leftRgn._lastInline = nil
             EllesmereUI.RegisterWidgetRefresh(cbDDRefresh)
@@ -746,7 +878,7 @@ initFrame:SetScript("OnEvent", function(self)
               getValue = function() return "__placeholder" end,
               setValue = function() end },
             { type="toggle", text="Mouseover Extra Buttons",
-              tooltip="When enabled, the extra buttons (Great Vault, M+ Portals, Friends Online, Group Button) and any ungrouped minimap buttons only show while the mouse is over the minimap. The M+ Portals flyout keeps them shown until it closes.",
+              tooltip="Extra and ungrouped buttons show only while the mouse is over the minimap.",
               getValue = function() local m = MinimapDB(); return m and m.mouseoverExtraBtns or false end,
               setValue = function(v) local m = MinimapDB(); if m then m.mouseoverExtraBtns = v; RefreshMinimap() end end }
         );  y = y - h
@@ -807,7 +939,7 @@ initFrame:SetScript("OnEvent", function(self)
                     m.hideExtraBtns[k] = not v
                     RefreshMinimap()
                 end,
-                {
+                { undoDeep = true, undoAfter = function() RefreshMinimap() end,
                     hint = "Drag to Reorder Buttons",
                     setOrder = function(orderedKeys)
                         local m = MinimapDB(); if not m then return end
@@ -817,8 +949,7 @@ initFrame:SetScript("OnEvent", function(self)
                         RefreshMinimap()
                     end,
                 })
-            local PP = EllesmereUI.PP
-            PP.Point(cbDD, "RIGHT", leftRgn, "RIGHT", -20, 0)
+            EllesmereUI.PanelPP.Point(cbDD, "RIGHT", leftRgn, "RIGHT", -20, 0)
             leftRgn._control = cbDD
             leftRgn._lastInline = nil
             EllesmereUI.RegisterWidgetRefresh(cbDDRefresh)
@@ -827,14 +958,12 @@ initFrame:SetScript("OnEvent", function(self)
         -- M+ Portals Scale | Open Micro Menu on Middle Click
         -- (no keystone portals on WoW Forever: the middle-click toggle takes the left slot there)
         local portalsScaleCfg = { type="slider", text="M+ Portals Scale", min=0.5, max=2.0, step=0.01,
-              tooltip="Scales the M+ Portals flyout the portals button opens.",
               getValue=function() local m = MinimapDB(); return m and m.extraFlyoutScale or 1.0 end,
               setValue=function(v)
                 local m = MinimapDB(); if not m then return end
                 m.extraFlyoutScale = v
               end }
         local middleClickCfg = { type="toggle", text="Open Micro Menu on Middle Click",
-              tooltip="Middle-click the minimap to open the EllesmereUI micro menu. When off, middle-click does nothing.",
               getValue=function() local m = MinimapDB(); return m and m.openMicroMenuOnMiddleClick ~= false end,
               setValue=function(v)
                 local m = MinimapDB(); if not m then return end
@@ -843,7 +972,22 @@ initFrame:SetScript("OnEvent", function(self)
         if EllesmereUI.IS_FOREVER then
             _, h = W:DualRow(parent, y, middleClickCfg, { type="label", text="" })
         else
-            _, h = W:DualRow(parent, y, portalsScaleCfg, middleClickCfg)
+            local portalsRow
+            portalsRow, h = W:DualRow(parent, y, portalsScaleCfg, middleClickCfg)
+            -- Inline cog on M+ Portals Scale: Prioritize Favorite Hearthstones, the parent's account-wide
+            -- switch (EllesmereUI.FavoriteHearthPool): every random hearthstone follows it, not this flyout alone.
+            EllesmereUI.BuildInlineCog(portalsRow._leftRegion, {
+                title = "M+ Portals",
+                rows = {
+                    { type = "toggle", label = "Prioritize Favorite Hearthstones",
+                      tooltip = "Random hearthstone picks use your Toy Box favorites.",
+                      get = function() return EllesmereUIDB and EllesmereUIDB.prioritizeFavoriteHearthstones or false end,
+                      set = function(v)
+                          if not EllesmereUIDB then return end
+                          EllesmereUIDB.prioritizeFavoriteHearthstones = v or nil
+                      end },
+                },
+            })
         end
         y = y - h
 
@@ -851,14 +995,13 @@ initFrame:SetScript("OnEvent", function(self)
         local friendsCapRow
         friendsCapRow, h = W:DualRow(parent, y,
             { type="slider", text="Friends Tooltip Cap", min=0, max=30, step=1,
-              tooltip="Max rows per section in the Friends Online tooltip (0 = the 30-row max). The cog can show each note under its row.",
+              tooltip="Max rows per section. 0 shows up to 30.",
               getValue=function() local m = MinimapDB(); return m and m.friendsMaxRows or 0 end,
               setValue=function(v)
                 local m = MinimapDB(); if not m then return end
                 m.friendsMaxRows = v
               end },
             { type="slider", text="Custom Tooltip Size", min=0.5, max=2.0, step=0.01,
-              tooltip="Scales the custom tooltips shown by the unique minimap buttons (Great Vault, friends, calendar, mail, tracking).",
               getValue=function() local m = MinimapDB(); return m and m.customTooltipScale or 1.0 end,
               setValue=function(v)
                 local m = MinimapDB(); if not m then return end
@@ -866,12 +1009,11 @@ initFrame:SetScript("OnEvent", function(self)
               end }
         );  y = y - h
         -- Inline cog on Friends Tooltip Cap: Show Notes
-        if not EllesmereUI._prebuilding then
+        do
             EllesmereUI.BuildInlineCog(friendsCapRow._leftRegion, {
                 title = "Friends Tooltip",
                 rows = {
                     { type = "toggle", label = "Show Notes",
-                      tooltip = "Shows each guild or friend note on a second line under its row. The tooltip gets taller.",
                       get = function() local m = MinimapDB(); return m and m.friendsShowNotes or false end,
                       set = function(v)
                           local m = MinimapDB(); if not m then return end
@@ -879,6 +1021,33 @@ initFrame:SetScript("OnEvent", function(self)
                       end },
                 },
             })
+        end
+
+        -- Show Communities | Shown Communities (opt-in; the community list is
+        -- account-wide and shared with the chat Communities button)
+        local COMM = EllesmereUI.Communities
+        if COMM.Available() then
+            local function CommOff()
+                local m = MinimapDB(); return not (m and m.friendsCommunities)
+            end
+            local commRow
+            commRow, h = W:DualRow(parent, y,
+                { type="toggle", text="Show Communities",
+                  tooltip="Adds a section for each of your communities to the Friends Online tooltip.",
+                  getValue=function() local m = MinimapDB(); return m and m.friendsCommunities or false end,
+                  setValue=function(v)
+                    local m = MinimapDB(); if not m then return end
+                    m.friendsCommunities = v
+                    EllesmereUI:RefreshPage()
+                  end },
+                { type="dropdown", text="Shown Communities",
+                  disabled=CommOff, disabledTooltip="Show Communities",
+                  values={ __placeholder="..." }, order={ "__placeholder" },
+                  getValue=function() return "__placeholder" end, setValue=function() end }
+            );  y = y - h
+            if not EllesmereUI._prebuilding then
+                COMM.BuildPicker(commRow._rightRegion, { disabled = CommOff, disabledTooltip = "Show Communities" })
+            end
         end
 
         -- Shared row-position choices (QoL button row + Blizzard element row).
@@ -902,7 +1071,6 @@ initFrame:SetScript("OnEvent", function(self)
         local btnRowRow
         btnRowRow, h = W:DualRow(parent, y,
             { type="dropdown", text="Button Row Position",
-              tooltip="Which minimap corner the button row builds out from and the direction it grows.",
               values = ROW_POS_VALUES, order = ROW_POS_ORDER,
               itemDisabled=function(val) return val == ElementRowPos() end,
               itemDisabledTooltip=function(val)
@@ -915,7 +1083,7 @@ initFrame:SetScript("OnEvent", function(self)
                 RefreshMinimap()
               end },
             { type="toggle", text="Free Move Buttons",
-              tooltip="When enabled, Shift+Click any minimap button (mail, calendar, tracking, addon buttons) to drag it to a custom position.",
+              tooltip="Shift+Click a button to drag it.",
               getValue=function() local m = MinimapDB(); return m and m.freeMoveBtns end,
               setValue=function(v)
                 local m = MinimapDB(); if not m then return end
@@ -928,10 +1096,9 @@ initFrame:SetScript("OnEvent", function(self)
               end }
         );  y = y - h
         -- Inline cog on Button Row Position for icon spacing
-        if not EllesmereUI._prebuilding then
+        do
             local rgn = btnRowRow._leftRegion
             EllesmereUI.BuildInlineCog(rgn, {
-                icon = EllesmereUI.RESIZE_ICON,
                 title = "Button Row Settings",
                 rows = {
                     { type = "slider", pixel = true, label = "Icon Spacing", min = -20, max = 40, step = 1,
@@ -963,13 +1130,12 @@ initFrame:SetScript("OnEvent", function(self)
 
         -- Inline cog on Free Move Buttons: Button Backgrounds. Then the "Reset"
         -- link (only visible while free move is on) to the cog's left.
-        if not EllesmereUI._prebuilding then
+        do
             local rgn = btnRowRow._rightRegion
             local cogBtn = EllesmereUI.BuildInlineCog(rgn, {
                 title = "Button Settings",
                 rows = {
                     { type = "toggle", label = "Button Backgrounds",
-                      tooltip = "Show black backgrounds behind minimap indicator buttons (tracking, calendar, mail, crafting, addon buttons, flyout toggle).",
                       get = function() local m = MinimapDB(); return m and m.btnBackgrounds ~= false end,
                       set = function(v)
                           local m = MinimapDB(); if not m then return end
@@ -978,33 +1144,35 @@ initFrame:SetScript("OnEvent", function(self)
                       end },
                 },
             })
-            -- The stock looks and Forever Square draw no button boxes (every
-            -- button wears the ring dress), so the cog waits under all of them.
-            EllesmereUI.BlizzStyle.BlockInline("minimap", cogBtn)
+            if not EllesmereUI._prebuilding then
+                -- The stock looks and Forever Square draw no button boxes (every
+                -- button wears the ring dress), so the cog waits under all of them.
+                EllesmereUI.BlizzStyle.BlockInline("minimap", cogBtn)
 
-            local resetFS = rgn:CreateFontString(nil, "OVERLAY")
-            resetFS:SetFont(EllesmereUI.EXPRESSWAY or "Fonts\\FRIZQT__.TTF", 12, "")
-            resetFS:SetTextColor(1, 1, 1, 0.8)
-            resetFS:SetText(EllesmereUI.L("Reset"))
-            resetFS:SetPoint("RIGHT", cogBtn, "LEFT", -8, 0)
-            local hitBtn = CreateFrame("Button", nil, rgn)
-            hitBtn:SetAllPoints(resetFS)
-            hitBtn:SetFrameLevel(rgn:GetFrameLevel() + 5)
-            hitBtn:SetScript("OnEnter", function() resetFS:SetTextColor(1, 0.3, 0.3, 1) end)
-            hitBtn:SetScript("OnLeave", function() resetFS:SetTextColor(1, 1, 1, 0.8) end)
-            hitBtn:SetScript("OnClick", function()
-                local m = MinimapDB(); if not m then return end
-                m.btnPositions = {}
-                RefreshMinimap()
-            end)
-            local function UpdateResetVis()
-                local m = MinimapDB()
-                local on = m and m.freeMoveBtns
-                resetFS:SetShown(on)
-                hitBtn:SetShown(on)
+                local resetFS = rgn:CreateFontString(nil, "OVERLAY")
+                resetFS:SetFont(EllesmereUI.EXPRESSWAY or "Fonts\\FRIZQT__.TTF", 12, "")
+                resetFS:SetTextColor(1, 1, 1, 0.8)
+                resetFS:SetText(EllesmereUI.L("Reset"))
+                resetFS:SetPoint("RIGHT", cogBtn, "LEFT", -8, 0)
+                local hitBtn = CreateFrame("Button", nil, rgn)
+                hitBtn:SetAllPoints(resetFS)
+                hitBtn:SetFrameLevel(rgn:GetFrameLevel() + 5)
+                hitBtn:SetScript("OnEnter", function() resetFS:SetTextColor(1, 0.3, 0.3, 1) end)
+                hitBtn:SetScript("OnLeave", function() resetFS:SetTextColor(1, 1, 1, 0.8) end)
+                hitBtn:SetScript("OnClick", function()
+                    local m = MinimapDB(); if not m then return end
+                    m.btnPositions = {}
+                    RefreshMinimap()
+                end)
+                local function UpdateResetVis()
+                    local m = MinimapDB()
+                    local on = m and m.freeMoveBtns
+                    resetFS:SetShown(on)
+                    hitBtn:SetShown(on)
+                end
+                UpdateResetVis()
+                EllesmereUI.RegisterWidgetRefresh(UpdateResetVis)
             end
-            UpdateResetVis()
-            EllesmereUI.RegisterWidgetRefresh(UpdateResetVis)
         end
 
         y = y - 10
@@ -1027,7 +1195,6 @@ initFrame:SetScript("OnEvent", function(self)
         local omniumRow
         omniumRow, h = W:DualRow(parent, y,
             { type="dropdown", text="Show Omnium Folio",
-              tooltip="Show the expansion landing page (Omnium Folio) button on the minimap. Use the cog to choose its corner and nudge its position.",
               values = { never = "Never", hover = "On Hover", always = "Always" },
               order  = { "never", "hover", "always" },
               getValue=OmniumMode,
@@ -1046,7 +1213,7 @@ initFrame:SetScript("OnEvent", function(self)
                   m.omniumFolioScale = v
                   RefreshMinimap()
               end });  y = y - h
-        if not EllesmereUI._prebuilding then
+        do
             local rgn = omniumRow._leftRegion
             local function omniumOff() return OmniumMode() == "never" end
             EllesmereUI.BuildInlineCog(rgn, {
@@ -1084,7 +1251,6 @@ initFrame:SetScript("OnEvent", function(self)
         local compartmentRow
         compartmentRow, h = W:DualRow(parent, y,
             { type="toggle", text="Show Addon Compartment",
-              tooltip="Show Blizzard's addon compartment button on the minimap. Use the cog to choose its corner and nudge its position.",
               getValue=function() return not CompartmentOff() end,
               setValue=function(v)
                   local m = MinimapDB(); if not m then return end
@@ -1101,7 +1267,7 @@ initFrame:SetScript("OnEvent", function(self)
                   m.addonCompartmentScale = v
                   RefreshMinimap()
               end });  y = y - h
-        if not EllesmereUI._prebuilding then
+        do
             local rgn = compartmentRow._leftRegion
             EllesmereUI.BuildInlineCog(rgn, {
                 disabled = CompartmentOff,
@@ -1174,8 +1340,8 @@ initFrame:SetScript("OnEvent", function(self)
                     end
                     RefreshMinimap()
                     EllesmereUI:RefreshPage()
-                end)
-            PP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
+                end, nil, nil, nil, nil, nil, { undo = true })
+            EllesmereUI.PanelPP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
             rgn._control = cbDD
             rgn._lastInline = nil
             EllesmereUI.RegisterWidgetRefresh(cbDDRefresh)
@@ -1186,7 +1352,6 @@ initFrame:SetScript("OnEvent", function(self)
         elRowRow, h = W:DualRow(parent, y,
             -- Blizzard Style lays the elements out round the stock top bar.
             Gate({ type="dropdown", text="Element Row Position",
-              tooltip="Which minimap corner the Blizzard element row (tracking, calendar, mail, crafting) builds out from and the direction it grows.",
               values = ROW_POS_VALUES, order = ROW_POS_ORDER,
               disabled=function() return not ShapeUsesRectLayout() end,
               disabledTooltip="Square or Rectangular Shape",
@@ -1215,14 +1380,13 @@ initFrame:SetScript("OnEvent", function(self)
               end }
         );  y = y - h
         -- Inline offset cog on Mail Position (corner modes only)
-        if not EllesmereUI._prebuilding then
+        do
             local rgn = elRowRow._rightRegion
             local function mailOff()
                 local m = MinimapDB()
                 return not m or m.hideMail or (m.mailPosition or "button") == "button"
             end
             EllesmereUI.BuildInlineCog(rgn, {
-                icon = EllesmereUI.DIRECTIONS_ICON,
                 disabled = mailOff,
                 disabledTooltip = function()
                     local m = MinimapDB()
@@ -1248,13 +1412,12 @@ initFrame:SetScript("OnEvent", function(self)
             })
         end
         -- Inline cog on Element Row Position for icon spacing
-        if not EllesmereUI._prebuilding then
+        do
             local rgn = elRowRow._leftRegion
             local function elOff()
                 return not ShapeUsesRectLayout()
             end
             local cogBtn = EllesmereUI.BuildInlineCog(rgn, {
-                icon = EllesmereUI.RESIZE_ICON,
                 disabled = elOff,
                 disabledTooltip = "Square or Rectangular Shape",
                 title = "Element Row Spacing",
@@ -1275,7 +1438,9 @@ initFrame:SetScript("OnEvent", function(self)
                       end },
                 },
             })
-            BlockInline(cogBtn)
+            if not EllesmereUI._prebuilding then
+                BlockInline(cogBtn)
+            end
         end
 
         y = y - 10
@@ -1327,13 +1492,13 @@ initFrame:SetScript("OnEvent", function(self)
               end }
         );  y = y - h
         -- Inline cog on Clock Position for scale + X/Y offset
-        if not EllesmereUI._prebuilding then
+        do
             local rgn = clockRow._rightRegion
             local function clockOff()
                 return ClockMode() == "none"
             end
             EllesmereUI.BuildInlineCog(rgn, {
-                icon = EllesmereUI.RESIZE_ICON, chain = false,
+                chain = false,
                 disabled = clockOff,
                 disabledTooltip = "Clock Style",
                 title = "Clock Size and Position",
@@ -1381,6 +1546,8 @@ initFrame:SetScript("OnEvent", function(self)
         local zoneRow
         zoneRow, h = W:DualRow(parent, y,
             { type="dropdown", text="Zone Text Style",
+              tooltip = EllesmereUI.BlizzStyle.Active("minimap") ~= "eui"
+                  and "Inside Map and Edge Box both use the top bar here." or nil,
               values = { none = "None", inside = "Inside Map", edge = "Edge Box" },
               order  = { "none", "inside", "edge" },
               getValue=LocationMode,
@@ -1402,7 +1569,7 @@ initFrame:SetScript("OnEvent", function(self)
               end })
         );  y = y - h
         -- Inline cog on Zone Text Style: reactive zone coloring
-        if not EllesmereUI._prebuilding then
+        do
             local rgn = zoneRow._leftRegion
             local function styleOff()
                 return LocationMode() == "none"
@@ -1430,13 +1597,13 @@ initFrame:SetScript("OnEvent", function(self)
             })
         end
         -- Inline cog on Zone Position for scale + X/Y offset
-        if not EllesmereUI._prebuilding then
+        do
             local rgn = zoneRow._rightRegion
             local function locOff()
                 return LocationMode() == "none"
             end
             EllesmereUI.BuildInlineCog(rgn, {
-                icon = EllesmereUI.RESIZE_ICON, chain = false,
+                chain = false,
                 disabled = locOff,
                 disabledTooltip = "Zone Text Style",
                 title = "Zone Text Size and Position",
@@ -1503,7 +1670,7 @@ initFrame:SetScript("OnEvent", function(self)
               end }
         );  y = y - h
         -- Inline cog on Show Coordinates for decimal precision
-        if not EllesmereUI._prebuilding then
+        do
             local rgn = coordsRow._leftRegion
             local function coordsOff() return CoordsMode() == "never" end
             EllesmereUI.BuildInlineCog(rgn, {
@@ -1522,11 +1689,11 @@ initFrame:SetScript("OnEvent", function(self)
             })
         end
         -- Inline cog on Coordinates Position for X/Y offset
-        if not EllesmereUI._prebuilding then
+        do
             local rgn = coordsRow._rightRegion
             local function coordsOff() return CoordsMode() == "never" end
             EllesmereUI.BuildInlineCog(rgn, {
-                icon = EllesmereUI.RESIZE_ICON, chain = false,
+                chain = false,
                 disabled = coordsOff,
                 disabledTooltip = "Show Coordinates",
                 title = "Coordinates Size and Position",
@@ -1583,9 +1750,9 @@ initFrame:SetScript("OnEvent", function(self)
               end }
         );  y = y - h
         -- Inline cog on Show FPS/MS (text size + which MS readouts show).
-        -- The description-colour swatches live on the Accented Text row at
+        -- The description-color swatches live on the Accented Text row at
         -- the bottom of this section.
-        if not EllesmereUI._prebuilding then
+        do
             local leftRgn = fpsRow._leftRegion
 
             EllesmereUI.BuildInlineCog(leftRgn, {
@@ -1631,10 +1798,10 @@ initFrame:SetScript("OnEvent", function(self)
             })
         end
         -- Inline offset cog on FPS/MS Position
-        if not EllesmereUI._prebuilding then
+        do
             local rgn = fpsRow._rightRegion
             EllesmereUI.BuildInlineCog(rgn, {
-                icon = EllesmereUI.RESIZE_ICON, chain = false,
+                chain = false,
                 disabled = FpsOff,
                 disabledTooltip = "Show FPS/MS",
                 title = "FPS/MS Size and Position",
@@ -1730,13 +1897,13 @@ initFrame:SetScript("OnEvent", function(self)
               end }
         );  y = y - h
         -- Inline cog on Difficulty Position for text size + X/Y offset
-        if not EllesmereUI._prebuilding then
+        do
             local rgn = diffRow._rightRegion
             local function diffOff()
                 return not DiffTextOn()
             end
             EllesmereUI.BuildInlineCog(rgn, {
-                icon = EllesmereUI.RESIZE_ICON, chain = false,
+                chain = false,
                 disabled = diffOff,
                 disabledTooltip = "Show Instance Difficulty as Text",
                 title = "Difficulty Text Size and Position",
@@ -1766,11 +1933,11 @@ initFrame:SetScript("OnEvent", function(self)
             })
         end
 
-        -- Accented Text | (empty) -- which Text elements colour their
+        -- Accented Text | (empty) -- which Text elements color their
         -- description parts (clock AM/PM, FPS/MS suffixes, difficulty letter) with the
-        -- accent/custom colour from the inline swatches. Dynamic values always render
+        -- accent/custom color from the inline swatches. Dynamic values always render
         -- white. Difficulty and Difficulty (Reactive) are mutually exclusive: flat
-        -- accent/custom colour vs colour-by-tier. Each locks while the other is
+        -- accent/custom color vs color-by-tier. Each locks while the other is
         -- checked, and the setters clear the sibling as a consistency net (the locked
         -- state repaints on the next menu open).
         local accentItems = {
@@ -1819,72 +1986,56 @@ initFrame:SetScript("OnEvent", function(self)
                         if v then m.diffTextAccent = false end
                     end
                     RefreshMinimap()
-                end)
-            PP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
+                end, nil, nil, nil, nil, nil, { undoDeep = true, undoAfter = function() RefreshMinimap() end })
+            EllesmereUI.PanelPP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
             rgn._control = cbDD
             rgn._lastInline = nil
             EllesmereUI.RegisterWidgetRefresh(cbDDRefresh)
 
-            -- Accent swatch (nearest the control): live theme accent.
-            local accentSwatch, updateAccent = EllesmereUI.BuildColorSwatch(rgn, rgn:GetFrameLevel() + 5,
-                function()
-                    local ar, ag, ab = EllesmereUI.GetAccentColor()
-                    return ar, ag, ab, 1
-                end,
-                function() end, false, 18)
-            accentSwatch:SetScript("OnClick", function()
-                local m = MinimapDB(); if not m then return end
-                m.fpsUseAccent = true
-                RefreshMinimap()
-                EllesmereUI:RefreshPage()
-            end)
-            PP.Point(accentSwatch, "RIGHT", cbDD, "LEFT", -12, 0)
-            rgn._lastInline = accentSwatch
-
-            -- Custom swatch (to the left of accent): stored custom colour.
-            local customSwatch, updateCustom = EllesmereUI.BuildColorSwatch(rgn, rgn:GetFrameLevel() + 5,
-                function()
-                    local m = MinimapDB()
-                    local c = m and m.fpsColor
-                    if c then return c.r or 1, c.g or 1, c.b or 1, 1 end
-                    return 1, 1, 1, 1
-                end,
-                function(r, g, b)
-                    local m = MinimapDB(); if not m then return end
-                    m.fpsColor = { r = r, g = g, b = b }
-                    RefreshMinimap()
-                end, false, 18)
-            local openPicker = customSwatch:GetScript("OnClick")
-            customSwatch:SetScript("OnClick", function(self)
+            local function UseAccent()
                 local m = MinimapDB()
-                if m and m.fpsUseAccent then
-                    m.fpsUseAccent = false
-                    RefreshMinimap()
-                    EllesmereUI:RefreshPage()
-                    return
-                end
-                if openPicker then openPicker(self) end
-            end)
-            PP.Point(customSwatch, "RIGHT", accentSwatch, "LEFT", -8, 0)
-            rgn._lastInline = customSwatch
-
-            accentSwatch:HookScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(accentSwatch, "Accent Color") end)
-            accentSwatch:HookScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-            customSwatch:HookScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(customSwatch, "Custom Color") end)
-            customSwatch:HookScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-
-            EllesmereUI.RegisterWidgetRefresh(function()
-                if updateAccent then updateAccent() end
-                if updateCustom then updateCustom() end
-                local m = MinimapDB()
-                local useAccent = m and m.fpsUseAccent
-                accentSwatch:SetAlpha(useAccent and 1 or 0.3)
-                customSwatch:SetAlpha(useAccent and 0.3 or 1)
-            end)
-            local mInit = MinimapDB()
-            local initAccent = mInit and mInit.fpsUseAccent
-            accentSwatch:SetAlpha(initAccent and 1 or 0.3)
-            customSwatch:SetAlpha(initAccent and 0.3 or 1)
+                return m and m.fpsUseAccent
+            end
+            EllesmereUI.BuildInlineSwatches(rgn, {
+                -- Custom swatch (to the left of accent): stored custom color.
+                { tooltip = "Custom Color", hasAlpha = false,
+                  getValue = function()
+                      local m = MinimapDB()
+                      local c = m and m.fpsColor
+                      if c then return c.r or 1, c.g or 1, c.b or 1, 1 end
+                      return 1, 1, 1, 1
+                  end,
+                  setValue = function(r, g, b)
+                      local m = MinimapDB(); if not m then return end
+                      m.fpsColor = { r = r, g = g, b = b }
+                      RefreshMinimap()
+                  end,
+                  onClick = function(self)
+                      local m = MinimapDB()
+                      if m and m.fpsUseAccent then
+                          m.fpsUseAccent = false
+                          RefreshMinimap()
+                          EllesmereUI:RefreshPage()
+                          return
+                      end
+                      if self._eabOrigClick then self._eabOrigClick(self) end
+                  end,
+                  refreshAlpha = function() return UseAccent() and 0.3 or 1 end },
+                -- Accent swatch (nearest the control): live theme accent.
+                { tooltip = "Accent Color", hasAlpha = false,
+                  getValue = function()
+                      local ar, ag, ab = EllesmereUI.GetAccentColor()
+                      return ar, ag, ab, 1
+                  end,
+                  setValue = function() end,
+                  onClick = function()
+                      local m = MinimapDB(); if not m then return end
+                      m.fpsUseAccent = true
+                      RefreshMinimap()
+                      EllesmereUI:RefreshPage()
+                  end,
+                  refreshAlpha = function() return UseAccent() and 1 or 0.3 end },
+            }, { size = 18 })
         end
 
         return math.abs(y)

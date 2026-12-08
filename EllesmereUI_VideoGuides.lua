@@ -44,6 +44,121 @@ local GOLD = { r = 1, g = 0.82, b = 0.30 }
 -- (EllesmereUIOptions/EUI__General_Options.lua, MakeVideoBannerCard) both read this.
 EllesmereUI.MIDNIGHT_VIDEO_URL = "https://youtu.be/JadIGEr4Ixc"
 
+-- The 10.0 release video. ONE paste point: the 10.0 login announcement
+-- (EllesmereUI_Release10Popup.lua) and the 10.0 patch notes banner
+-- (EllesmereUIOptions/EUI_WhatsNew_Options.lua, MakeMilestoneCard) both read
+-- it, and each leaves its link out while it is empty.
+EllesmereUI.RELEASE10_VIDEO_URL = "https://youtu.be/RLZhGV07UMY"
+
+-------------------------------------------------------------------------------
+--  EllesmereUI.BuildCopyLink(parent, opts): a link to copy, the way the 12.1
+--  launch video showed one. A dark well holds a read-only box with the URL in
+--  link blue: a click selects all of it, and typing, pasting or cutting puts
+--  it back. A hint under the well turns into a copied note in the accent on
+--  Ctrl+C. opts.badge adds a play badge left of the well. opts: width (the
+--  well's, 400), font, create (the CreateFrame to use: an options page passes
+--  its pool's), gen (a pooled box's generation reader, so a select deferred a
+--  frame skips a box dressed again since), onEscape (Escape in the box; else
+--  it only lets go of the keyboard). Returns { well, hint, badge, SetURL(url),
+--  height } (height: the well, the gap and the hint). Built once per caller
+--  build; SetURL fills it and resets the hint.
+-------------------------------------------------------------------------------
+function EllesmereUI.BuildCopyLink(parent, opts)
+    opts = opts or {}
+    local Make = opts.create or CreateFrame
+    local FONT = opts.font or EllesmereUI._font or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\EUI Highway.ttf"
+    local EG = EllesmereUI.ELLESMERE_GREEN
+    local link = { height = 34 + 8 + 12 }
+
+    local well = Make("Frame", nil, parent)
+    well:SetFrameLevel(parent:GetFrameLevel() + 2)
+    PP.Size(well, opts.width or 400, 34)
+    local wbg = well:CreateTexture(nil, "BACKGROUND")
+    wbg:SetAllPoints()
+    wbg:SetColorTexture(0.045, 0.035, 0.027, 1)
+    -- Neutral border: the link-blue text carries the "this is the link" read.
+    EllesmereUI.MakeRoundedBorder(well, 1, 1, 1, 0.22, wbg)
+    link.well = well
+
+    local hint = parent:CreateFontString(nil, "OVERLAY")
+    hint:SetFont(FONT, 11, "")
+    hint:SetJustifyH("CENTER")
+    PP.Point(hint, "TOP", well, "BOTTOM", 0, -8)
+    link.hint = hint
+    local function Hint()
+        hint:SetText(EllesmereUI.L("Click the link, then Ctrl+C to copy it"))
+        hint:SetTextColor(1, 1, 1, 0.45)
+    end
+
+    if opts.badge then
+        local badge = Make("Frame", nil, parent)
+        badge:SetFrameLevel(parent:GetFrameLevel() + 3)
+        PP.Size(badge, 44, 44)
+        PP.Point(badge, "RIGHT", well, "LEFT", -16, 0)
+        local chip = badge:CreateTexture(nil, "BACKGROUND")
+        chip:SetAllPoints()
+        chip:SetColorTexture(0.062, 0.050, 0.039, 0.95)
+        local badgeBrd = MakeBorder(badge, EG.r, EG.g, EG.b, 0.85, PP)
+        EllesmereUI.RegAccent({ type = "callback", obj = badge,
+            fn = function(r, g, b) badgeBrd:SetColor(r, g, b, 0.85) end })
+        -- A right-pointing play triangle: the right edge of a color texture
+        -- pulled to its vertical middle.
+        local tri = badge:CreateTexture(nil, "ARTWORK")
+        tri:SetColorTexture(1, 1, 1, 0.95)
+        PP.Size(tri, 16, 18)
+        tri:SetVertexOffset(3, 0, -9)
+        tri:SetVertexOffset(4, 0, 9)
+        PP.Point(tri, "CENTER", badge, "CENTER", 2, 0)
+        link.badge = badge
+    end
+
+    local eb = Make("EditBox", nil, well)
+    eb:SetAllPoints(well)
+    eb:SetMultiLine(false)
+    eb:SetAutoFocus(false)
+    eb:SetFont(FONT, 13, "")
+    eb:SetJustifyH("CENTER")
+    eb:SetTextInsets(12, 12, 0, 0)
+    eb:SetTextColor(0.55, 0.75, 1.0, 1)   -- link blue
+    local gen = opts.gen
+    eb:SetScript("OnMouseUp", function(self)
+        -- Next frame, unless the box was dressed again or put away by then: a
+        -- hidden box must not take the keyboard.
+        local g = gen and gen(self)
+        C_Timer.After(0, function()
+            if (gen and gen(self) ~= g) or not self:IsVisible() then return end
+            self:SetFocus(); self:HighlightText()
+        end)
+    end)
+    eb:SetScript("OnEditFocusGained", function(self) self:HighlightText() end)
+    eb:SetScript("OnChar", function(self)
+        self:SetText(self._readOnly or ""); self:HighlightText()
+    end)
+    eb:SetScript("OnTextChanged", function(self, userInput)
+        if userInput then self:SetText(self._readOnly or ""); self:HighlightText() end
+    end)
+    eb:SetScript("OnEscapePressed", function(self)
+        self:ClearFocus()
+        if opts.onEscape then opts.onEscape() end
+    end)
+    eb:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+    eb:SetScript("OnKeyDown", function(self, key)
+        if key == "C" and IsControlKeyDown() then
+            hint:SetText(EllesmereUI.L("Link copied - paste it into your browser"))
+            hint:SetTextColor(EG.r, EG.g, EG.b, 0.9)
+        end
+    end)
+
+    function link.SetURL(url)
+        eb._readOnly = url or ""
+        eb:SetText(eb._readOnly)
+        eb:SetCursorPosition(0)
+        Hint()
+    end
+    link.SetURL("")
+    return link
+end
+
 local POPUP_W, POPUP_H = 470, 368
 local ART_H = 88
 
@@ -129,13 +244,13 @@ end
 
 local function BuildShell()
     if ui then return end
-    FONT = EllesmereUI._font or ("Interface\\AddOns\\EllesmereUI\\media\\fonts\\Expressway.ttf")
+    FONT = EllesmereUI._font or ("Interface\\AddOns\\EllesmereUI\\media\\fonts\\EUI Highway.ttf")
     ui = {}
 
     -- Dimmer: eats stray clicks/wheel; clicking anywhere outside the panel
     -- closes the guide (the popup itself is mouse-enabled, so clicks over it
-    -- never reach this handler). No bump: Show() scales both frames per open,
-    -- so the edge width is read unscaled here, as before. Escape closes (the
+    -- never reach this handler). No bump: Show() scales both frames per open
+    -- (the outline refits on show). Escape closes (the
     -- EditBox path handles it while focused; this covers an unfocused box).
     local dimmer, popup = EllesmereUI.BuildPopupShell("EUIVideoGuide", {
         w = POPUP_W, h = POPUP_H, onDimmerDown = Dismiss, onEscape = Dismiss,
@@ -150,6 +265,8 @@ local function BuildShell()
     PP.Point(well, "TOPLEFT", popup, "TOPLEFT", 0, 0)
     PP.Point(well, "TOPRIGHT", popup, "TOPRIGHT", 0, 0)
     well:SetHeight(ART_H)
+    -- The popup's shape: the well's top corners follow the round outline.
+    well:AddMaskTexture(popup._brd.bodyMask)
     ui.well = well
     local rule = popup:CreateTexture(nil, "BACKGROUND", nil, 2)
     PP.Point(rule, "TOPLEFT", popup, "TOPLEFT", 0, -ART_H)
@@ -211,7 +328,7 @@ local function BuildShell()
     wbg:SetColorTexture(0.045, 0.035, 0.027, 1)
     -- Neutral border (never accent-tinted): the link-blue text carries the
     -- "this is the link" read on its own.
-    MakeBorder(urlWell, 1, 1, 1, 0.22, PP)
+    ui.urlBrd = EllesmereUI.MakeRoundedBorder(urlWell, 1, 1, 1, 0.22, wbg)
     ui.urlWell = urlWell
 
     -- Hint under the well (also doubles as the Ctrl+C confirmation line)
@@ -258,7 +375,7 @@ local function BuildShell()
     local okBg = okBtn:CreateTexture(nil, "BACKGROUND")
     okBg:SetAllPoints()
     okBg:SetColorTexture(0.077, 0.068, 0.058, 0.92)
-    ui.okBrd = MakeBorder(okBtn, 1, 1, 1, 0.9, PP)
+    ui.okBrd = EllesmereUI.MakeRoundedBorder(okBtn, 1, 1, 1, 0.9, okBg)
     local okLbl = okBtn:CreateFontString(nil, "OVERLAY")
     okLbl:SetFont(FONT, 15, "")
     PP.Point(okLbl, "CENTER", okBtn, "CENTER", 0, 0)
@@ -330,7 +447,7 @@ local function SetGuide(id, def)
     ui.blurb:SetWidth(w - 80)
     ui.footnote:SetWidth(w - 80)
     PP.Size(ui.urlWell, def.urlWidth or 350, 34)
-    ui.okLbl:SetText(def.okText or "Okay")
+    ui.okLbl:SetText(EllesmereUI.L(def.okText or "Okay"))
     ui._onDismiss = def.onDismiss
 
     -- Bullet rows: accent-dotted short labels, up to two centered lines; the
@@ -362,17 +479,17 @@ local function SetGuide(id, def)
         PP.Point(ui.urlWell, "TOP", ui.blurb, "BOTTOM", 0, -(gUrl or 18))
     end
 
-    ui.eyebrow:SetText(def.eyebrow or "VIDEO GUIDE")
+    ui.eyebrow:SetText(EllesmereUI.L(def.eyebrow or "VIDEO GUIDE"))
     ui.eyebrow:SetTextColor(accent.r, accent.g, accent.b, 0.9)
     ui.tri:SetColorTexture(accent.r, accent.g, accent.b, 0.9)
     ui.rule:SetColorTexture(accent.r, accent.g, accent.b, 0.35)
-    ui.title:SetText(def.title or "")
-    ui.blurb:SetText(def.blurb or "")
-    ui.hint:SetText("Ctrl+C to copy, Escape to close")
+    ui.title:SetText(EllesmereUI.L(def.title or ""))
+    ui.blurb:SetText(EllesmereUI.L(def.blurb or ""))
+    ui.hint:SetText(EllesmereUI.L("Ctrl+C to copy, Escape to close"))
     ui.hint:SetTextColor(1, 1, 1, 0.45)
     ui.okLbl:SetTextColor(accent.r, accent.g, accent.b, 0.9)
     ui.okBrd:SetColor(accent.r, accent.g, accent.b, 0.9)
-    ui.footnote:SetText(def.footnote or "")
+    ui.footnote:SetText(EllesmereUI.L(def.footnote or ""))
 
     ui.eb._readOnly = def.url or ""
     ui.eb:SetText(def.url or "")
@@ -423,6 +540,8 @@ local function Show(id)
     ui.popup:SetScale(EllesmereUI.PopupBump(1.15))
     SetGuide(id, def)
     ui.dimmer:Show()
+    -- A guide opened over another resizes and moves these without a new show.
+    ui.urlBrd:Fit(); ui.okBrd:Fit()
     -- Pre-select the URL so the only keystroke needed is Ctrl+C.
     local eb = ui.eb
     C_Timer.After(0, function() eb:SetFocus(); eb:HighlightText() end)
@@ -527,7 +646,7 @@ SlashCmdList["EUIVIDEOS"] = function()
         EllesmereUIDB.tutorialTipsSeen = nil
     end
     RefreshTips()
-    print("|cff00ff98EllesmereUI:|r Video guides and tutorial tips reset. Badges are back; one-time popups will fire again.")
+    print(EllesmereUI.L("|cff00ff98EllesmereUI:|r Video guides and tutorial tips reset. Badges are back; one-time popups will fire again."))
 end
 
 -------------------------------------------------------------------------------
@@ -643,7 +762,7 @@ do
 
     local function ComputeDecision()
         -- RETIRED 2026-09-19: superseded by a newer login announcement (now
-        -- EllesmereUI_StyleLaunchPopup.lua) -- only the newest
+        -- EllesmereUI_Release10Popup.lua) -- only the newest
         -- login announcement fires, so users upgrading across versions never
         -- see two intro popups back to back. The guide itself stays reachable
         -- from the Patch Notes video banner and /euivideos. Delete the next
@@ -702,7 +821,7 @@ end
 -------------------------------------------------------------------------------
 --  Guide #1: Settings Overrides
 --  Fired by the spec-override toolbar glyph's first-ever click (see the
---  OnClick in EllesmereUI_SpecOverrides.lua / SpecOverrides_SetupButton).
+--  OnClick in EUI_SpecOverrides_Popups.lua / SpecOverrides_SetupButton).
 --  Guide #4 (override_default_edit) shares its art: the one-time warning
 --  fired by the first BASE edit of a setting that has an override.
 -------------------------------------------------------------------------------
@@ -770,7 +889,7 @@ do
 
     ---------------------------------------------------------------------------
     --  Guide #4: base edit of an overridden setting (one-time warning)
-    --  Fired from EllesmereUI._NotifySettingWrite (EllesmereUI_SpecOverrides.lua)
+    --  Fired from EllesmereUI._NotifySettingWrite (EUI_SpecOverrides_Session.lua)
     --  the first time a Default Editing Mode edit lands on a gold-marked slot.
     --  Gold accent = the override system's own color; taller shell for the
     --  longer warning blurb (the OK button is bottom-anchored, so the extra

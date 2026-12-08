@@ -25,6 +25,8 @@ local POPUPS = {}
 --     fontPath           (optional; defaults to the options font)
 --     includeGet/excludeGet  -> tri-state map { [spellID] = true|false }
 --     includePrompt/excludePrompt  (Add Spell ID popup messages)
+--     includeTitle/excludeTitle    (optional column titles; default "INCLUDED DEBUFFS" /
+--                                   "EXCLUDED DEBUFFS")
 --     onChanged          (engine reapply, called after every edit)
 --     onAdd(id)          (optional; called on every Add Spell ID, before onChanged)
 --     showAll = { label, get, set }        (optional header toggle)
@@ -59,7 +61,9 @@ function EllesmereUI.ShowTrackedAurasPopup(opts)
     if _trackedAurasDimmer then _trackedAurasDimmer:Hide(); _trackedAurasDimmer = nil end
     if _trackedAurasPanel then _trackedAurasPanel:Hide() end
 
-    local dimmer = PoolKept(POPUPS, "trackedAuras", "Button", UIParent, nil, "EUITrackedAurasDimmer")
+    -- Kept hidden: shown below once dressed, so the Escape/Back hooks a named
+    -- dimmer keeps through resets run at that show alone, never at the reset.
+    local dimmer = PoolKept(POPUPS, "trackedAuras", "Button", UIParent, nil, "EUITrackedAurasDimmer", true)
     -- This open's dress: a list refresh that arrives from an earlier open (an
     -- Add Spell ID confirm) leaves the rows this open dressed alone.
     local dressGen = PoolGen(dimmer)
@@ -131,8 +135,9 @@ function EllesmereUI.ShowTrackedAurasPopup(opts)
     end
 
     -- Escape closes (consume Escape only; other keys propagate so chat/UI shortcuts keep working behind the dimmer).
-    panel:EnableKeyboard(true)
+    EllesmereUI.PopupTakeKeys(panel, dimmer)
     panel:SetScript("OnKeyDown", function(self, key)
+        if InCombatLockdown() then return end
         self:SetPropagateKeyboardInput(key ~= "ESCAPE")
         if key == "ESCAPE" then ClosePopup() end
     end)
@@ -161,10 +166,11 @@ function EllesmereUI.ShowTrackedAurasPopup(opts)
         box:SetSize(16, 16); box:SetPoint("LEFT", tog, "LEFT", 0, 0)
         local bbg = box:CreateTexture(nil, "BACKGROUND")
         bbg:SetAllPoints(); bbg:SetColorTexture(0.114, 0.106, 0.099, 1)
-        local bbrd = EllesmereUI.MakeBorder(box, 0.4, 0.4, 0.4, 0.6, PP)
+        local bbrd = EllesmereUI.MakeRoundedBorder(box, 0.4, 0.4, 0.4, 0.6, bbg)
         local chk = box:CreateTexture(nil, "ARTWORK")
         PP.SetInside(chk, box, 2, 2)
         chk:SetColorTexture(EG.r, EG.g, EG.b, 1)
+        EllesmereUI.RoundBody(box, chk, 2)
         local tl = tog:CreateFontString(nil, "OVERLAY")
         tl:SetFont(fontPath, 13, "")
         tl:SetPoint("LEFT", box, "RIGHT", 8, 0)
@@ -201,7 +207,7 @@ function EllesmereUI.ShowTrackedAurasPopup(opts)
         applyBtn:SetPoint("RIGHT", panel, "TOPRIGHT", -24, -80 - hdrY)
         local apBg = applyBtn:CreateTexture(nil, "BACKGROUND")
         apBg:SetAllPoints(); apBg:SetColorTexture(0.077, 0.068, 0.058, 0.92)
-        local apBrd = EllesmereUI.MakeBorder(applyBtn, EG.r, EG.g, EG.b, 0.35, PP)
+        local apBrd = EllesmereUI.MakeRoundedBorder(applyBtn, EG.r, EG.g, EG.b, 0.35, apBg)
         local apLbl = applyBtn:CreateFontString(nil, "OVERLAY")
         apLbl:SetFont(fontPath, 12, "")
         apLbl:SetPoint("CENTER")
@@ -221,7 +227,7 @@ function EllesmereUI.ShowTrackedAurasPopup(opts)
         ddBtn:SetPoint("RIGHT", applyBtn, "LEFT", -8, 0)
         local ddBg = ddBtn:CreateTexture(nil, "BACKGROUND")
         ddBg:SetAllPoints(); ddBg:SetColorTexture(0.114, 0.106, 0.099, 1)
-        EllesmereUI.MakeBorder(ddBtn, 0.4, 0.4, 0.4, 0.6, PP)
+        EllesmereUI.MakeRoundedBorder(ddBtn, 0.4, 0.4, 0.4, 0.6, ddBg)
         local ddLbl = ddBtn:CreateFontString(nil, "OVERLAY")
         ddLbl:SetFont(fontPath, 12, "")
         ddLbl:SetPoint("LEFT", ddBtn, "LEFT", 8, 0)
@@ -239,7 +245,7 @@ function EllesmereUI.ShowTrackedAurasPopup(opts)
         menu:SetSize(110, #cf.choices * 22 + 8)
         local mBg = menu:CreateTexture(nil, "BACKGROUND")
         mBg:SetAllPoints(); mBg:SetColorTexture(0.077, 0.068, 0.058, 0.98)
-        EllesmereUI.MakeBorder(menu, 1, 1, 1, 0.15, PP)
+        EllesmereUI.MakeRoundedBorder(menu, 1, 1, 1, 0.15, mBg, nil, true)
         menu:Hide()
         for i = 1, #cf.choices do
             local choice = cf.choices[i]
@@ -332,7 +338,7 @@ function EllesmereUI.ShowTrackedAurasPopup(opts)
         addBtn:SetPoint("TOPRIGHT", panel, "TOPRIGHT", x + COL_W - 520, secY - 8)
         local abg = addBtn:CreateTexture(nil, "BACKGROUND")
         abg:SetAllPoints(); abg:SetColorTexture(0.077, 0.068, 0.058, 0.92)
-        local abrd = EllesmereUI.MakeBorder(addBtn, EG.r, EG.g, EG.b, 0.35, PP)
+        local abrd = EllesmereUI.MakeRoundedBorder(addBtn, EG.r, EG.g, EG.b, 0.35, abg)
         local al = addBtn:CreateFontString(nil, "OVERLAY")
         al:SetFont(fontPath, 12, "")
         al:SetPoint("CENTER")
@@ -388,13 +394,15 @@ function EllesmereUI.ShowTrackedAurasPopup(opts)
                     row.box:SetPoint("LEFT", row, "LEFT", 2, 0)
                     local bxbg = row.box:CreateTexture(nil, "BACKGROUND")
                     bxbg:SetAllPoints(); bxbg:SetColorTexture(0.114, 0.106, 0.099, 1)
-                    row.boxBrd = EllesmereUI.MakeBorder(row.box, 0.4, 0.4, 0.4, 0.6, PP)
+                    row.boxBrd = EllesmereUI.MakeRoundedBorder(row.box, 0.4, 0.4, 0.4, 0.6, bxbg)
                     row.chk = row.box:CreateTexture(nil, "ARTWORK")
                     PP.SetInside(row.chk, row.box, 2, 2)
                     row.chk:SetColorTexture(EG.r, EG.g, EG.b, 1)
+                    EllesmereUI.RoundBody(row.box, row.chk, 2)
                     row.icon = row:CreateTexture(nil, "ARTWORK")
                     row.icon:SetSize(20, 20)
                     row.icon:SetPoint("LEFT", row.box, "RIGHT", 6, 0)
+                    EllesmereUI.SkipListClip(row.icon)
                     row.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
                     row.name = row:CreateFontString(nil, "OVERLAY")
                     row.name:SetFont(fontPath, 13, "")
@@ -523,12 +531,12 @@ function EllesmereUI.ShowTrackedAurasPopup(opts)
         return RefreshList
     end
 
-    local refreshInc = MakeSpellColumn(24, "INCLUDED DEBUFFS",
+    local refreshInc = MakeSpellColumn(24, opts.includeTitle or "INCLUDED DEBUFFS",
         EllesmereUI.L(opts.includePrompt or "Enter the spell ID to always show."),
         opts.includeGet,
         opts.excludeGet,
         opts.includeMine)
-    local refreshEx = MakeSpellColumn(268, "EXCLUDED DEBUFFS",
+    local refreshEx = MakeSpellColumn(268, opts.excludeTitle or "EXCLUDED DEBUFFS",
         EllesmereUI.L(opts.excludePrompt or "Enter the spell ID to exclude."),
         opts.excludeGet,
         opts.includeGet)
@@ -542,7 +550,7 @@ function EllesmereUI.ShowTrackedAurasPopup(opts)
     doneBtn:SetPoint("BOTTOM", panel, "BOTTOM", 0, 14)
     local dbg2 = doneBtn:CreateTexture(nil, "BACKGROUND")
     dbg2:SetAllPoints(); dbg2:SetColorTexture(0.077, 0.068, 0.058, 0.92)
-    local dbrd = EllesmereUI.MakeBorder(doneBtn, EG.r, EG.g, EG.b, 0.9, PP)
+    local dbrd = EllesmereUI.MakeRoundedBorder(doneBtn, EG.r, EG.g, EG.b, 0.9, dbg2)
     local dl2 = doneBtn:CreateFontString(nil, "OVERLAY")
     dl2:SetFont(fontPath, 14, "")
     dl2:SetPoint("CENTER")
@@ -562,17 +570,17 @@ function EllesmereUI.ShowTrackedAurasPopup(opts)
     -- controller's Back (registered while hidden, so it counts from this show);
     -- the full-screen dimmer and the panel are no stops, Cancel clicks the X, the
     -- cursor starts on Done.
-    if EllesmereUI.PadInUse() then
-        dimmer:Hide()
+    local pad = EllesmereUI.PadInUse()
+    if pad then
         -- Every open asks: the call returns at once while the kept dimmer is
         -- still registered (a named dimmer stays so through the pool's resets).
         EllesmereUI.RegisterEscapeClose(dimmer, TRACKED_AURAS_ESC)
         EllesmereUI.PadHint(dimmer, "nodepass")
         EllesmereUI.PadHint(panel, "nodepass")
         if EllesmereUI.PadCP() then panel.CloseButton = closeBtn end
-        dimmer:Show()
-        if EllesmereUI.PadCursorShown() then EllesmereUI.PadFocus(doneBtn) end
     end
+    dimmer:Show()
+    if pad and EllesmereUI.PadCursorShown() then EllesmereUI.PadFocus(doneBtn) end
 
     RefreshBoth()
 end
@@ -601,8 +609,9 @@ function EllesmereUI.ShowSpellBlacklistPopup(opts)
     -- take the popup as a window and its Cancel press can click the dimmer shut.
     -- One kept dimmer per kind (a kept frame never changes its type).
     local padCP = EllesmereUI.PadCP()
+    -- Kept hidden: shown below once dressed (see ShowTrackedAurasPopup).
     local dimmer = PoolKept(POPUPS, padCP and "spellBlacklistPad" or "spellBlacklist",
-        padCP and "Button" or "Frame", UIParent, nil, padCP and "EUISpellBlacklistDimmer" or nil)
+        padCP and "Button" or "Frame", UIParent, nil, padCP and "EUISpellBlacklistDimmer" or nil, true)
     -- This open's dress (see ShowTrackedAurasPopup).
     local dressGen = PoolGen(dimmer)
     dimmer:SetFrameStrata("FULLSCREEN_DIALOG")
@@ -624,14 +633,35 @@ function EllesmereUI.ShowSpellBlacklistPopup(opts)
     popup:EnableMouse(true)
     popup:SetFrameLevel(dimmer:GetFrameLevel() + 2)
     if EllesmereUI.GetPopupScale then popup:SetScale(EllesmereUI.GetPopupScale()) end
-    EllesmereUI.SolidTex(popup, "BACKGROUND", 13 / 255, 17 / 255, 25 / 255, 0.98):SetAllPoints(popup)
-    EllesmereUI.MakeBorder(popup, 1, 1, 1, 0.22)
+    local popBg = EllesmereUI.SolidTex(popup, "BACKGROUND", 13 / 255, 17 / 255, 25 / 255, 0.98)
+    popBg:SetAllPoints(popup)
+    EllesmereUI.MakeRoundedBorder(popup, 1, 1, 1, 0.22, popBg)
 
     local title = popup:CreateFontString(nil, "OVERLAY")
     title:SetFont(fontPath, 14, "")
     title:SetPoint("TOP", popup, "TOP", 0, -12)
     title:SetTextColor(1, 1, 1, 0.95)
     title:SetText(EllesmereUI.L(opts.title or "Blacklist"))
+
+    -- Escape closes (consumes Escape only, other keys propagate).
+    EllesmereUI.PopupTakeKeys(popup, dimmer)
+    popup:SetScript("OnKeyDown", function(self, key)
+        if InCombatLockdown() then return end
+        self:SetPropagateKeyboardInput(key ~= "ESCAPE")
+        if key == "ESCAPE" then CloseBlacklist() end
+    end)
+
+    -- X close (standard popup chrome: borderless eui-close, top right)
+    local closeBtn = CreateFrame("Button", nil, popup)
+    closeBtn:SetSize(16, 16)
+    closeBtn:SetPoint("TOPRIGHT", popup, "TOPRIGHT", -8, -8)
+    local closeTex = closeBtn:CreateTexture(nil, "OVERLAY")
+    closeTex:SetAllPoints()
+    closeTex:SetTexture("Interface\\AddOns\\EllesmereUI\\media\\icons\\eui-close.png")
+    closeBtn:SetAlpha(0.5)
+    closeBtn:SetScript("OnEnter", function(self) self:SetAlpha(0.9) end)
+    closeBtn:SetScript("OnLeave", function(self) self:SetAlpha(0.5) end)
+    closeBtn:SetScript("OnClick", CloseBlacklist)
 
     local hint = popup:CreateFontString(nil, "OVERLAY")
     hint:SetFont(fontPath, 11, "")
@@ -654,8 +684,9 @@ function EllesmereUI.ShowSpellBlacklistPopup(opts)
     -- Every open starts empty: the dress sets the text itself rather than rely on
     -- the kept box's reset (set before OnTextChanged, so nothing fires).
     addBox:SetText("")
-    EllesmereUI.SolidTex(addBox, "BACKGROUND", 0, 0, 0, 0.4):SetAllPoints(addBox)
-    EllesmereUI.MakeBorder(addBox, 1, 1, 1, 0.15)
+    local addBg = EllesmereUI.SolidTex(addBox, "BACKGROUND", 0, 0, 0, 0.4)
+    addBg:SetAllPoints(addBox)
+    EllesmereUI.MakeRoundedBorder(addBox, 1, 1, 1, 0.15, addBg)
     local ph = addBox:CreateFontString(nil, "OVERLAY")
     ph:SetFont(fontPath, 11, "")
     ph:SetPoint("LEFT", addBox, "LEFT", 6, 0)
@@ -672,6 +703,7 @@ function EllesmereUI.ShowSpellBlacklistPopup(opts)
     local addBg = addBtn:CreateTexture(nil, "BACKGROUND")
     addBg:SetAllPoints()
     addBg:SetColorTexture(eg.r, eg.g, eg.b, 0.8)
+    EllesmereUI.RoundBody(addBtn, addBg)
     local addLbl = addBtn:CreateFontString(nil, "OVERLAY")
     addLbl:SetFont(fontPath, 11, "")
     addLbl:SetPoint("CENTER")
@@ -718,6 +750,7 @@ function EllesmereUI.ShowSpellBlacklistPopup(opts)
                 row.icon = row:CreateTexture(nil, "ARTWORK")
                 row.icon:SetSize(18, 18)
                 row.icon:SetPoint("LEFT", row, "LEFT", 2, 0)
+                EllesmereUI.SkipListClip(row.icon)
                 row.icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
                 row.rm = CreateFrame("Button", nil, row)
                 row.rm:SetSize(18, 18)
@@ -776,21 +809,20 @@ function EllesmereUI.ShowSpellBlacklistPopup(opts)
 
     -- Controller in use: the popup joins the controller cursor and answers the
     -- controller's Back (registered while hidden, so it counts from this show);
-    -- the dimmer and the panel are no stops, Cancel clicks the dimmer (the popup
-    -- has no close button), and the cursor starts inside the popup.
+    -- the dimmer and the panel are no stops, Cancel clicks the X, and the
+    -- cursor starts inside the popup.
     if padCP or EllesmereUI.PadNative() then
-        dimmer:Hide()
         if padCP then
             dimmer:SetScript("OnClick", CloseBlacklist)
             EllesmereUI.PadHint(dimmer, "nodepass")
             EllesmereUI.PadHint(popup, "nodepass")
-            popup.CloseButton = dimmer
+            popup.CloseButton = closeBtn
         end
         -- Every open asks: a named dimmer stays registered through the pool's
         -- resets (the call returns at once), an unnamed one is registered anew.
         EllesmereUI.RegisterEscapeClose(dimmer, BLACKLIST_ESC)
-        dimmer:Show()
     end
+    dimmer:Show()
 
     RebuildList()
     if padCP and EllesmereUI.PadCursorShown() then EllesmereUI.PadFocus(popup) end

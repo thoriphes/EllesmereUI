@@ -1,24 +1,37 @@
 if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_ClientGate.lua)
 -------------------------------------------------------------------------------
 --  Nameplates_Options\DisplayBars_Options.lua
---  Nameplates options: the Health and Cast Bar, Cast Colors and Effects,
---  Target/Focus/Hover Effects, Class Resource and General Text sections of the
---  Display page. Called by BuildDisplayPage after DisplayLayout_Options.lua;
---  returns y and the rows its click navigation maps to. Shared helpers come
---  from ns._NPO_OptEnv, the per-build helpers from ctx.
+--  Nameplates options: the Health and Cast Bar, Cast Colors and Effects, Class
+--  Resource and General Text sections of the Display page. Called by
+--  BuildDisplayPage after DisplayLayout_Options.lua; returns y and the rows
+--  its click navigation maps to. Shared helpers come from ns._NPO_OptEnv, the
+--  per-build helpers from ctx.
 -------------------------------------------------------------------------------
 local ns = EllesmereUI._ModuleNS["EllesmereUINameplates"]
 if not ns then return end  -- module disabled: no options page
 
+-- The options page frame pool (EllesmereUI_FramePool.lua): frames made under a
+-- pooled page part are handed back to the page's next build.
+local CreateFrame = EllesmereUI._Pool.CreateFrame
+
+-- The cast bar border's picks into the profile table db (the page's rows and
+-- the Appearance Bars look write through these; the caller repaints):
+-- Cast Bar Border (0 to 4 pixels) and its color.
+function ns.NPO_PickCastBorderSize(db, v)
+    db.castBorderSize = v
+end
+function ns.NPO_PickCastBorderColor(db, r, g, b)
+    db.castBorderColor = { r = r, g = g, b = b }
+end
+
 local function BuildDisplayBars(parent, y, ctx)
     local env = ns._NPO_OptEnv
     local BAR_W, DB, DBColor, DBVal = env.BAR_W, env.DB, env.DBColor, env.DBVal
-    local defaults, displayCastIcons, hbtOrder, hbtValues = env.defaults, env.displayCastIcons, env.hbtOrder, env.hbtValues
-    local LazyColorPreviewBar, npImpCastGlowDesc, optState, pairs = env.LazyColorPreviewBar, env.npImpCastGlowDesc, env.optState, env.pairs
-    local plates, PP, RefreshAllPlates, SECTION_CASTBAR = env.plates, env.PP, env.RefreshAllPlates, env.SECTION_CASTBAR
-    local SetFSFont, UpdatePreview = env.SetFSFont, env.UpdatePreview
+    local defaults, displayCastIcons, npImpCastGlowDesc, optState = env.defaults, env.displayCastIcons, env.npImpCastGlowDesc, env.optState
+    local pairs, plates, PP, RefreshAllPlates = env.pairs, env.plates, env.PP, env.RefreshAllPlates
+    local SECTION_CASTBAR, UpdatePreview, npCastTargetGlowDesc = env.SECTION_CASTBAR, env.UpdatePreview, env.npCastTargetGlowDesc
     local asFallback, atFallback, AuraDurationVal, CogPopupOpen = ctx.asFallback, ctx.atFallback, ctx.AuraDurationVal, ctx.CogPopupOpen
-    local LiveApplyStackPos, LiveApplyTimerPos, RefreshAllTextures, ShowCogPopup = ctx.LiveApplyStackPos, ctx.LiveApplyTimerPos, ctx.RefreshAllTextures, ctx.ShowCogPopup
+    local LiveApplyAuraText, ShowCogPopup = ctx.LiveApplyAuraText, ctx.ShowCogPopup
     local timerPosOrder, timerPosValues = ctx.timerPosOrder, ctx.timerPosValues
     local W = ctx.W
     local _, h
@@ -96,6 +109,8 @@ local function BuildDisplayBars(parent, y, ctx)
                 ns.LayoutCastIcon(plate, v)
                 plate.castSpark:SetHeight(v)
             end
+            -- The click area reaches the cast bar's bottom edge.
+            if ns.ApplyNamePlateClickArea then ns.ApplyNamePlateClickArea() end
             UpdatePreview()
           end },
         { type="toggle", text="Spell Icon",
@@ -113,11 +128,10 @@ local function BuildDisplayBars(parent, y, ctx)
     local showCastIconRow = castBarHeightRow
 
     -- Inline cog on Spell Icon (right region) for Scale
-    if not EllesmereUI._prebuilding then
+    do
         local rightRgn = castBarHeightRow._rightRegion
         EllesmereUI.BuildInlineCog(rightRgn, {
             anchorTo = rightRgn._control,
-            icon = EllesmereUI.RESIZE_ICON,
             disabled = castIconOff,
             disabledTooltip = "Spell Icon",
             title = "Spell Icon Settings",
@@ -134,6 +148,8 @@ local function BuildDisplayBars(parent, y, ctx)
                     if not (DB() and DB().castIconFullSize) then
                         for _, plate in pairs(plates) do
                             plate.castIconFrame:SetScale(v)
+                            -- a cast glow art showing on the plate goes around the resized icon
+                            ns.NP_PlaceCastGlowArt(plate)
                         end
                     end
                     UpdatePreview()
@@ -153,7 +169,7 @@ local function BuildDisplayBars(parent, y, ctx)
                     UpdatePreview()
                   end },
                 { type="toggle", label="Make Icon Part of the Bar",
-                  tooltip="This makes it so the width of the cast bar includes the icon, rather than placing it to the left of the cast bars width.",
+                  tooltip="Counts the icon in the cast bar's width.",
                   disabled=function() return EllesmereUI.BlizzStyle.Active("nameplates") == "classic" end,
                   disabledTooltip=function() return EllesmereUI.BlizzStyle.Label("nameplates") end,
                   requireState="disabled",
@@ -168,7 +184,6 @@ local function BuildDisplayBars(parent, y, ctx)
                     UpdatePreview()
                   end },
                 { type="toggle", label="Icon on Right",
-                  tooltip="Place the cast bar spell icon on the right side of the bars instead of the left.",
                   disabled=function() return EllesmereUI.BlizzStyle.Active("nameplates") == "classic" end,
                   disabledTooltip=function() return EllesmereUI.BlizzStyle.Label("nameplates") end,
                   requireState="disabled",
@@ -183,7 +198,6 @@ local function BuildDisplayBars(parent, y, ctx)
                     UpdatePreview()
                   end },
                 { type="toggle", label="Full Sized (Health + Cast Bar)",
-                  tooltip="Make the spell icon a large square the combined height of the health bar plus the cast bar, flush with the top of the health bar and the bottom of the cast bar.",
                   disabled=function() return EllesmereUI.BlizzStyle.Active("nameplates") == "classic" end,
                   disabledTooltip=function() return EllesmereUI.BlizzStyle.Label("nameplates") end,
                   requireState="disabled",
@@ -198,7 +212,6 @@ local function BuildDisplayBars(parent, y, ctx)
                     UpdatePreview()
                   end },
                 { type="toggle", label="Hide Border",
-                  tooltip="Hide the 1-pixel border around the cast bar spell icon.",
                   disabled=function() return EllesmereUI.BlizzStyle.Get("nameplates") end,
                   get=function()
                     local db = DB()
@@ -211,7 +224,7 @@ local function BuildDisplayBars(parent, y, ctx)
                     UpdatePreview()
                   end },
                 { type="toggle", label="Use Target Border Color",
-                  tooltip="Colors your target's custom spell icon border, or a full-size wrapped 1-pixel one, with the target border color.",
+                  tooltip="Affects custom and full-size wrapped icon borders.",
                   get=function()
                     local db = DB()
                     if db and db.castIconTargetBorder ~= nil then return db.castIconTargetBorder end
@@ -246,10 +259,9 @@ local function BuildDisplayBars(parent, y, ctx)
             UpdatePreview()
           end }),
         EllesmereUI.BlizzStyle.Gate("nameplates", { type="slider", text="Cast Bar Border", min=0, max=4, step=1,
-          tooltip="Pixel-perfect border around the cast bar. Set to 0 for no border.",
           getValue=function() return DBVal("castBorderSize") or defaults.castBorderSize end,
           setValue=function(v)
-            DB().castBorderSize = v
+            ns.NPO_PickCastBorderSize(DB(), v)
             ns.RefreshCastBorder()
             UpdatePreview()
           end }));  y = y - h
@@ -267,7 +279,7 @@ local function BuildDisplayBars(parent, y, ctx)
             end
             UpdatePreview()
         end
-        local castBgSwatch, castBgUpdateSwatch = EllesmereUI.BuildColorSwatch(leftRgn, leftRgn:GetFrameLevel() + 5, castBgColorGet, castBgColorSet, nil, 20)
+        local castBgSwatch, castBgUpdateSwatch = EllesmereUI.BuildColorSwatch(leftRgn, leftRgn:GetFrameLevel() + 5, castBgColorGet, castBgColorSet, nil, EllesmereUI.INLINE_SWATCH_SIZE)
         PP.Point(castBgSwatch, "RIGHT", leftRgn._control, "LEFT", -12, 0)
         leftRgn._lastInline = castBgSwatch
         EllesmereUI.RegisterWidgetRefresh(function() castBgUpdateSwatch() end)
@@ -281,11 +293,11 @@ local function BuildDisplayBars(parent, y, ctx)
             return c.r, c.g, c.b
         end
         local castBorderColorSet = function(r, g, b)
-            DB().castBorderColor = { r = r, g = g, b = b }
+            ns.NPO_PickCastBorderColor(DB(), r, g, b)
             ns.RefreshCastBorderColor()
             UpdatePreview()
         end
-        local cbSwatch, cbUpdateSwatch = EllesmereUI.BuildColorSwatch(rightRgn, rightRgn:GetFrameLevel() + 5, castBorderColorGet, castBorderColorSet, nil, 20)
+        local cbSwatch, cbUpdateSwatch = EllesmereUI.BuildColorSwatch(rightRgn, rightRgn:GetFrameLevel() + 5, castBorderColorGet, castBorderColorSet, nil, EllesmereUI.INLINE_SWATCH_SIZE)
         PP.Point(cbSwatch, "RIGHT", rightRgn._control, "LEFT", -12, 0)
         rightRgn._lastInline = cbSwatch
         EllesmereUI.RegisterWidgetRefresh(function() cbUpdateSwatch() end)
@@ -317,18 +329,28 @@ local function BuildDisplayBars(parent, y, ctx)
             EllesmereUI:RefreshPage()
           end },
         { type="slider", text="Cast Bar Y Offset", min=-25, max=75, step=1,
-          tooltip="Nudge the cast bar up or down from its default spot under the health bar.",
           getValue=function() return DBVal("castBarOffsetY") or defaults.castBarOffsetY end,
           setValue=function(v)
             DB().castBarOffsetY = v
-            local barW = ns.GetHealthBarWidth()
-            local castH = ns.GetCastBarHeight()
-            for _, plate in pairs(plates) do
-                ns.LayoutCastBar(plate, barW, castH)
-            end
+            ns.NP_RelayoutCastBars()
+            if ns.ApplyNamePlateClickArea then ns.ApplyNamePlateClickArea() end
             UpdatePreview()
           end });  y = y - h
-    if not EllesmereUI._prebuilding then
+
+    -- Smooth Health Bars (off until ticked): a value change of the unit a plate
+    -- shows eases its health bar; a new unit and a plate's first paint land at once.
+    -- The section's last row, so its blank half is the odd last slot (the block
+    -- below only dresses the Cast Timer row above).
+    _, h = W:DualRow(parent, y,
+        { type="toggle", text="Smooth Health Bars",
+          getValue=function() return DBVal("smoothHealthBars") == true end,
+          setValue=function(v)
+            DB().smoothHealthBars = v
+            ns.NP_ApplyHealthEase()
+          end },
+        EllesmereUI.BlankRowCfg());  y = y - h
+
+    do
         local leftRgn = castTimerRow._leftRegion
         local ctColorGet = function()
             local c = (DB() and DB().castTimerColor) or defaults.castTimerColor
@@ -341,15 +363,9 @@ local function BuildDisplayBars(parent, y, ctx)
             end
             UpdatePreview()
         end
-        local ctSwatch, ctUpdateSwatch = EllesmereUI.BuildColorSwatch(leftRgn, leftRgn:GetFrameLevel() + 5, ctColorGet, ctColorSet, nil, 20)
-        PP.Point(ctSwatch, "RIGHT", leftRgn._control, "LEFT", -12, 0)
-        leftRgn._lastInline = ctSwatch
-        EllesmereUI.RegisterWidgetRefresh(function() ctUpdateSwatch() end)
 
         -- Inline cog for Cast Timer Size / X / Y
         EllesmereUI.BuildInlineCog(leftRgn, {
-            anchorTo = ctSwatch, gap = 6,
-            icon = EllesmereUI.RESIZE_ICON,
             isOpen = CogPopupOpen,
             show = function(self)
                 ShowCogPopup(self, {
@@ -364,6 +380,33 @@ local function BuildDisplayBars(parent, y, ctx)
                     sizeFirst = true,
                 })
             end,
+        })
+        if not EllesmereUI._prebuilding then
+            local ctSwatch, ctUpdateSwatch = EllesmereUI.BuildColorSwatch(leftRgn, leftRgn:GetFrameLevel() + 5, ctColorGet, ctColorSet, nil, EllesmereUI.INLINE_SWATCH_SIZE)
+            PP.Point(ctSwatch, "RIGHT", leftRgn._lastInline or leftRgn._control, "LEFT", -8, 0)
+            leftRgn._lastInline = ctSwatch
+            EllesmereUI.RegisterWidgetRefresh(function() ctUpdateSwatch() end)
+        end
+
+        -- Inline cog on Cast Bar Y Offset (right region) for X Offset. The offset stands
+        -- down only while the wrap can draw: with no border to wrap (a stock style, Border
+        -- None), a saved Wrap Around Castbar holds nothing back and the cog stays live.
+        local rightRgn = castTimerRow._rightRegion
+        EllesmereUI.BuildInlineCog(rightRgn, {
+            anchorTo = rightRgn._control,
+            disabled = function() return ns.NP_WrapCanDraw() end,
+            disabledTooltip = "Wrap Around Castbar",
+            requireState = "disabled",
+            title = EllesmereUI.L("Cast Bar Position"),
+            rows = {
+                { type="slider", label="X Offset", min=-50, max=50, step=1,
+                  get=function() return DBVal("castBarOffsetX") or defaults.castBarOffsetX end,
+                  set=function(v)
+                    DB().castBarOffsetX = v
+                    ns.NP_RelayoutCastBars()
+                    UpdatePreview()
+                  end },
+            },
         })
     end
 
@@ -392,7 +435,14 @@ local function BuildDisplayBars(parent, y, ctx)
               setValue = function(r, g, b)
                 DB().interruptReady = { r = r, g = g, b = b }
                 RefreshAllPlates()
-              end },
+              end,
+              disabled = function()
+                local db = DB()
+                local on = db and db.interruptReadyColorEnabled
+                if on == nil then on = defaults.interruptReadyColorEnabled end
+                return not on
+              end,
+              disabledTooltip = "Interrupt on CD Color" },
             ns.NP_BlizzOnlyGate({ tooltip = "Uninterruptible Cast",
               getValue = function() return DBColor("castBarUninterruptible") end,
               setValue = function(r, g, b)
@@ -415,7 +465,7 @@ local function BuildDisplayBars(parent, y, ctx)
           } },
         { type="dropdown", text="Kick Ready Mid-Cast Hint",
           values=kickHintValues, order=kickHintOrder,
-          tooltip="Shows where your interrupt will be ready during an enemy cast. \"Tick\" marks the exact spot on the cast bar; \"Tick + Bar\" also colours the window during which your interrupt will be available.",
+          tooltip="Shows where on the cast bar your interrupt becomes ready.",
           getValue=function()
             -- View over two underlying toggles (kickTickEnabled + interruptMidCastEnabled) so nothing migrates: tick off -> None, tick on -> Tick, tick+bar on -> Tick + Bar. Tick defaults true, so a fresh user reads "Tick".
             local db = DB()
@@ -440,11 +490,11 @@ local function BuildDisplayBars(parent, y, ctx)
                 db.interruptMidCastEnabled = false
             end
             ns.RefreshAllSettings()
-            -- Rebuild so the inline mid-cast colour swatch greys/ungreys.
+            -- Rebuild so the inline mid-cast color swatch greys/ungreys.
             C_Timer.After(0, function() EllesmereUI:RefreshPage() end)
           end });  y = y - h
 
-    -- Inline mid-cast colour swatch on the Hint dropdown; greys out unless "Tick + Bar" is selected, since the colour only applies to the bar.
+    -- Inline mid-cast color swatch on the Hint dropdown; greys out unless "Tick + Bar" is selected, since the color only applies to the bar.
     if not EllesmereUI._prebuilding then
         local rightRgn = castColorRow._rightRegion
         local ctrl = rightRgn and rightRgn._control
@@ -464,7 +514,7 @@ local function BuildDisplayBars(parent, y, ctx)
                 function(r, g, b)
                     DB().interruptMidCastColor = { r = r, g = g, b = b }
                     ns.RefreshAllSettings()
-                end, nil, 20)
+                end, nil, EllesmereUI.INLINE_SWATCH_SIZE)
             PP.Point(swatch, "RIGHT", ctrl, "LEFT", -12, 0)
             rightRgn._lastInline = swatch
             swatch:SetScript("OnEnter", function(s) EllesmereUI.ShowWidgetTooltip(s, "Interrupt Ready Mid-Cast") end)
@@ -481,14 +531,13 @@ local function BuildDisplayBars(parent, y, ctx)
     end
 
     -- Inline cog beside the Cast Color swatches: Show Shield Icon
-    if not EllesmereUI._prebuilding then
+    do
         local rgn = castColorRow._leftRegion
         EllesmereUI.BuildInlineCog(rgn, {
             tip = "Cast Color Settings",
             title = "Cast Color",
             rows = {
                 { type = "toggle", label = "Show Shield Icon",
-                  tooltip = "Show a shield icon on the cast bar when an enemy's cast cannot be interrupted.",
                   get = function()
                     local db = DB()
                     if db and db.castBarShieldEnabled ~= nil then return db.castBarShieldEnabled end
@@ -499,7 +548,6 @@ local function BuildDisplayBars(parent, y, ctx)
                     RefreshAllPlates()
                   end },
                 { type = "toggle", label = "Show Spark",
-                  tooltip = "Show the bright spark at the leading edge of the cast bar fill.",
                   get = function()
                     local db = DB()
                     if db and db.castBarSparkEnabled ~= nil then return db.castBarSparkEnabled end
@@ -512,8 +560,19 @@ local function BuildDisplayBars(parent, y, ctx)
                     end
                     UpdatePreview()
                   end },
+                { type = "toggle", label = "Interrupt on CD Color",
+                  get = function()
+                    local db = DB()
+                    if db and db.interruptReadyColorEnabled ~= nil then return db.interruptReadyColorEnabled end
+                    return defaults.interruptReadyColorEnabled
+                  end,
+                  set = function(v)
+                    DB().interruptReadyColorEnabled = v
+                    RefreshAllPlates()
+                    EllesmereUI:RefreshPage()
+                  end },
                 { type = "toggle", label = "Important Cast Color",
-                  tooltip = "Tint the cast bar with the Important colour when the enemy casts a spell the game flags as important. Overrides the Interruptible Cast colour; your interrupt being on cooldown still takes priority.",
+                  tooltip = "Colors casts the game flags as important.",
                   get = function()
                     local db = DB()
                     if db and db.importantCastColorEnabled ~= nil then return db.importantCastColorEnabled end
@@ -524,46 +583,66 @@ local function BuildDisplayBars(parent, y, ctx)
                     RefreshAllPlates()
                     EllesmereUI:RefreshPage()
                   end },
+                { type = "toggle", label = "Interruptible While Kick Ready",
+                  tooltip = "While your interrupt is ready, important casts keep the Interruptible color.",
+                  get = function()
+                    local db = DB()
+                    if db and db.importantCastKickReadyAsInterruptible ~= nil then return db.importantCastKickReadyAsInterruptible end
+                    return defaults.importantCastKickReadyAsInterruptible
+                  end,
+                  set = function(v)
+                    DB().importantCastKickReadyAsInterruptible = v
+                    RefreshAllPlates()
+                  end,
+                  disabled = function()
+                    local db = DB()
+                    local on = db and db.importantCastColorEnabled
+                    if on == nil then on = defaults.importantCastColorEnabled end
+                    return not on
+                  end,
+                  disabledTooltip = "Important Cast Color" },
             },
         })
     end
 
-    -- Important Cast Glow: shared glow controls (cast bar = bar host) + preview
+    -- Important Cast Glow | Cast Targets You Glow: shared glow controls (cast bar = bar
+    -- host) + preview
     do
         local GO = EllesmereUI.GlowOptions
         local impDesc = npImpCastGlowDesc
 
         local impGlowRow
         impGlowRow, h = W:DualRow(parent, y,
-            GO.DropdownSpec(impDesc, "Important Cast Glow",
-                "Show a glow on the cast bar when the enemy is casting a spell Blizzard marks as important."),
-            { type="toggle", text="Casts In Front of Nameplates",
-              tooltip="Forces all casts to be shown in front of nameplates for visual clarity",
-              getValue=function() return DBVal("castOverlayEnabled") == true end,
-              setValue=function(v)
-                DB().castOverlayEnabled = v
-                ns.RefreshAllSettings()
-              end });  y = y - h
+            GO.DropdownSpec(impDesc, "Important Cast Glow"),
+            GO.DropdownSpec(npCastTargetGlowDesc, "Cast Targets You Glow"));  y = y - h
 
-        if not EllesmereUI._prebuilding then
-            local leftRgn = impGlowRow._leftRegion
-            GO.AttachInline(leftRgn, impDesc)
-            -- Icon-sized preview in the inline chain (the right half is a real
-            -- setting); -12: the widest FlipBook styles overhang ~8px per side.
-            local pv = GO.BuildPreview(leftRgn, impDesc, {
+        -- Icon-sized preview in each inline chain; -12: the widest FlipBook
+        -- styles overhang ~8px per side.
+        local function AttachGlow(rgn, desc)
+            GO.AttachInline(rgn, desc)
+            local pv = GO.BuildPreview(rgn, desc, {
                 bar = false, width = 26, height = 26,
                 icon = function() return displayCastIcons[optState._previewCastIconIdx or 1] end,
-                anchor = leftRgn._lastInline, x = -12,
+                anchor = rgn._lastInline, x = -12,
             })
             if pv then
-                pv:SetFrameLevel(leftRgn:GetFrameLevel() + 5)
-                leftRgn._lastInline = pv
+                pv:SetFrameLevel(rgn:GetFrameLevel() + 5)
+                rgn._lastInline = pv
             end
         end
+        AttachGlow(impGlowRow._leftRegion, impDesc)
+        AttachGlow(impGlowRow._rightRegion, npCastTargetGlowDesc)
     end
 
     -- Row 3: Focus Text Reminders (CDM only, left) | Show Interrupted Flash Effect (always present, a core cast bar setting): when CDM is loaded, Focus Text Reminders fills the left slot and flash takes the right; otherwise flash takes the left slot itself.
+    -- Casts In Front of Nameplates follows in the next free slot.
     do
+        local inFrontCfg = { type="toggle", text="Casts In Front of Nameplates",
+            getValue=function() return DBVal("castOverlayEnabled") == true end,
+            setValue=function(v)
+                DB().castOverlayEnabled = v
+                ns.RefreshAllSettings()
+            end }
         local function flashOff()
             local db = DB()
             local on = db and db.interruptedFlashEnabled
@@ -572,7 +651,6 @@ local function BuildDisplayBars(parent, y, ctx)
         end
         local flashCfg = {
             type = "toggle", text = "Show Interrupted Flash Effect",
-            tooltip = "Flash the enemy's cast bar and show \"Interrupted\" for a moment when their cast is interrupted. Use the swatch to change the flash colour.",
             getValue = function()
                 local db = DB()
                 if db and db.interruptedFlashEnabled ~= nil then return db.interruptedFlashEnabled end
@@ -581,7 +659,7 @@ local function BuildDisplayBars(parent, y, ctx)
             setValue = function(v)
                 DB().interruptedFlashEnabled = v
                 RefreshAllPlates()
-                -- Rebuild so the inline flash colour swatch greys/ungreys.
+                -- Rebuild so the inline flash color swatch greys/ungreys.
                 C_Timer.After(0, function() EllesmereUI:RefreshPage() end)
             end,
         }
@@ -601,7 +679,7 @@ local function BuildDisplayBars(parent, y, ctx)
             end
             row3, h = W:DualRow(parent, y,
                 { type="toggle", text="Focus Text Reminders",
-                  tooltip = "Display the word \"FOCUS\" below caster/miniboss mobs in M+ if you have not set your focus. This is the same setting as in the FocusKick bar options. Disabled for specs with no kick.",
+                  tooltip = "Shows \"FOCUS\" on casters and mini-bosses in M+ while no focus is set.",
                   getValue = function()
                       local fk = GetFocusKickBar()
                       return fk and fk.focusReminderEnabled == true
@@ -617,15 +695,16 @@ local function BuildDisplayBars(parent, y, ctx)
                 flashCfg
             );  y = y - h
             swatchRegion = row3._rightRegion
+            _, h = W:DualRow(parent, y, inFrontCfg, EllesmereUI.BlankRowCfg());  y = y - h
         else
             row3, h = W:DualRow(parent, y,
                 flashCfg,
-                { type = "label", text = "" }
+                inFrontCfg
             );  y = y - h
             swatchRegion = row3._leftRegion
         end
 
-        -- Inline flash colour swatch on the Show Interrupted Flash Effect toggle; greys out when disabled.
+        -- Inline flash color swatch on the Show Interrupted Flash Effect toggle; greys out when disabled.
         if not EllesmereUI._prebuilding then
             local rgn = swatchRegion
             local ctrl = rgn and rgn._control
@@ -639,926 +718,28 @@ local function BuildDisplayBars(parent, y, ctx)
                     function(r, g, b)
                         DB().interruptedFlashColor = { r = r, g = g, b = b }
                         RefreshAllPlates()
-                    end, nil, 20)
+                    end, nil, EllesmereUI.INLINE_SWATCH_SIZE)
                 PP.Point(swatch, "RIGHT", rgn._lastInline or ctrl, "LEFT", -12, 0)
                 rgn._lastInline = swatch
-                swatch:SetScript("OnEnter", function(s) EllesmereUI.ShowWidgetTooltip(s, "Interrupted Flash Colour") end)
+                swatch:SetScript("OnEnter", function(s) EllesmereUI.ShowWidgetTooltip(s, "Interrupted Flash Color") end)
                 swatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-                -- Blizzard Style uses the stock interrupted fill art, so the flash colour is inert there.
-                EllesmereUI.RegisterWidgetRefresh(function()
+                -- Blizzard Style uses the stock interrupted fill art, so the flash color is
+                -- inert there: the build and every refresh grey the swatch out alike.
+                local function ApplyFlashSwatchState()
                     local off = flashOff() or ns.NP_BlizzOnly()
                     swatch:SetAlpha(off and 0.15 or 1)
                     swatch:EnableMouse(not off)
+                end
+                EllesmereUI.RegisterWidgetRefresh(function()
+                    ApplyFlashSwatchState()
                     updateSwatch()
                 end)
-                swatch:SetAlpha(flashOff() and 0.15 or 1)
-                swatch:EnableMouse(not flashOff())
+                ApplyFlashSwatchState()
             end
         end
     end
 
     _, h = W:Spacer(parent, y, 20);  y = y - h
-
-    -----------------------------------------------------------------------
-    --  TARGET, FOCUS & HOVER EFFECTS
-    -----------------------------------------------------------------------
-    local tfxHeader
-    tfxHeader, h = W:SectionHeader(parent, "TARGET, FOCUS & HOVER EFFECTS", y);  y = y - h
-
-    local targetGlowRow
-    -- Build the arrow-style dropdown options from the shared style table.
-    local arrowVals = { none = "None" }
-    local arrowOrd = { "none" }
-    for _, k in ipairs(ns.TARGET_ARROW_ORDER) do
-        arrowVals[k] = ns.TARGET_ARROW_STYLES[k].label
-        arrowOrd[#arrowOrd + 1] = k
-    end
-    -- Preview the right-arrow texture on the right of each dropdown row.
-    arrowVals._menuOpts = {
-        itemHeight = 26,
-        icon = function(key)
-            local st = ns.TARGET_ARROW_STYLES[key]
-            if not st then return nil end  -- "none" has no preview
-            return ns.TARGET_ARROW_DIR .. st.l .. ".png"
-        end,
-        iconWidth = function(key)
-            local st = ns.TARGET_ARROW_STYLES[key]
-            if not st then return nil end
-            -- Match in-game aspect: drawn width is st.w at height 16, icon slot is itemHeight(32)-8=24 tall, so scale width by 24/16.
-            return math.floor(st.w * 24 / 16 + 0.5)
-        end,
-    }
-    targetGlowRow, h = W:DualRow(parent, y,
-        { type="dropdown", text="Target Effect",
-          values={ __placeholder = "..." }, order={ "__placeholder" },
-          getValue=function() return "__placeholder" end,
-          setValue=function() end },
-        { type="dropdown", text="Target Arrows",
-          values=arrowVals,
-          order=arrowOrd,
-          getValue=function()
-            if DBVal("showTargetArrows") ~= true then return "none" end
-            return DBVal("targetArrowStyle") or (DBVal("targetArrowDouble") and "double") or "simple"
-          end,
-          setValue=function(v)
-            if v == "none" then
-                DB().showTargetArrows = false
-            else
-                DB().showTargetArrows = true
-                DB().targetArrowStyle = v
-            end
-            for _, plate in pairs(plates) do
-                plate:ApplyTarget()
-            end
-            UpdatePreview()
-          end });  y = y - h
-
-    -- Target Effect: multi-select checkbox dropdown (EUI Glow/Border Color/Highlight), independent toggles; data model live-converts from the legacy targetGlowStyle string (see ns.GetTargetGlow* in the core file).
-    local refreshTargetBorderSwatch  -- fwd decl; assigned when the swatch builds
-    local refreshTargetGlowSwatch    -- fwd decl; assigned when the glow swatch builds
-    local refreshTargetHighlightCog  -- fwd decl; assigned when the cog builds
-    if not EllesmereUI._prebuilding then
-        local leftRgn = targetGlowRow._leftRegion
-        if leftRgn._control then leftRgn._control:Hide() end
-        local glowItems = {
-            { key = "ellesmereui", label = "EUI Glow" },
-            { key = "borderColor", label = "Border Color" },
-            { key = "highlight",   label = "Highlight" },
-            { key = "borderSize",  label = "Border Size",
-              tooltip = "Change Size in the Cogwheel" },
-        }
-        local cbDD, cbDDRefresh = EllesmereUI.BuildVisOptsCBDropdown(
-            leftRgn, 170, leftRgn:GetFrameLevel() + 2,
-            glowItems,
-            function(k)
-                if k == "ellesmereui" then return ns.GetTargetGlowEllesmereUI() end
-                if k == "borderColor" then return ns.GetTargetGlowBorderColor() end
-                if k == "highlight"   then return ns.GetTargetGlowHighlight() end
-                if k == "borderSize"  then return ns.GetTargetGlowBorderSize() end
-                return false
-            end,
-            function(k, v)
-                if k == "ellesmereui" then DB().targetGlowEllesmereUI = v
-                elseif k == "borderColor" then DB().targetGlowBorderColor = v
-                elseif k == "highlight" then DB().targetGlowHighlight = v
-                elseif k == "borderSize" then
-                    DB().targetGlowBorderSize = v
-                    -- First-enable snapshot: seed the cog slider with the user's CURRENT border size, so enabling changes nothing until they move it (one-time, never re-snapshots later).
-                    if v and DB().targetBorderSizeValue == nil then
-                        if ns.IsCustomBorderEnabled() then
-                            DB().targetBorderSizeValue = DBVal("customBorderSize") or defaults.customBorderSize
-                        else
-                            DB().targetBorderSizeValue = DBVal("borderSize") or defaults.borderSize
-                        end
-                    end
-                end
-                for _, plate in pairs(plates) do plate:ApplyTarget() end
-                for _, fp in pairs(ns.friendlyPlates) do fp:ApplyTarget() end
-                UpdatePreview()
-                if refreshTargetBorderSwatch then refreshTargetBorderSwatch() end
-                if refreshTargetGlowSwatch then refreshTargetGlowSwatch() end
-                if refreshTargetHighlightCog then refreshTargetHighlightCog() end
-            end)
-        PP.Point(cbDD, "RIGHT", leftRgn, "RIGHT", -20, 0)
-        leftRgn._control = cbDD
-        leftRgn._lastInline = nil
-        EllesmereUI.RegisterWidgetRefresh(cbDDRefresh)
-
-        -- Inline Border Color swatch: edits targetBorderColor (default white), tints the custom border; dimmed+non-interactive unless Border Color is checked.
-        local swatch, updateSwatch = EllesmereUI.BuildColorSwatch(leftRgn, leftRgn:GetFrameLevel() + 5,
-            function() local c = ns.GetTargetBorderColor(); return c.r, c.g, c.b end,
-            function(r, g, b)
-                DB().targetBorderColor = { r = r, g = g, b = b }
-                for _, plate in pairs(plates) do plate:ApplyTarget() end
-                for _, fp in pairs(ns.friendlyPlates) do fp:ApplyTarget() end
-                UpdatePreview()
-            end, nil, 20)
-        PP.Point(swatch, "RIGHT", leftRgn._control, "LEFT", -8, 0)
-        leftRgn._lastInline = swatch
-        -- Tooltip so the swatch's purpose is clear (shown while interactive, i.e. Border Color on).
-        swatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(swatch, "Border Color") end)
-        swatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-        refreshTargetBorderSwatch = function()
-            local off = not ns.GetTargetGlowBorderColor()
-            swatch:SetAlpha(off and 0.15 or 1)
-            swatch:EnableMouse(not off)
-            updateSwatch()
-        end
-        EllesmereUI.RegisterWidgetRefresh(refreshTargetBorderSwatch)
-        refreshTargetBorderSwatch()
-
-        -- Inline Glow Color swatch: edits targetGlowColor (default the signature blue), tints the EUI background glow; dimmed+non-interactive unless EUI Glow is checked.
-        local glowSwatch, updateGlowSwatch = EllesmereUI.BuildColorSwatch(leftRgn, leftRgn:GetFrameLevel() + 5,
-            function() local c = ns.GetTargetGlowColor(); return c.r, c.g, c.b end,
-            function(r, g, b)
-                DB().targetGlowColor = { r = r, g = g, b = b }
-                for _, plate in pairs(plates) do plate:ApplyTarget() end
-                UpdatePreview()
-            end, nil, 20)
-        PP.Point(glowSwatch, "RIGHT", leftRgn._lastInline or leftRgn._control, "LEFT", -8, 0)
-        leftRgn._lastInline = glowSwatch
-        glowSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(glowSwatch, "Glow Color") end)
-        glowSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-        refreshTargetGlowSwatch = function()
-            local off = not ns.GetTargetGlowEllesmereUI()
-            glowSwatch:SetAlpha(off and 0.15 or 1)
-            glowSwatch:EnableMouse(not off)
-            updateGlowSwatch()
-        end
-        EllesmereUI.RegisterWidgetRefresh(refreshTargetGlowSwatch)
-        refreshTargetGlowSwatch()
-
-        -- Inline cog "More Effects": Highlight color/opacity + Glow opacity; enabled when Highlight OR EUI Glow is on (Glow Opacity reachable whenever the glow is active).
-        do
-            local function highlightCogOff()
-                return not (ns.GetTargetGlowHighlight() or ns.GetTargetGlowEllesmereUI()
-                    or ns.GetTargetGlowBorderSize())
-            end
-            local highlightCogBtn = EllesmereUI.BuildInlineCog(leftRgn, {
-                disabled = highlightCogOff,
-                disabledTooltip = "a Target Effect",
-                title = "More Effects",
-                rows = {
-                    { type="colorpicker", label="Highlight Color", hasAlpha=false,
-                      get=function() local c = ns.GetTargetHighlightColor(); return c.r, c.g, c.b end,
-                      set=function(r, g, b)
-                        DB().targetHighlightColor = { r = r, g = g, b = b }
-                        for _, plate in pairs(plates) do plate:ApplyTarget() end
-                        UpdatePreview()
-                      end },
-                    { type="slider", label="Highlight Opacity", min=0, max=100, step=1,
-                      get=function() return math.floor((ns.GetTargetHighlightAlpha() * 100) + 0.5) end,
-                      set=function(v)
-                        DB().targetHighlightAlpha = v / 100
-                        for _, plate in pairs(plates) do plate:ApplyTarget() end
-                        UpdatePreview()
-                      end },
-                    { type="slider", label="Glow Opacity", min=0, max=100, step=1,
-                      get=function() return math.floor((ns.GetTargetGlowAlpha() * 100) + 0.5) end,
-                      set=function(v)
-                        DB().targetGlowAlpha = v / 100
-                        for _, plate in pairs(plates) do plate:ApplyTarget() end
-                        UpdatePreview()
-                      end },
-                    { type="slider", label="Border Size", min=0, max=4, step=1,
-                      get=function()
-                        local v = DBVal("targetBorderSizeValue")
-                        if v ~= nil then return v end
-                        -- Not snapshotted yet: show the current border size.
-                        if ns.IsCustomBorderEnabled() then
-                            return DBVal("customBorderSize") or defaults.customBorderSize
-                        end
-                        return DBVal("borderSize") or defaults.borderSize
-                      end,
-                      set=function(v)
-                        DB().targetBorderSizeValue = v
-                        for _, plate in pairs(plates) do plate:ApplyTarget() end
-                        for _, fp in pairs(ns.friendlyPlates) do fp:ApplyTarget() end
-                        UpdatePreview()
-                      end,
-                      disabled=function() return not ns.GetTargetGlowBorderSize() end,
-                      disabledTooltip="Border Size Target Effect" },
-                },
-            })
-            refreshTargetHighlightCog = highlightCogBtn and highlightCogBtn._euiCogState
-        end
-    end
-
-    -- Inline Custom + Class color swatches on Target Arrows (custom adjacent to the control, class to its left); click to switch, inactive swatch dims, both gray out when arrows off.
-    do
-        local rightRgn = targetGlowRow._rightRegion
-        local arrowOff = function() return DBVal("showTargetArrows") ~= true end
-        local customSwatch, updateCustom, classSwatch, updateClass
-        local function refreshArrowSwatches()
-            if updateCustom then updateCustom() end
-            if updateClass then updateClass() end
-            local off = arrowOff()
-            local useClass = DBVal("targetArrowClassColor") == true
-            customSwatch:SetAlpha(off and 0.15 or (useClass and 0.3 or 1))
-            classSwatch:SetAlpha(off and 0.15 or (useClass and 1 or 0.3))
-            customSwatch:SetMouseClickEnabled(not off)
-            classSwatch:SetMouseClickEnabled(not off)
-        end
-        customSwatch, updateCustom = EllesmereUI.BuildColorSwatch(rightRgn, rightRgn:GetFrameLevel() + 5,
-            function() local c = DBVal("targetArrowColor") or defaults.targetArrowColor; return c.r, c.g, c.b end,
-            function(r, g, b)
-                DB().targetArrowColor = { r = r, g = g, b = b }
-                DB().targetArrowClassColor = false
-                for _, plate in pairs(plates) do plate:ApplyTarget() end
-                UpdatePreview(); refreshArrowSwatches()
-            end, nil, 20)
-        PP.Point(customSwatch, "RIGHT", rightRgn._control, "LEFT", -8, 0)
-        local origCustomClick = customSwatch:GetScript("OnClick")
-        customSwatch:SetScript("OnClick", function(self, ...)
-            if arrowOff() then return end
-            if DBVal("targetArrowClassColor") == true then
-                DB().targetArrowClassColor = false
-                for _, plate in pairs(plates) do plate:ApplyTarget() end
-                UpdatePreview(); refreshArrowSwatches()
-                return
-            end
-            if origCustomClick then origCustomClick(self, ...) end
-        end)
-        customSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(customSwatch, "Custom Color") end)
-        customSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-        classSwatch, updateClass = EllesmereUI.BuildColorSwatch(rightRgn, rightRgn:GetFrameLevel() + 5,
-            function() local _, ct = UnitClass("player"); local cc = ct and C_ClassColor and C_ClassColor.GetClassColor(ct); if cc then return cc.r, cc.g, cc.b end return 1, 1, 1 end,
-            function() end, nil, 20)
-        PP.Point(classSwatch, "RIGHT", customSwatch, "LEFT", -8, 0)
-        rightRgn._lastInline = classSwatch
-        classSwatch:SetScript("OnClick", function()
-            if arrowOff() then return end
-            DB().targetArrowClassColor = true
-            for _, plate in pairs(plates) do plate:ApplyTarget() end
-            UpdatePreview(); refreshArrowSwatches()
-        end)
-        classSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(classSwatch, "Class Color") end)
-        classSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-        EllesmereUI.RegisterWidgetRefresh(refreshArrowSwatches)
-        refreshArrowSwatches()
-    end
-
-    -- Inline cog (arrow scale), to the left of the swatches
-    do
-        local rightRgn = targetGlowRow._rightRegion
-        local arrowOff = function() return DBVal("showTargetArrows") ~= true end
-        EllesmereUI.BuildInlineCog(rightRgn, {
-            icon = EllesmereUI.RESIZE_ICON,
-            disabled = arrowOff,
-            disabledTooltip = "Target Arrows",
-            title = "Arrow Scale",
-            rows = {
-                { type="slider", label="Scale", min=0.5, max=3.0, step=0.1,
-                  get=function() return DBVal("targetArrowScale") or defaults.targetArrowScale or 1.0 end,
-                  set=function(v)
-                    DB().targetArrowScale = v
-                    local _scKey = DBVal("targetArrowStyle") or (DBVal("targetArrowDouble") and "double") or "simple"
-                    local _scW = (ns.TARGET_ARROW_STYLES[_scKey] or ns.TARGET_ARROW_STYLES.simple).w
-                    for _, plate in pairs(plates) do
-                        local sc = v
-                        local aw = math.floor(_scW * sc + 0.5)
-                        local ah = math.floor(16 * sc + 0.5)
-                        if plate.leftArrow then PP.Size(plate.leftArrow, aw, ah) end
-                        if plate.rightArrow then PP.Size(plate.rightArrow, aw, ah) end
-                    end
-                    UpdatePreview()
-                  end },
-            },
-        })
-    end
-
-    -- Eye icon to the left of the Target Glow Style dropdown to toggle glow on preview
-    -- (none in the search pre-build: it indexes nothing, and the row is a stand-in there)
-    if not EllesmereUI._prebuilding then
-        local EYE_VISIBLE   = EllesmereUI.EYE_VISIBLE_ICON
-        local EYE_INVISIBLE = EllesmereUI.EYE_INVISIBLE_ICON
-        local leftRgn = targetGlowRow._leftRegion
-        local eyeBtn = CreateFrame("Button", nil, leftRgn)
-        eyeBtn:SetSize(26, 26)
-        eyeBtn:SetPoint("RIGHT", leftRgn._lastInline or leftRgn._control, "LEFT", -8, 0)
-        eyeBtn:SetFrameLevel(leftRgn:GetFrameLevel() + 5)
-        eyeBtn:SetAlpha(0.4)
-        local eyeTex = eyeBtn:CreateTexture(nil, "OVERLAY")
-        eyeTex:SetAllPoints()
-        local function RefreshTargetGlowEye()
-            if optState.showTargetGlowPreview then
-                eyeTex:SetTexture(EYE_INVISIBLE)
-            else
-                eyeTex:SetTexture(EYE_VISIBLE)
-            end
-        end
-        RefreshTargetGlowEye()
-        eyeBtn:SetScript("OnClick", function()
-            optState.showTargetGlowPreview = not optState.showTargetGlowPreview
-            RefreshTargetGlowEye()
-            UpdatePreview()
-        end)
-        eyeBtn:SetScript("OnEnter", function(self) self:SetAlpha(0.7) end)
-        eyeBtn:SetScript("OnLeave", function(self) self:SetAlpha(0.4) end)
-    end
-
-    -- Enable Target Color ---- Target Texture
-    local isTargetColorDisabled = function()
-        local db = DB()
-        if db and db.targetColorEnabled ~= nil then return not db.targetColorEnabled end
-        return not defaults.targetColorEnabled
-    end
-    local isTargetTextureNone = function()
-        return (DBVal("targetOverlayTexture") or defaults.targetOverlayTexture) == "none"
-    end
-    -- No Tint: the target texture pattern becomes the bar's own fill texture (SetStatusBarTexture) instead of a tinted overlay, so the color swatch/opacity below stop applying.
-    local isTargetNoTint = function()
-        local v = DBVal("targetOverlayNoTint")
-        if v == nil then return defaults.targetOverlayNoTint end
-        return v
-    end
-    local isFocusColorDisabled = function()
-        local db = DB()
-        if db and db.focusColorEnabled ~= nil then return not db.focusColorEnabled end
-        return not defaults.focusColorEnabled
-    end
-    local isFocusTextureNone = function()
-        return (DBVal("focusOverlayTexture") or defaults.focusOverlayTexture) == "none"
-    end
-    local isFocusNoTint = function()
-        local v = DBVal("focusOverlayNoTint")
-        if v == nil then return defaults.focusOverlayNoTint end
-        return v
-    end
-
-    local targetPrev, focusPrev
-    local function RefreshFocusPreview()
-        RefreshAllPlates()
-        if focusPrev and focusPrev.UpdateOverlay then focusPrev.UpdateOverlay() end
-    end
-
-    local targetColorRow
-    targetColorRow, h = W:DualRow(parent, y,
-        { type="toggle", text="Enable Target Color",
-          getValue=function()
-            local db = DB()
-            if db and db.targetColorEnabled ~= nil then return db.targetColorEnabled end
-            return defaults.targetColorEnabled
-          end,
-          setValue=function(v)
-            DB().targetColorEnabled = v
-            RefreshAllPlates()
-            if targetPrev then
-                if v then
-                    targetPrev.SetColorOverride(nil)
-                else
-                    targetPrev.SetColorOverride(function() return DBColor("enemyInCombat") end)
-                end
-                targetPrev.UpdateColor()
-                targetPrev.SetDisabled(not v)
-            end
-            EllesmereUI:RefreshPage()
-          end },
-        { type="toggle", text="Enable Focus Color",
-          getValue=function()
-            local db = DB()
-            if db and db.focusColorEnabled ~= nil then return db.focusColorEnabled end
-            return defaults.focusColorEnabled
-          end,
-          setValue=function(v)
-            DB().focusColorEnabled = v
-            RefreshAllPlates()
-            if focusPrev then
-                if v then
-                    focusPrev.SetColorOverride(nil)
-                else
-                    focusPrev.SetColorOverride(function() return DBColor("enemyInCombat") end)
-                end
-                focusPrev.UpdateColor()
-                focusPrev.SetDisabled(not v)
-            end
-            EllesmereUI:RefreshPage()
-          end });  y = y - h
-
-    -- Inline Target Color swatch
-    if not EllesmereUI._prebuilding then
-        local leftRgn = targetColorRow._leftRegion
-        local targetColorGet = function() return DBColor("target") end
-        local targetColorSet = function(r, g, b)
-            DB().target = { r = r, g = g, b = b }
-            RefreshAllPlates()
-            if targetPrev then targetPrev.UpdateColor() end
-        end
-        local swatch, updateSwatch = EllesmereUI.BuildColorSwatch(leftRgn, leftRgn:GetFrameLevel() + 5, targetColorGet, targetColorSet, nil, 20)
-        PP.Point(swatch, "RIGHT", leftRgn._control, "LEFT", -12, 0)
-        EllesmereUI.RegisterWidgetRefresh(function()
-            local off = isTargetColorDisabled()
-            swatch:SetAlpha(off and 0.15 or 1)
-            swatch:EnableMouse(not off)
-            updateSwatch()
-        end)
-        local off = isTargetColorDisabled()
-        swatch:SetAlpha(off and 0.15 or 1)
-        swatch:EnableMouse(not off)
-    end
-
-    -- Inline Focus Color swatch
-    if not EllesmereUI._prebuilding then
-        local rightRgn = targetColorRow._rightRegion
-        local focusColorGet = function() return DBColor("focus") end
-        local focusColorSet = function(r, g, b)
-            DB().focus = { r = r, g = g, b = b }
-            RefreshAllPlates()
-            if focusPrev then focusPrev.UpdateColor() end
-        end
-        local swatch, updateSwatch = EllesmereUI.BuildColorSwatch(rightRgn, rightRgn:GetFrameLevel() + 5, focusColorGet, focusColorSet, nil, 20)
-        PP.Point(swatch, "RIGHT", rightRgn._control, "LEFT", -12, 0)
-        EllesmereUI.RegisterWidgetRefresh(function()
-            local off = isFocusColorDisabled()
-            swatch:SetAlpha(off and 0.15 or 1)
-            swatch:EnableMouse(not off)
-            updateSwatch()
-        end)
-        local off = isFocusColorDisabled()
-        swatch:SetAlpha(off and 0.15 or 1)
-        swatch:EnableMouse(not off)
-    end
-
-    -- Target Texture ---- Focus Texture
-    -- Both dropdowns list the special stripe overlays first, then the full bar texture set (EUI + SharedMedia) shared with the main Bar Texture dropdown; stripe keys resolve to nameplate Media, bar keys resolve through the health-bar lookup at render time (ns.ResolveOverlayTexPath).
-    local ovtValues, ovtOrder = {}, {}
-    do
-        local STRIPE_ORDER = { "striped-v2", "striped-wide-v2", "stripes-medium", "stripes-small-close", "stripes-small-spread", "striped-tiny" }
-        local STRIPE_NAMES = {
-            ["striped-v2"] = "Stripes", ["striped-wide-v2"] = "Wide Stripes",
-            ["stripes-medium"] = "Medium Stripes", ["stripes-small-close"] = "Small Dense Stripes",
-            ["stripes-small-spread"] = "Small Spread Stripes", ["striped-tiny"] = "Tiny Stripes",
-        }
-        for _, k in ipairs(STRIPE_ORDER) do ovtValues[k] = STRIPE_NAMES[k]; ovtOrder[#ovtOrder + 1] = k end
-        ovtOrder[#ovtOrder + 1] = "---"
-        for _, k in ipairs(hbtOrder) do
-            ovtOrder[#ovtOrder + 1] = k
-            if k ~= "---" then ovtValues[k] = hbtValues[k] end
-        end
-        ovtValues._menuOpts = {
-            itemHeight = 28,
-            background = function(key)
-                if not key or key == "none" or key == "---" then return nil end
-                if ns.OVERLAY_STRIPE_KEYS and ns.OVERLAY_STRIPE_KEYS[key] then
-                    return "Interface\\AddOns\\EllesmereUINameplates\\Media\\" .. key .. ".png"
-                end
-                return ns.healthBarTextures and ns.healthBarTextures[key]
-            end,
-        }
-    end
-    local textureDualRow
-    textureDualRow, h = W:DualRow(parent, y,
-        { type="dropdown", text="Target Texture",
-          values=ovtValues,
-          getValue=function() return DBVal("targetOverlayTexture") or defaults.targetOverlayTexture end,
-          setValue=function(v)
-            DB().targetOverlayTexture = v
-            RefreshAllPlates()
-            if targetPrev and targetPrev.UpdateOverlay then targetPrev.UpdateOverlay() end
-            EllesmereUI:RefreshPage()
-          end,
-          order=ovtOrder },
-        { type="dropdown", text="Focus Texture",
-          values=ovtValues,
-          getValue=function() return DBVal("focusOverlayTexture") or defaults.focusOverlayTexture end,
-          setValue=function(v)
-            DB().focusOverlayTexture = v
-            RefreshAllPlates()
-            if focusPrev and focusPrev.UpdateOverlay then focusPrev.UpdateOverlay() end
-            EllesmereUI:RefreshPage()
-          end,
-          order=ovtOrder });  y = y - h
-
-    -- Inline Target Texture color swatch
-    if not EllesmereUI._prebuilding then
-        local leftRgn = textureDualRow._leftRegion
-        local targetTexColorGet = function()
-            local c = (DB() and DB().targetOverlayColor) or defaults.targetOverlayColor
-            return c.r, c.g, c.b
-        end
-        local targetTexColorSet = function(r, g, b)
-            DB().targetOverlayColor = { r = r, g = g, b = b }
-            RefreshAllPlates()
-            if targetPrev and targetPrev.UpdateOverlay then targetPrev.UpdateOverlay() end
-        end
-        local swatch, updateSwatch = EllesmereUI.BuildColorSwatch(leftRgn, leftRgn:GetFrameLevel() + 5, targetTexColorGet, targetTexColorSet, nil, 20)
-        PP.Point(swatch, "RIGHT", leftRgn._control, "LEFT", -12, 0)
-        leftRgn._lastInline = swatch
-        EllesmereUI.RegisterWidgetRefresh(function()
-            local off = isTargetTextureNone() or isTargetNoTint()
-            swatch:SetAlpha(off and 0.15 or 1)
-            swatch:EnableMouse(not off)
-            updateSwatch()
-        end)
-        local off = isTargetTextureNone() or isTargetNoTint()
-        swatch:SetAlpha(off and 0.15 or 1)
-        swatch:EnableMouse(not off)
-    end
-
-    -- Inline Target Texture cog (Opacity + No Tint), to the left of the swatch
-    if not EllesmereUI._prebuilding then
-        local leftRgn = textureDualRow._leftRegion
-        EllesmereUI.BuildInlineCog(leftRgn, {
-            disabled = isTargetTextureNone,
-            disabledTooltip = "a Target Texture",
-            title = "Target Texture",
-            rows = {
-                { type="slider", label="Opacity", min=5, max=100, step=1,
-                  get=function() return math.floor(((DBVal("targetOverlayAlpha") or defaults.targetOverlayAlpha) * 100) + 0.5) end,
-                  set=function(v)
-                    DB().targetOverlayAlpha = v / 100
-                    RefreshAllPlates()
-                    if targetPrev and targetPrev.UpdateOverlay then targetPrev.UpdateOverlay() end
-                  end },
-                { type="toggle", label="Full alpha on empty part of bar",
-                  get=function()
-                    local v = DBVal("targetOverlayFullBgAlpha")
-                    if v == nil then return defaults.targetOverlayFullBgAlpha end
-                    return v
-                  end,
-                  set=function(v)
-                    DB().targetOverlayFullBgAlpha = v
-                    RefreshAllPlates()
-                    if targetPrev and targetPrev.UpdateOverlay then targetPrev.UpdateOverlay() end
-                  end },
-                { type="toggle", label="Don't tint (keep bar's own color)",
-                  tooltip="Tints the pattern with the bar's current color instead of the custom overlay color.",
-                  get=isTargetNoTint,
-                  set=function(v)
-                    DB().targetOverlayNoTint = v
-                    RefreshAllTextures()
-                    if targetPrev and targetPrev.UpdateOverlay then targetPrev.UpdateOverlay() end
-                  end },
-            },
-        })
-    end
-
-    -- Inline Focus Texture color swatch
-    if not EllesmereUI._prebuilding then
-        local rightRgn = textureDualRow._rightRegion
-        local focusTexColorGet = function()
-            local c = (DB() and DB().focusOverlayColor) or defaults.focusOverlayColor
-            return c.r, c.g, c.b
-        end
-        local focusTexColorSet = function(r, g, b)
-            DB().focusOverlayColor = { r = r, g = g, b = b }
-            RefreshAllPlates()
-            if focusPrev and focusPrev.UpdateOverlay then focusPrev.UpdateOverlay() end
-        end
-        local swatch, updateSwatch = EllesmereUI.BuildColorSwatch(rightRgn, rightRgn:GetFrameLevel() + 5, focusTexColorGet, focusTexColorSet, nil, 20)
-        PP.Point(swatch, "RIGHT", rightRgn._control, "LEFT", -12, 0)
-        rightRgn._lastInline = swatch
-        EllesmereUI.RegisterWidgetRefresh(function()
-            local off = isFocusTextureNone() or isFocusNoTint()
-            swatch:SetAlpha(off and 0.15 or 1)
-            swatch:EnableMouse(not off)
-            updateSwatch()
-        end)
-        local off = isFocusTextureNone() or isFocusNoTint()
-        swatch:SetAlpha(off and 0.15 or 1)
-        swatch:EnableMouse(not off)
-    end
-
-    -- Inline Focus Texture cog (Opacity + No Tint), to the left of the swatch
-    if not EllesmereUI._prebuilding then
-        local rightRgn = textureDualRow._rightRegion
-        EllesmereUI.BuildInlineCog(rightRgn, {
-            disabled = isFocusTextureNone,
-            disabledTooltip = "a Focus Texture",
-            title = "Focus Texture",
-            rows = {
-                { type="slider", label="Opacity", min=5, max=100, step=1,
-                  get=function() return math.floor(((DBVal("focusOverlayAlpha") or defaults.focusOverlayAlpha) * 100) + 0.5) end,
-                  set=function(v)
-                    DB().focusOverlayAlpha = v / 100
-                    RefreshFocusPreview()
-                  end },
-                { type="toggle", label="Full alpha on empty part of bar",
-                  get=function()
-                    local v = DBVal("focusOverlayFullBgAlpha")
-                    if v == nil then return defaults.focusOverlayFullBgAlpha end
-                    return v
-                  end,
-                  set=function(v)
-                    DB().focusOverlayFullBgAlpha = v
-                    RefreshFocusPreview()
-                  end },
-                { type="toggle", label="Don't tint (keep bar's own color)",
-                  tooltip="Tints the pattern with the bar's current color instead of the custom overlay color.",
-                  get=isFocusNoTint,
-                  set=function(v)
-                    DB().focusOverlayNoTint = v
-                    RefreshAllTextures()
-                    RefreshFocusPreview()
-                  end },
-            },
-        })
-    end
-
-    -- Target Preview ---- Focus Preview
-    local previewDualRow
-    previewDualRow, h = W:DualRow(parent, y,
-        { type="label", text="Target Preview" },
-        { type="label", text="Focus Preview" });  y = y - h
-
-    if not EllesmereUI._prebuilding then
-    targetPrev = LazyColorPreviewBar(previewDualRow, "health", "target", previewDualRow._leftRegion)
-    do
-        local function RepositionTargetBar()
-            local rgn = previewDualRow._leftRegion
-            for _, child in ipairs({ previewDualRow:GetChildren() }) do
-                if child.GetNumPoints and child:GetNumPoints() > 0 then
-                    local _, rel = child:GetPoint(1)
-                    if rel == rgn then
-                        child:ClearAllPoints()
-                        PP.Point(child, "RIGHT", rgn, "RIGHT", -20, 0)
-                        return
-                    end
-                end
-            end
-        end
-        previewDualRow:HookScript("OnShow", RepositionTargetBar)
-        C_Timer.After(0, RepositionTargetBar)
-    end
-    if isTargetColorDisabled() then
-        targetPrev.SetColorOverride(function() return DBColor("enemyInCombat") end)
-    end
-    targetPrev.SetDisabled(isTargetColorDisabled())
-    targetPrev.UpdateColor()
-    end
-
-    if not EllesmereUI._prebuilding then
-    focusPrev = LazyColorPreviewBar(previewDualRow, "health", "focus", previewDualRow._rightRegion)
-    do
-        local function RepositionFocusBar()
-            local rgn = previewDualRow._rightRegion
-            for _, child in ipairs({ previewDualRow:GetChildren() }) do
-                if child.GetNumPoints and child:GetNumPoints() > 0 then
-                    local _, rel = child:GetPoint(1)
-                    if rel == rgn then
-                        child:ClearAllPoints()
-                        PP.Point(child, "RIGHT", rgn, "RIGHT", -20, 0)
-                        return
-                    end
-                end
-            end
-        end
-        previewDualRow:HookScript("OnShow", RepositionFocusBar)
-        C_Timer.After(0, RepositionFocusBar)
-    end
-    if isFocusColorDisabled() then
-        focusPrev.SetColorOverride(function() return DBColor("enemyInCombat") end)
-    end
-    focusPrev.SetDisabled(isFocusColorDisabled())
-    focusPrev.UpdateColor()
-    end
-
-    -- Hover Texture (+ Hover Effect opacity slider + color swatch): the mouseover highlight overlay and its opacity/color, at the bottom of this section.
-    local hoverOverlayValues, hoverOverlayOrder = {}, {}
-    do
-        local STRIPE_ORDER = { "striped-v2", "striped-wide-v2", "stripes-medium", "stripes-small-close", "stripes-small-spread", "striped-tiny" }
-        local STRIPE_NAMES = {
-            ["striped-v2"] = "Stripes", ["striped-wide-v2"] = "Wide Stripes",
-            ["stripes-medium"] = "Medium Stripes", ["stripes-small-close"] = "Small Dense Stripes",
-            ["stripes-small-spread"] = "Small Spread Stripes", ["striped-tiny"] = "Tiny Stripes",
-        }
-        hoverOverlayValues.none = "None"
-        hoverOverlayOrder[#hoverOverlayOrder + 1] = "none"
-        hoverOverlayOrder[#hoverOverlayOrder + 1] = "---"
-        for _, k in ipairs(STRIPE_ORDER) do hoverOverlayValues[k] = STRIPE_NAMES[k]; hoverOverlayOrder[#hoverOverlayOrder + 1] = k end
-        hoverOverlayOrder[#hoverOverlayOrder + 1] = "---"
-        for _, k in ipairs(hbtOrder) do
-            -- "none" is already prepended above; skip the copy from hbtOrder (which starts with "none") so it shows only once.
-            if k ~= "none" then
-                hoverOverlayOrder[#hoverOverlayOrder + 1] = k
-                if k ~= "---" then hoverOverlayValues[k] = hbtValues[k] end
-            end
-        end
-        hoverOverlayValues._menuOpts = {
-            itemHeight = 28,
-            background = function(key)
-                if not key or key == "none" or key == "---" then return nil end
-                if ns.OVERLAY_STRIPE_KEYS and ns.OVERLAY_STRIPE_KEYS[key] then
-                    return "Interface\\AddOns\\EllesmereUINameplates\\Media\\" .. key .. ".png"
-                end
-                return ns.healthBarTextures and ns.healthBarTextures[key]
-            end,
-        }
-    end
-    do
-        local hoverRow
-        hoverRow, h = W:DualRow(parent, y,
-            { type="dropdown", text="Hover Texture",
-              tooltip="Uses the Hover Effect color and opacity. Set to None for the flat hover highlight.",
-              values=hoverOverlayValues, order=hoverOverlayOrder,
-              getValue=function() return DBVal("hoverOverlayTexture") or defaults.hoverOverlayTexture end,
-              setValue=function(v)
-                DB().hoverOverlayTexture = v
-                ns.RefreshHoverEffect()
-                UpdatePreview()
-                EllesmereUI:RefreshPage()
-              end },
-            { type="dropdown", text="Hover Effect",
-              values={ __placeholder = "..." }, order={ "__placeholder" },
-              getValue=function() return "__placeholder" end,
-              setValue=function() end });  y = y - h
-        if not EllesmereUI._prebuilding then
-        -- Hover Effect: the Target Effect model copied onto mouseover
-        -- (user-directed 2026-08-16, no preview integration). Highlight is
-        -- the only default-on channel and rides the legacy
-        -- hoverColor/hoverAlpha keys, so every profile keeps its exact
-        -- pre-rework hover visuals until other channels are opted in.
-        local rightRgn = hoverRow._rightRegion
-        if rightRgn._control then rightRgn._control:Hide() end
-        local refreshHoverBorderSwatch
-        local refreshHoverGlowSwatch
-        local refreshHoverCog
-        local hoverItems = {
-            { key = "ellesmereui", label = "EUI Glow" },
-            { key = "borderColor", label = "Border Color" },
-            { key = "highlight",   label = "Highlight" },
-            { key = "borderSize",  label = "Border Size",
-              tooltip = "Change Size in the Cogwheel" },
-        }
-        local hvDD, hvDDRefresh = EllesmereUI.BuildVisOptsCBDropdown(
-            rightRgn, 170, rightRgn:GetFrameLevel() + 2,
-            hoverItems,
-            function(k)
-                if k == "ellesmereui" then return ns.GetHoverGlowEllesmereUI() end
-                if k == "borderColor" then return ns.GetHoverGlowBorderColor() end
-                if k == "highlight"   then return ns.GetHoverGlowHighlight() end
-                if k == "borderSize"  then return ns.GetHoverGlowBorderSize() end
-                return false
-            end,
-            function(k, v)
-                if k == "ellesmereui" then DB().hoverGlowEllesmereUI = v
-                elseif k == "borderColor" then DB().hoverGlowBorderColor = v
-                elseif k == "highlight" then DB().hoverGlowHighlight = v
-                elseif k == "borderSize" then
-                    DB().hoverGlowBorderSize = v
-                    -- First-enable snapshot: seed the cog slider with the user's
-                    -- CURRENT border size, so enabling changes nothing until they
-                    -- move it (one-time, never re-snapshots later).
-                    if v and DB().hoverBorderSizeValue == nil then
-                        if ns.IsCustomBorderEnabled() then
-                            DB().hoverBorderSizeValue = DBVal("customBorderSize") or defaults.customBorderSize
-                        else
-                            DB().hoverBorderSizeValue = DBVal("borderSize") or defaults.borderSize
-                        end
-                    end
-                end
-                ns.RefreshHoverEffect()
-                if refreshHoverBorderSwatch then refreshHoverBorderSwatch() end
-                if refreshHoverGlowSwatch then refreshHoverGlowSwatch() end
-                if refreshHoverCog then refreshHoverCog() end
-            end)
-        PP.Point(hvDD, "RIGHT", rightRgn, "RIGHT", -20, 0)
-        rightRgn._control = hvDD
-        rightRgn._lastInline = nil
-        EllesmereUI.RegisterWidgetRefresh(hvDDRefresh)
-
-        -- Inline Border Color swatch: dimmed unless Border Color is checked.
-        local hvBSwatch, hvUpdateBSwatch = EllesmereUI.BuildColorSwatch(rightRgn, rightRgn:GetFrameLevel() + 5,
-            function() local c = ns.GetHoverBorderColor(); return c.r, c.g, c.b end,
-            function(r, g, b)
-                DB().hoverBorderColor = { r = r, g = g, b = b }
-                ns.RefreshHoverEffect()
-            end, nil, 20)
-        PP.Point(hvBSwatch, "RIGHT", rightRgn._control, "LEFT", -8, 0)
-        rightRgn._lastInline = hvBSwatch
-        hvBSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(hvBSwatch, "Border Color") end)
-        hvBSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-        refreshHoverBorderSwatch = function()
-            local off = not ns.GetHoverGlowBorderColor()
-            hvBSwatch:SetAlpha(off and 0.15 or 1)
-            hvBSwatch:EnableMouse(not off)
-            hvUpdateBSwatch()
-        end
-        EllesmereUI.RegisterWidgetRefresh(refreshHoverBorderSwatch)
-        refreshHoverBorderSwatch()
-
-        -- Inline Glow Color swatch: dimmed unless EUI Glow is checked.
-        local hvGSwatch, hvUpdateGSwatch = EllesmereUI.BuildColorSwatch(rightRgn, rightRgn:GetFrameLevel() + 5,
-            function() local c = ns.GetHoverGlowColor(); return c.r, c.g, c.b end,
-            function(r, g, b)
-                DB().hoverGlowColor = { r = r, g = g, b = b }
-                ns.RefreshHoverEffect()
-            end, nil, 20)
-        PP.Point(hvGSwatch, "RIGHT", rightRgn._lastInline or rightRgn._control, "LEFT", -8, 0)
-        rightRgn._lastInline = hvGSwatch
-        hvGSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(hvGSwatch, "Glow Color") end)
-        hvGSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-        refreshHoverGlowSwatch = function()
-            local off = not ns.GetHoverGlowEllesmereUI()
-            hvGSwatch:SetAlpha(off and 0.15 or 1)
-            hvGSwatch:EnableMouse(not off)
-            hvUpdateGSwatch()
-        end
-        EllesmereUI.RegisterWidgetRefresh(refreshHoverGlowSwatch)
-        refreshHoverGlowSwatch()
-
-        -- Inline cog "More Effects": Highlight color/opacity (the legacy
-        -- hoverColor/hoverAlpha keys) + Glow Opacity + Border Size.
-        do
-            local function hoverCogOff()
-                return not (ns.GetHoverGlowHighlight() or ns.GetHoverGlowEllesmereUI()
-                    or ns.GetHoverGlowBorderSize())
-            end
-            local hoverCogBtn = EllesmereUI.BuildInlineCog(rightRgn, {
-                disabled = hoverCogOff,
-                disabledTooltip = "a Hover Effect",
-                title = "More Effects",
-                rows = {
-                    { type="colorpicker", label="Highlight Color", hasAlpha=false,
-                      get=function()
-                        local c = (DB() and DB().hoverColor) or defaults.hoverColor
-                        return c.r, c.g, c.b
-                      end,
-                      set=function(r, g, b)
-                        DB().hoverColor = { r = r, g = g, b = b }
-                        ns.RefreshHoverEffect()
-                        UpdatePreview()
-                      end },
-                    { type="slider", label="Highlight Opacity", min=0, max=100, step=1,
-                      get=function()
-                        return math.floor(((DBVal("hoverAlpha") or defaults.hoverAlpha) * 100) + 0.5)
-                      end,
-                      set=function(v)
-                        DB().hoverAlpha = v / 100
-                        ns.RefreshHoverEffect()
-                        UpdatePreview()
-                      end },
-                    { type="slider", label="Glow Opacity", min=0, max=100, step=1,
-                      get=function() return math.floor((ns.GetHoverGlowAlpha() * 100) + 0.5) end,
-                      set=function(v)
-                        DB().hoverGlowAlpha = v / 100
-                        ns.RefreshHoverEffect()
-                      end },
-                    { type="slider", label="Border Size", min=0, max=4, step=1,
-                      get=function()
-                        local v = DBVal("hoverBorderSizeValue")
-                        if v ~= nil then return v end
-                        if ns.IsCustomBorderEnabled() then
-                            return DBVal("customBorderSize") or defaults.customBorderSize
-                        end
-                        return DBVal("borderSize") or defaults.borderSize
-                      end,
-                      set=function(v)
-                        DB().hoverBorderSizeValue = v
-                        ns.RefreshHoverEffect()
-                      end,
-                      disabled=function() return not ns.GetHoverGlowBorderSize() end,
-                      disabledTooltip="Border Size Hover Effect" },
-                },
-            })
-            refreshHoverCog = hoverCogBtn and hoverCogBtn._euiCogState
-        end
-
-        -- Inline Hover Texture cog (Full alpha on empty part of bar), left of the dropdown; disabled while set to None.
-        local leftRgn = hoverRow._leftRegion
-        local isHoverTextureNone = function()
-            return (DBVal("hoverOverlayTexture") or defaults.hoverOverlayTexture) == "none"
-        end
-        EllesmereUI.BuildInlineCog(leftRgn, {
-            disabled = isHoverTextureNone,
-            disabledTooltip = "a Hover Texture",
-            title = "Hover Texture",
-            rows = {
-                { type="toggle", label="Full alpha on empty part of bar",
-                  get=function()
-                    local v = DBVal("hoverOverlayFullBgAlpha")
-                    if v == nil then return defaults.hoverOverlayFullBgAlpha end
-                    return v
-                  end,
-                  set=function(v)
-                    DB().hoverOverlayFullBgAlpha = v
-                    ns.RefreshHoverEffect()
-                    UpdatePreview()
-                  end },
-            },
-        })
-    end
-        end
 
     -----------------------------------------------------------------------
     --  CLASS RESOURCE
@@ -1648,6 +829,8 @@ local function BuildDisplayBars(parent, y, ctx)
           setValue=function(v)
             DB().classPowerPos = v
             ns.RefreshClassPower(); UpdatePreview()
+            -- the Energy Bar Position entries name the side the bar ends up on
+            if ns.NP_ENERGY_BAR and DBVal("classPowerEnergyBar") == true then EllesmereUI:RefreshPage(true) end
           end, order={ "top", "bottom" } },
         { type="slider", text="Size", min=0.5, max=4.0, step=0.1,
           getValue=function() return DBVal("classPowerScale") or defaults.classPowerScale end,
@@ -1657,11 +840,10 @@ local function BuildDisplayBars(parent, y, ctx)
           end });  y = y - h
 
     -- Inline cog on Position dropdown (X/Y offset settings)
-    if not EllesmereUI._prebuilding then
+    do
         local leftRgn = classResourceRow2._leftRegion
         EllesmereUI.BuildInlineCog(leftRgn, {
             anchorTo = leftRgn._control,
-            icon = EllesmereUI.DIRECTIONS_ICON,
             disabled = classPowerDisabled,
             disabledTooltip = "Show Class Resource",
             isOpen = CogPopupOpen,
@@ -1696,7 +878,7 @@ local function BuildDisplayBars(parent, y, ctx)
             ns.RefreshClassPower(); UpdatePreview()
           end });  y = y - h
 
-    -- Row 4: Shape | Border (inline color swatch + thickness cog on Border)
+    -- Row 4: Shape | Border (inline thickness cog + color swatch on Border)
     local classResourceRow4
     classResourceRow4, h = W:DualRow(parent, y,
         { type="dropdown", text="Shape",
@@ -1720,8 +902,8 @@ local function BuildDisplayBars(parent, y, ctx)
             EllesmereUI:RefreshPage()
           end });  y = y - h
 
-    -- Inline border color swatch + thickness cog on the Border toggle
-    if not EllesmereUI._prebuilding then
+    -- Inline thickness cog + border color swatch on the Border toggle
+    do
         local rgn = classResourceRow4._rightRegion
         local function borderOff()
             return classPowerDisabled() or DBVal("classPowerBorder") ~= true
@@ -1734,21 +916,8 @@ local function BuildDisplayBars(parent, y, ctx)
             DB().classPowerBorderColor = { r = r, g = g, b = b, a = 1 }
             ns.RefreshClassPower(); UpdatePreview()
         end
-        local swatch, updateSwatch = EllesmereUI.BuildColorSwatch(rgn, rgn:GetFrameLevel() + 5, colorGet, colorSet, nil, 20)
-        PP.Point(swatch, "RIGHT", rgn._control, "LEFT", -12, 0)
-        rgn._lastInline = swatch
-        EllesmereUI.RegisterWidgetRefresh(function()
-            local off = borderOff()
-            swatch:SetAlpha(off and 0.15 or 1)
-            swatch:EnableMouse(not off)
-            updateSwatch()
-        end)
-        local off = borderOff()
-        swatch:SetAlpha(off and 0.15 or 1)
-        swatch:EnableMouse(not off)
 
         EllesmereUI.BuildInlineCog(rgn, {
-            icon = EllesmereUI.RESIZE_ICON, gap = 9,
             disabled = borderOff,
             disabledTooltip = "Border",
             title = "Border Settings",
@@ -1758,6 +927,95 @@ local function BuildDisplayBars(parent, y, ctx)
                   set=function(v) DB().classPowerBorderSize = v; ns.RefreshClassPower(); UpdatePreview() end },
             },
         })
+
+        if not EllesmereUI._prebuilding then
+            local swatch, updateSwatch = EllesmereUI.BuildColorSwatch(rgn, rgn:GetFrameLevel() + 5, colorGet, colorSet, nil, EllesmereUI.INLINE_SWATCH_SIZE)
+            PP.Point(swatch, "RIGHT", rgn._lastInline or rgn._control, "LEFT", -8, 0)
+            rgn._lastInline = swatch
+            EllesmereUI.RegisterWidgetRefresh(function()
+                local off = borderOff()
+                swatch:SetAlpha(off and 0.15 or 1)
+                swatch:EnableMouse(not off)
+                updateSwatch()
+            end)
+            local off = borderOff()
+            swatch:SetAlpha(off and 0.15 or 1)
+            swatch:EnableMouse(not off)
+        end
+    end
+
+    -- Energy bar beside the combo pips (WoW Forever rogues and druids). Its own
+    -- rows are built only while Show Energy Bar is on: the toggle builds the
+    -- page again, and while it is off the toggle answers to their names in search.
+    if ns.NP_ENERGY_BAR then
+        local energyOn = DBVal("classPowerEnergyBar") == true
+        _, h = W:DualRow(parent, y,
+            { type="toggle", text="Show Energy Bar",
+              getValue=function() return DBVal("classPowerEnergyBar") == true end,
+              setValue=function(v)
+                DB().classPowerEnergyBar = v
+                ns.ApplyClassPowerSetting(); UpdatePreview()
+                EllesmereUI:RefreshPage(true)
+              end },
+            energyOn and { type="slider", pixel=true, text="Energy Bar Height", min=1, max=12, step=1,
+              getValue=function() return DBVal("classPowerEnergyHeight") or defaults.classPowerEnergyHeight end,
+              setValue=function(v)
+                DB().classPowerEnergyHeight = v
+                ns.RefreshClassPower(); UpdatePreview()
+              end } or EllesmereUI.BlankRowCfg());  y = y - h
+
+        if energyOn then
+            -- Energy Bar Position (with inline cog for X/Y) | Width
+            local energyPosRow
+            energyPosRow, h = W:DualRow(parent, y,
+                { type="dropdown", text="Energy Bar Position",
+                  -- "outer" sits past the pips, so it is above them when the class
+                  -- resource is on top of the health bar and below when on the bottom.
+                  values=((DBVal("classPowerPos") or defaults.classPowerPos) == "top")
+                      and { outer = "Above Class Resource", inner = "Below Class Resource" }
+                      or  { outer = "Below Class Resource", inner = "Above Class Resource" },
+                  order={ "outer", "inner" },
+                  getValue=function() return DBVal("classPowerEnergyAnchor") or defaults.classPowerEnergyAnchor end,
+                  setValue=function(v)
+                    DB().classPowerEnergyAnchor = v
+                    ns.RefreshClassPower(); UpdatePreview()
+                  end },
+                { type="slider", text="Energy Bar Width", min=0.5, max=3.0, step=0.1,
+                  getValue=function() return DBVal("classPowerEnergyWidth") or defaults.classPowerEnergyWidth end,
+                  setValue=function(v)
+                    DB().classPowerEnergyWidth = v
+                    ns.RefreshClassPower(); UpdatePreview()
+                  end });  y = y - h
+
+            do
+                local leftRgn = energyPosRow._leftRegion
+                EllesmereUI.BuildInlineCog(leftRgn, {
+                    anchorTo = leftRgn._control,
+                    isOpen = CogPopupOpen,
+                    show = function(self)
+                        ShowCogPopup(self, {
+                            title = "Energy Bar Position",
+                            xGet = function() return DBVal("classPowerEnergyXOffset") or defaults.classPowerEnergyXOffset end,
+                            xSet = function(v) DB().classPowerEnergyXOffset = v; ns.RefreshClassPower(); UpdatePreview() end,
+                            yGet = function() return DBVal("classPowerEnergyYOffset") or defaults.classPowerEnergyYOffset end,
+                            ySet = function(v) DB().classPowerEnergyYOffset = v; ns.RefreshClassPower(); UpdatePreview() end,
+                        })
+                    end,
+                })
+            end
+
+            _, h = W:DualRow(parent, y,
+                { type="toggle", text="Hide When Full Out of Combat",
+                  getValue=function() return DBVal("classPowerEnergyHideFull") == true end,
+                  setValue=function(v)
+                    DB().classPowerEnergyHideFull = v
+                    ns.ApplyClassPowerSetting(); UpdatePreview()
+                  end },
+                EllesmereUI.BlankRowCfg());  y = y - h
+        else
+            env.SearchWords("Show Energy Bar", "CLASS RESOURCE", "Energy Bar Height", "Energy Bar Position",
+                "Energy Bar Width", "Hide When Full Out of Combat")
+        end
     end
     end   -- close Class Resource hidden-while-disabled gate
 
@@ -1786,9 +1044,9 @@ local function BuildDisplayBars(parent, y, ctx)
     local auraTimerStackRow
     do
         local durationTypes = {
-            debuff = { text = "Debuff Duration", title = "Debuff Duration Settings", key = "debuffTimerPosition", count = 4, frames = function(p, i) return p.debuffs[i] end },
-            buff = { text = "Buff Duration", title = "Buff Duration Settings", key = "buffTimerPosition", count = 4, frames = function(p, i) return p.buffs[i] end },
-            cc = { text = "CC Duration", title = "CC Duration Settings", key = "ccTimerPosition", count = 2, frames = function(p, i) return p.cc[i] end },
+            debuff = { text = "Debuff Duration", title = "Debuff Duration Settings", key = "debuffTimerPosition" },
+            buff = { text = "Buff Duration", title = "Buff Duration Settings", key = "buffTimerPosition" },
+            cc = { text = "CC Duration", title = "CC Duration Settings", key = "ccTimerPosition" },
         }
         local function DurationDropdown(kind)
             local cfg = durationTypes[kind]
@@ -1796,16 +1054,12 @@ local function BuildDisplayBars(parent, y, ctx)
               getValue=function() return DBVal(cfg.key) or atFallback end,
               setValue=function(v)
                 DB()[cfg.key] = v
-                LiveApplyTimerPos(cfg.frames, cfg.count, v, kind)
+                LiveApplyAuraText()
                 UpdatePreview()
               end, order=timerPosOrder }
         end
-        local function CurrentDurationPos(cfg)
-            return DBVal(cfg.key) or atFallback
-        end
-        local function RefreshDuration(kind)
-            local cfg = durationTypes[kind]
-            LiveApplyTimerPos(cfg.frames, cfg.count, CurrentDurationPos(cfg), kind)
+        local function RefreshDuration()
+            LiveApplyAuraText()
             UpdatePreview()
         end
         local function AttachDurationTools(region, kind)
@@ -1816,37 +1070,36 @@ local function BuildDisplayBars(parent, y, ctx)
             end
             local colorSet = function(r, g, b)
                 DB()[kind .. "DurationTextColor"] = { r = r, g = g, b = b }
-                RefreshDuration(kind)
+                RefreshDuration()
             end
-            local swatch, updateSwatch = EllesmereUI.BuildColorSwatch(region, region:GetFrameLevel() + 5, colorGet, colorSet, nil, 20)
-            PP.Point(swatch, "RIGHT", region._control, "LEFT", -12, 0)
-            region._lastInline = swatch
-            EllesmereUI.RegisterWidgetRefresh(function() updateSwatch() end)
 
             EllesmereUI.BuildInlineCog(region, {
-                icon = EllesmereUI.RESIZE_ICON, gap = 9,
                 title = cfg.title,
                 rows = {
                     { type="slider", label="Size", min=6, max=20, step=1,
                       get=function() return AuraDurationVal(kind, "Size") end,
-                      set=function(v) DB()[kind .. "DurationTextSize"] = v; RefreshDuration(kind) end },
+                      set=function(v) DB()[kind .. "DurationTextSize"] = v; RefreshDuration() end },
                     { type="slider", label="X", min=-50, max=50, step=1,
                       get=function() return AuraDurationVal(kind, "X") end,
-                      set=function(v) DB()[kind .. "DurationTextX"] = v; RefreshDuration(kind) end },
+                      set=function(v) DB()[kind .. "DurationTextX"] = v; RefreshDuration() end },
                     { type="slider", label="Y", min=-50, max=50, step=1,
                       get=function() return AuraDurationVal(kind, "Y") end,
-                      set=function(v) DB()[kind .. "DurationTextY"] = v; RefreshDuration(kind) end },
+                      set=function(v) DB()[kind .. "DurationTextY"] = v; RefreshDuration() end },
                 },
             })
+            if not EllesmereUI._prebuilding then
+                local swatch, updateSwatch = EllesmereUI.BuildColorSwatch(region, region:GetFrameLevel() + 5, colorGet, colorSet, nil, EllesmereUI.INLINE_SWATCH_SIZE)
+                PP.Point(swatch, "RIGHT", region._lastInline or region._control, "LEFT", -8, 0)
+                region._lastInline = swatch
+                EllesmereUI.RegisterWidgetRefresh(function() updateSwatch() end)
+            end
         end
 
         local durationRow1
         durationRow1, h = W:DualRow(parent, y, DurationDropdown("debuff"), DurationDropdown("buff")); y = y - h
         auraDurPosRow = durationRow1
-        if not EllesmereUI._prebuilding then
         AttachDurationTools(durationRow1._leftRegion, "debuff")
         AttachDurationTools(durationRow1._rightRegion, "buff")
-        end
 
         local durationRow2
         durationRow2, h = W:DualRow(parent, y,
@@ -1855,16 +1108,13 @@ local function BuildDisplayBars(parent, y, ctx)
               getValue=function() return DBVal("auraStackTextPosition") or asFallback end,
               setValue=function(v)
                 DB().auraStackTextPosition = v
-                LiveApplyStackPos(function(p, i) return p.debuffs[i] end, 4, v)
-                LiveApplyStackPos(function(p, i) return p.buffs[i] end, 4, v)
+                LiveApplyAuraText()
                 UpdatePreview()
               end, order=timerPosOrder }); y = y - h
         auraTimerStackRow = durationRow2
-        if not EllesmereUI._prebuilding then
         AttachDurationTools(durationRow2._leftRegion, "cc")
-        end
 
-        if not EllesmereUI._prebuilding then
+        do
         -- RIGHT: Aura Stacks inline color swatch
         local rightRgn = durationRow2._rightRegion
         local asColorGet = function()
@@ -1873,64 +1123,43 @@ local function BuildDisplayBars(parent, y, ctx)
         end
         local asColorSet = function(r, g, b)
             DB().auraStackTextColor = { r = r, g = g, b = b }
-            for _, plate in pairs(plates) do
-                for i = 1, 4 do
-                    if plate.debuffs[i] and plate.debuffs[i].count then
-                        plate.debuffs[i].count:SetTextColor(r, g, b, 1)
-                    end
-                    if plate.buffs[i] and plate.buffs[i].count then
-                        plate.buffs[i].count:SetTextColor(r, g, b, 1)
-                    end
-                end
-            end
-            if ns.NPC_ReloadAll then ns.NPC_ReloadAll() end -- 12.1 containers
+            LiveApplyAuraText()
             UpdatePreview()
         end
-        local asSwatch, asUpdateSwatch = EllesmereUI.BuildColorSwatch(rightRgn, rightRgn:GetFrameLevel() + 5, asColorGet, asColorSet, nil, 20)
-        PP.Point(asSwatch, "RIGHT", rightRgn._control, "LEFT", -12, 0)
-        rightRgn._lastInline = asSwatch
-        EllesmereUI.RegisterWidgetRefresh(function() asUpdateSwatch() end)
 
         -- RIGHT: Aura Stacks inline cog (Size / X / Y)
         EllesmereUI.BuildInlineCog(rightRgn, {
-            icon = EllesmereUI.RESIZE_ICON, gap = 9,
             title = "Aura Stacks Settings",
             rows = {
                 { type="slider", label="Size", min=6, max=20, step=1,
                   get=function() return DBVal("auraStackTextSize") or defaults.auraStackTextSize end,
                   set=function(v)
                     DB().auraStackTextSize = v
-                    for _, plate in pairs(plates) do
-                        for i = 1, 4 do
-                            if plate.debuffs[i] and plate.debuffs[i].count then
-                                SetFSFont(plate.debuffs[i].count, v, "OUTLINE, SLUG")
-                            end
-                            if plate.buffs[i] and plate.buffs[i].count then
-                                SetFSFont(plate.buffs[i].count, v, "OUTLINE, SLUG")
-                            end
-                        end
-                    end
-                    if ns.NPC_ReloadAll then ns.NPC_ReloadAll() end -- 12.1 containers
+                    LiveApplyAuraText()
                     UpdatePreview()
                   end },
                 { type="slider", label="X", min=-50, max=50, step=1,
                   get=function() return DBVal("auraStackTextX") or defaults.auraStackTextX end,
                   set=function(v)
                     DB().auraStackTextX = v
-                    LiveApplyStackPos(function(p, i) return p.debuffs[i] end, 4, DBVal("auraStackTextPosition") or asFallback)
-                    LiveApplyStackPos(function(p, i) return p.buffs[i] end, 4, DBVal("auraStackTextPosition") or asFallback)
+                    LiveApplyAuraText()
                     UpdatePreview()
                   end },
                 { type="slider", label="Y", min=-50, max=50, step=1,
                   get=function() return DBVal("auraStackTextY") or defaults.auraStackTextY end,
                   set=function(v)
                     DB().auraStackTextY = v
-                    LiveApplyStackPos(function(p, i) return p.debuffs[i] end, 4, DBVal("auraStackTextPosition") or asFallback)
-                    LiveApplyStackPos(function(p, i) return p.buffs[i] end, 4, DBVal("auraStackTextPosition") or asFallback)
+                    LiveApplyAuraText()
                     UpdatePreview()
                   end },
             },
         })
+        if not EllesmereUI._prebuilding then
+            local asSwatch, asUpdateSwatch = EllesmereUI.BuildColorSwatch(rightRgn, rightRgn:GetFrameLevel() + 5, asColorGet, asColorSet, nil, EllesmereUI.INLINE_SWATCH_SIZE)
+            PP.Point(asSwatch, "RIGHT", rightRgn._lastInline or rightRgn._control, "LEFT", -8, 0)
+            rightRgn._lastInline = asSwatch
+            EllesmereUI.RegisterWidgetRefresh(function() asUpdateSwatch() end)
+        end
         end
     end
 
@@ -1939,7 +1168,7 @@ local function BuildDisplayBars(parent, y, ctx)
     local castTextPosOrder = { "none", "left", "right", "center" }
     local spellNameRow
     spellNameRow, h = W:DualRow(parent, y,
-        { type="dropdown", text="Spell Name", values=castTextPosValues, order=castTextPosOrder,
+        { type="dropdown", text="Spell Name", undoDeep=true, undoCogShallow=true, undoColorShallow=true, values=castTextPosValues, order=castTextPosOrder,
           getValue=function() return (DB() and DB().castNameSide) or defaults.castNameSide end,
           setValue=function(v)
             DB().castNameSide = v
@@ -1951,7 +1180,7 @@ local function BuildDisplayBars(parent, y, ctx)
             UpdatePreview()
             EllesmereUI:RefreshPage()
           end },
-        { type="dropdown", text="Spell Target", values=castTextPosValues, order=castTextPosOrder,
+        { type="dropdown", text="Spell Target", undoDeep=true, undoCogShallow=true, undoColorShallow=true, values=castTextPosValues, order=castTextPosOrder,
           disabled=function() return DBVal("castCombineNameTarget") == true end,
           disabledTooltip="This option requires Combine Spell Name and Target to be disabled.",
           getValue=function() return (DB() and DB().castTargetSide) or defaults.castTargetSide end,
@@ -1965,7 +1194,7 @@ local function BuildDisplayBars(parent, y, ctx)
             UpdatePreview()
             EllesmereUI:RefreshPage()
           end })
-    if not EllesmereUI._prebuilding then
+    do
         -- LEFT: Spell Name inline color swatch
         local leftRgn = spellNameRow._leftRegion
         local snColorGet = function() return DBColor("castNameColor") end
@@ -1976,14 +1205,9 @@ local function BuildDisplayBars(parent, y, ctx)
             end
             UpdatePreview()
         end
-        local snSwatch, snUpdateSwatch = EllesmereUI.BuildColorSwatch(leftRgn, leftRgn:GetFrameLevel() + 5, snColorGet, snColorSet, nil, 20)
-        PP.Point(snSwatch, "RIGHT", leftRgn._control, "LEFT", -12, 0)
-        EllesmereUI.RegisterWidgetRefresh(function() snUpdateSwatch() end)
 
         -- LEFT: Spell Name inline cog for X/Y offset
         EllesmereUI.BuildInlineCog(leftRgn, {
-            chain = false, anchorTo = snSwatch, gap = 6,
-            icon = EllesmereUI.RESIZE_ICON,
             isOpen = CogPopupOpen,
             show = function(self)
                 ShowCogPopup(self, {
@@ -1996,8 +1220,21 @@ local function BuildDisplayBars(parent, y, ctx)
                     sizeSet = function(v) DB().castNameSize = v; ns.RefreshAllSettings(); UpdatePreview() end,
                     sizeMin = 6, sizeMax = 20, sizeLabel = EllesmereUI.L("Size"),
                     sizeFirst = true,
-                    widthGet = function() return DBVal("castNameWidthPct") or defaults.castNameWidthPct end,
-                    widthSet = function(v) DB().castNameWidthPct = v; ns.RefreshAllSettings(); UpdatePreview() end,
+                    -- Combined text has its own width; the name's applies while separate.
+                    widthGet = function()
+                        if DBVal("castCombineNameTarget") == true then
+                            return DBVal("castCombinedWidthPct") or defaults.castCombinedWidthPct
+                        end
+                        return DBVal("castNameWidthPct") or defaults.castNameWidthPct
+                    end,
+                    widthSet = function(v)
+                        if DBVal("castCombineNameTarget") == true then
+                            DB().castCombinedWidthPct = v
+                        else
+                            DB().castNameWidthPct = v
+                        end
+                        ns.RefreshAllSettings(); UpdatePreview()
+                    end,
                     wrapGet = function() return DBVal("castNameWrap") == true end,
                     wrapSet = function(v) DB().castNameWrap = v; ns.RefreshAllSettings(); UpdatePreview() end,
                     toggleLabel = "Combine Spell Name and Target",
@@ -2011,75 +1248,18 @@ local function BuildDisplayBars(parent, y, ctx)
                 })
             end,
         })
+        if not EllesmereUI._prebuilding then
+            local snSwatch, snUpdateSwatch = EllesmereUI.BuildColorSwatch(leftRgn, leftRgn:GetFrameLevel() + 5, snColorGet, snColorSet, nil, EllesmereUI.INLINE_SWATCH_SIZE)
+            PP.Point(snSwatch, "RIGHT", leftRgn._lastInline or leftRgn._control, "LEFT", -8, 0)
+            leftRgn._lastInline = snSwatch
+            EllesmereUI.RegisterWidgetRefresh(function() snUpdateSwatch() end)
+        end
 
         -- RIGHT: Spell Target inline double swatch (custom + class colored)
         local rightRgn = spellNameRow._rightRegion
-        local ctrl = rightRgn._control
-
-        -- Class colored swatch (rightmost)
-        local ccGet = function()
-            local _, ct = UnitClass("player")
-            if ct and RAID_CLASS_COLORS[ct] then
-                local cc = RAID_CLASS_COLORS[ct]
-                return cc.r, cc.g, cc.b
-            end
-            return 1, 1, 1
-        end
-        local ccSwatch, ccUpdate = EllesmereUI.BuildColorSwatch(rightRgn, rightRgn:GetFrameLevel() + 5, ccGet, function() end, nil, 20)
-        PP.Point(ccSwatch, "RIGHT", ctrl, "LEFT", -12, 0)
-        ccSwatch:SetScript("OnClick", function()
-            DB().castTargetClassColor = true
-            for _, plate in pairs(plates) do plate:UpdateHealth() end
-            UpdatePreview()
-            EllesmereUI:RefreshPage()
-        end)
-        ccSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(ccSwatch, "Class Color") end)
-        ccSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-
-        -- Custom color swatch (to the left of class swatch)
-        local stColorGet = function() return DBColor("castTargetColor") end
-        local stColorSet = function(r, g, b)
-            DB().castTargetColor = { r = r, g = g, b = b }
-            for _, plate in pairs(plates) do plate:UpdateHealth() end
-            UpdatePreview()
-        end
-        local stSwatch, stUpdate = EllesmereUI.BuildColorSwatch(rightRgn, rightRgn:GetFrameLevel() + 5, stColorGet, stColorSet, nil, 20)
-        PP.Point(stSwatch, "RIGHT", ccSwatch, "LEFT", -9, 0)
-        stSwatch._eabOrigClick = stSwatch:GetScript("OnClick")
-        stSwatch:SetScript("OnClick", function(self)
-            local db = DB()
-            local cc = db and db.castTargetClassColor
-            if cc == nil then cc = defaults.castTargetClassColor end
-            if cc then
-                DB().castTargetClassColor = false
-                for _, plate in pairs(plates) do plate:UpdateHealth() end
-                UpdatePreview()
-                EllesmereUI:RefreshPage()
-                return
-            end
-            if self._eabOrigClick then self._eabOrigClick(self) end
-        end)
-        stSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(stSwatch, "Custom Color") end)
-        stSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-
-        EllesmereUI.RegisterWidgetRefresh(function()
-            local db = DB()
-            local isCC = db and db.castTargetClassColor
-            if isCC == nil then isCC = defaults.castTargetClassColor end
-            stSwatch:SetAlpha(isCC and 0.3 or 1)
-            ccSwatch:SetAlpha(isCC and 1 or 0.3)
-            stUpdate()
-            ccUpdate()
-        end)
-        local isCC = (DB() and DB().castTargetClassColor)
-        if isCC == nil then isCC = defaults.castTargetClassColor end
-        stSwatch:SetAlpha(isCC and 0.3 or 1)
-        ccSwatch:SetAlpha(isCC and 1 or 0.3)
 
         -- RIGHT: Spell Target inline cog for X/Y offset
         EllesmereUI.BuildInlineCog(rightRgn, {
-            chain = false, anchorTo = stSwatch, gap = 6,
-            icon = EllesmereUI.RESIZE_ICON,
             isOpen = CogPopupOpen,
             show = function(self)
                 ShowCogPopup(self, {
@@ -2099,11 +1279,59 @@ local function BuildDisplayBars(parent, y, ctx)
                 })
             end,
         })
+
+        do
+            local function IsCC()
+                local db = DB()
+                local cc = db and db.castTargetClassColor
+                if cc == nil then cc = defaults.castTargetClassColor end
+                return cc
+            end
+            EllesmereUI.BuildInlineSwatches(rightRgn, {
+                -- Custom color swatch (to the left of class swatch)
+                { tooltip = "Custom Color",
+                  getValue = function() return DBColor("castTargetColor") end,
+                  setValue = function(r, g, b)
+                      DB().castTargetColor = { r = r, g = g, b = b }
+                      for _, plate in pairs(plates) do plate:UpdateHealth() end
+                      UpdatePreview()
+                  end,
+                  onClick = function(self)
+                      if IsCC() then
+                          DB().castTargetClassColor = false
+                          for _, plate in pairs(plates) do plate:UpdateHealth() end
+                          UpdatePreview()
+                          EllesmereUI:RefreshPage()
+                          return
+                      end
+                      if self._eabOrigClick then self._eabOrigClick(self) end
+                  end,
+                  refreshAlpha = function() return IsCC() and 0.3 or 1 end },
+                -- Class colored swatch (beside the cog)
+                { tooltip = "Class Color",
+                  getValue = function()
+                      local _, ct = UnitClass("player")
+                      if ct and RAID_CLASS_COLORS[ct] then
+                          local cc = RAID_CLASS_COLORS[ct]
+                          return cc.r, cc.g, cc.b
+                      end
+                      return 1, 1, 1
+                  end,
+                  setValue = function() end,
+                  onClick = function()
+                      DB().castTargetClassColor = true
+                      for _, plate in pairs(plates) do plate:UpdateHealth() end
+                      UpdatePreview()
+                      EllesmereUI:RefreshPage()
+                  end,
+                  refreshAlpha = function() return IsCC() and 1 or 0.3 end },
+            })
+        end
     end
     y = y - h
 
     return y, healthBarHeader, healthBarHeightRow, castBarHeightRow, showCastIconRow, castTimerRow,
-        tfxHeader, targetGlowRow, classResourceHeader, classResourceSection, generalTextHeader,
+        classResourceHeader, classResourceSection, generalTextHeader,
         auraDurPosRow, auraTimerStackRow, spellNameRow
 end
 

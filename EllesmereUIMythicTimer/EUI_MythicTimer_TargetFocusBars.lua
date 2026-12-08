@@ -14,6 +14,10 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 --  Lua branch on a secret value.
 --------------------------------------------------------------------------------
 local ADDON_NAME, ns = ...
+-- 12.2 UNTAGGED [cast / spell cooldown DurationObject times]: the kick marker
+-- takes its values from EllesmereUI.KickMarkerValues / KickRemaining. The sites
+-- in UpdateKickTick and RefreshKickTick are tagged the same.
+local IS_122 = EllesmereUI.IS_122 == true
 
 local db  -- Lite DB handle, handed over by ns.TFB_OnEnable
 
@@ -29,14 +33,17 @@ end
 
 --------------------------------------------------------------------------------
 --  Fonts (module surface "mythicTimer": family/outline/shadow are global,
---  only sizes are per-bar settings).
+--  only sizes are per-bar settings). A bar's target text names a player, so
+--  the bar texts take a font family (Cyrillic, Korean and Chinese names
+--  draw); no plain SetFont may reach them after it.
 --------------------------------------------------------------------------------
-local function SetFSFont(fs, size) EllesmereUI.ApplyModuleFont(fs, nil, size, "mythicTimer") end
+local function SetFSFont(fs, size) EllesmereUI.ApplyModuleFontFamily(fs, nil, size, "mythicTimer") end
 
 --------------------------------------------------------------------------------
 --  State: two bar objects, built lazily. `bars.target` / `bars.focus`.
 --------------------------------------------------------------------------------
 local bars = {}
+ns.TFB_Bars = bars  -- read only by Click to Edit Anything (the bars' parts)
 local active = false          -- events registered
 local activeCastCount = 0     -- casts live across both bars (watcher arm/disarm)
 local castColorTicker         -- 0.2s re-tint while any cast is up
@@ -71,10 +78,14 @@ end
 --  Bar construction (lazy, once per unit). Structure mirrors the nameplate
 --  cast bar: fill + uninterruptible overlay + shield + spark + kick clip
 --  (positioner/marker/tick/ready-fill) + three text zones + icon.
+--
+--  The chrome (everything StyleBar and the static sample paint touch) is its
+--  own builder so the options header sample can be built on its column host
+--  without the kick machinery, the timer ticker or a slot in `bars`.
 --------------------------------------------------------------------------------
-local function BuildBar(which)
+local function BuildBarChrome(which, parent)
     local unit = which -- "target" / "focus" ARE the unit tokens
-    local holder = CreateFrame("Frame", nil, UIParent)
+    local holder = CreateFrame("Frame", nil, parent)
     holder:Hide()
 
     local bar = { which = which, unit = unit, frame = holder }
@@ -89,6 +100,9 @@ local function BuildBar(which)
     bar.icon = bar.iconFrame:CreateTexture(nil, "ARTWORK")
     bar.icon:SetAllPoints(bar.iconFrame)
     bar.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    -- Game icon art at the bar's left end: a rounded bar gives it one-corner
+    -- caps, never its sliced mask, which blanks such art.
+    EllesmereUI.RoundedIcon(bar.icon, 5)
 
     bar.sb = CreateFrame("StatusBar", nil, holder)
     -- Placeholder fill: a StatusBar has NO texture object until one is set, and
@@ -123,10 +137,40 @@ local function BuildBar(which)
     bar.shieldFrame = CreateFrame("Frame", nil, holder)
     bar.shieldFrame:SetPoint("CENTER", holder, "LEFT", 0, 0)
     bar.shieldFrame:SetFrameLevel(holder:GetFrameLevel() + 5)
-    bar.shieldFrame:Hide()
+    -- Shown at alpha 0: the cast color pass shows the shield by its alpha
+    -- alone (an uninterruptible cast).
+    bar.shieldFrame:SetAlpha(0)
     bar.shield = bar.shieldFrame:CreateTexture(nil, "OVERLAY")
     bar.shield:SetAllPoints()
     bar.shield:SetAtlas("nameplates-InterruptShield")
+
+    bar.textFrame = CreateFrame("Frame", nil, bar.sb)
+    bar.textFrame:SetAllPoints(bar.sb)
+    bar.textFrame:SetFrameLevel(bar.sb:GetFrameLevel() + 6)
+    -- Fonts applied at BUILD as well as in StyleBar: a bar can be built on a
+    -- disabled path (unlock getFrame, enable round-trip) and its teardown
+    -- SetText("") errors on a fontless FontString.
+    bar.name = bar.textFrame:CreateFontString(nil, "OVERLAY")
+    bar.name:SetJustifyH("LEFT")
+    bar.name:SetWordWrap(false)
+    bar.name:SetMaxLines(1)
+    SetFSFont(bar.name, 11)
+    bar.target = bar.textFrame:CreateFontString(nil, "OVERLAY")
+    bar.target:SetJustifyH("RIGHT")
+    bar.target:SetWordWrap(false)
+    bar.target:SetMaxLines(1)
+    SetFSFont(bar.target, 10)
+    bar.timer = bar.textFrame:CreateFontString(nil, "OVERLAY")
+    bar.timer:SetJustifyH("RIGHT")
+    bar.timer:SetWordWrap(false)
+    bar.timer:SetMaxLines(1)
+    SetFSFont(bar.timer, 11)
+
+    return bar
+end
+
+local function BuildBar(which)
+    local bar = BuildBarChrome(which, UIParent)
 
     -- Kick tick machinery, clipped so the tick never renders outside the bar
     -- when the kick CD exceeds the remaining cast.
@@ -169,28 +213,6 @@ local function BuildBar(which)
     bar.kickReadyFill:SetAlpha(0)
     bar.kickReadyFill:Hide()
 
-    bar.textFrame = CreateFrame("Frame", nil, bar.sb)
-    bar.textFrame:SetAllPoints(bar.sb)
-    bar.textFrame:SetFrameLevel(bar.sb:GetFrameLevel() + 6)
-    -- Fonts applied at BUILD as well as in StyleBar: a bar can be built on a
-    -- disabled path (unlock getFrame, enable round-trip) and its teardown
-    -- SetText("") errors on a fontless FontString.
-    bar.name = bar.textFrame:CreateFontString(nil, "OVERLAY")
-    bar.name:SetJustifyH("LEFT")
-    bar.name:SetWordWrap(false)
-    bar.name:SetMaxLines(1)
-    SetFSFont(bar.name, 11)
-    bar.target = bar.textFrame:CreateFontString(nil, "OVERLAY")
-    bar.target:SetJustifyH("RIGHT")
-    bar.target:SetWordWrap(false)
-    bar.target:SetMaxLines(1)
-    SetFSFont(bar.target, 10)
-    bar.timer = bar.textFrame:CreateFontString(nil, "OVERLAY")
-    bar.timer:SetJustifyH("RIGHT")
-    bar.timer:SetWordWrap(false)
-    bar.timer:SetMaxLines(1)
-    SetFSFont(bar.timer, 11)
-
     -- 10Hz cast timer text (engine-slept between fires; self-stops when the
     -- cast ends). Remaining time from the duration object only. bar.durKind
     -- (set by ArmFill, which already knows which getter applies) picks the
@@ -224,12 +246,40 @@ local function BuildBar(which)
         return true
     end
     if EllesmereUI.Tick and EllesmereUI.Tick.NewAnimTicker then
-        bar._timerTicker = EllesmereUI.Tick.NewAnimTicker(holder, bar._timerTick, 0.1)
+        bar._timerTicker = EllesmereUI.Tick.NewAnimTicker(bar.frame, bar._timerTick, 0.1)
     end
 
     bars[which] = bar
     ApplyBarPosition(bar)
     return bar
+end
+
+--------------------------------------------------------------------------------
+--  Corner Radius (cornerRadius per bar, unset = square; owner pick 2026-11-27,
+--  the parity gap): the background, icon, fill, its washes and the kick tick
+--  round inside the bar's own 1px edge (EllesmereUI.RoundCorners), the spark
+--  left out as on the Cast Bars. At the end of every StyleBar pass: the live
+--  bars, the preview and the header sample. Nothing until a radius is set.
+--------------------------------------------------------------------------------
+local CORNER_TEX = {}
+local CORNER_OPTS = { roots = {}, textures = CORNER_TEX, style = "solid" }
+local function RoundBar(bar, cfg, h)
+    local radius = cfg.cornerRadius or 0
+    local cap = math.floor((h - 1) / 2)
+    if radius > cap then radius = cap end
+    if radius > 0 then
+        local t = CORNER_TEX
+        t[1], t[2], t[3] = bar.bg, bar.icon, bar.sb:GetStatusBarTexture()
+        t[4], t[5], t[6], t[7] = bar.overlay, bar.flash, bar.kickReadyFill, bar.kickTick
+        CORNER_OPTS.border = bar.frame
+        EllesmereUI.RoundCorners(bar.frame, radius, CORNER_OPTS)
+        CORNER_OPTS.border = nil
+        for i = 1, 7 do t[i] = nil end
+        bar._tfbRound = true
+    elseif bar._tfbRound then
+        bar._tfbRound = nil
+        EllesmereUI.RoundCorners(bar.frame, 0)
+    end
 end
 
 --------------------------------------------------------------------------------
@@ -293,6 +343,8 @@ local function StyleBar(bar)
 
     bar.name:SetShown(cfg.showSpellName ~= false)
     bar.timer:SetShown(showTimer)
+    -- Over the border just drawn (one field read while unset).
+    if bar._tfbRound or cfg.cornerRadius then RoundBar(bar, cfg, h) end
 end
 
 --------------------------------------------------------------------------------
@@ -379,6 +431,15 @@ local function UpdateKickTick(bar, kickProtected, isChannel, isEmpowered)
     local interruptCD = C_Spell.GetSpellCooldownDuration(GetActiveKickSpell())
     if not interruptCD then HideKickTick(bar) return end
 
+    local kElapsed, kRemain
+    -- 12.2 UNTAGGED [cast / spell cooldown DurationObject times]: once tagged,
+    -- drop this block and the IS_122 branch below.
+    if IS_122 then
+        local total
+        total, kElapsed, kRemain = EllesmereUI.KickMarkerValues(castDuration, interruptCD, GetActiveKickSpell())
+        if not total then HideKickTick(bar) return end
+        totalDur = total
+    end
     local h = bar.frame:GetHeight()
     local barW = bar.sb:GetWidth()
     bar.kickPositioner:SetSize(barW, h)
@@ -386,8 +447,14 @@ local function UpdateKickTick(bar, kickProtected, isChannel, isEmpowered)
     bar.kickMarker:SetMinMaxValues(0, totalDur)
     bar.kickMarker:SetSize(barW, h)
     -- PAIRED snapshot: elapsed + kick CD remaining sampled at one instant.
-    bar.kickPositioner:SetValue(castDuration:GetElapsedDuration())
-    bar.kickMarker:SetValue(interruptCD:GetRemainingDuration())
+    -- 12.2 UNTAGGED [cast / spell cooldown DurationObject times]
+    if IS_122 then
+        bar.kickPositioner:SetValue(kElapsed)
+        bar.kickMarker:SetValue(kRemain)
+    else
+        bar.kickPositioner:SetValue(castDuration:GetElapsedDuration())
+        bar.kickMarker:SetValue(interruptCD:GetRemainingDuration())
+    end
     local kc = tf.kickTickColor or { r = 1, g = 1, b = 1 }
     bar.kickTick:SetColorTexture(kc.r, kc.g, kc.b, 1)
 
@@ -496,8 +563,16 @@ local function RefreshKickTick(bar)
         castDuration = UnitCastingDuration(bar.unit)
     end
     if not castDuration then return end
-    bar.kickPositioner:SetValue(castDuration:GetElapsedDuration())
-    bar.kickMarker:SetValue(icd:GetRemainingDuration())
+    -- 12.2 UNTAGGED [cast / spell cooldown DurationObject times]: once tagged, drop this branch.
+    if IS_122 then
+        local total, elapsed, remain = EllesmereUI.KickMarkerValues(castDuration, icd, GetActiveKickSpell())
+        if not total then HideKickTick(bar) return end
+        bar.kickPositioner:SetValue(elapsed)
+        bar.kickMarker:SetValue(remain)
+    else
+        bar.kickPositioner:SetValue(castDuration:GetElapsedDuration())
+        bar.kickMarker:SetValue(icd:GetRemainingDuration())
+    end
 end
 
 --------------------------------------------------------------------------------
@@ -908,18 +983,20 @@ local function Deactivate()
 end
 
 --------------------------------------------------------------------------------
---  Preview: static sample cast (options eyeball / unlock placement). Plain
---  SetValue on a bar with no armed timer -- nothing reads units.
+--  Preview: static sample cast (unlock placement and the options header
+--  sample). Plain SetValue on a bar with no armed timer -- nothing reads
+--  units.
 --------------------------------------------------------------------------------
-local function ShowPreview(which)
-    local bar = bars[which] or BuildBar(which)
-    StyleBar(bar)
-    local tf = TF()
+-- The static content alone: icon, texts, color, fill. Shared by the on-screen
+-- preview (the live bar) and the options header sample (a chrome-only bar).
+local function PaintSampleCast(bar, which, tf)
     bar.icon:SetTexture(134400)
     bar.name:SetText(which == "target" and "Crushing Blow" or "Dark Mending")
     local tc = tf and tf.targetColor
     if tf and tf.targetClassColor ~= false and C_ClassColor and UnitClassBase then
-        local col = C_ClassColor.GetClassColor(UnitClassBase("player"))
+        -- Class token only: UnitClassBase also returns the class ID, which would
+        -- land in GetClassColor's optional tint color argument and be rejected.
+        local col = C_ClassColor.GetClassColor((UnitClassBase("player")))
         if col then bar.target:SetTextColor(col:GetRGB()) end
     elseif tc then
         bar.target:SetTextColor(tc.r, tc.g, tc.b, 1)
@@ -937,8 +1014,42 @@ local function ShowPreview(which)
     bar.overlay:SetAlpha(0)
     bar.flash:Hide()
     bar.sb:SetValue(0.62)
+end
+
+local function ShowPreview(which)
+    local bar = bars[which] or BuildBar(which)
+    StyleBar(bar)
+    PaintSampleCast(bar, which, TF())
     ApplyBarPosition(bar)
     bar.frame:Show()
+end
+
+--------------------------------------------------------------------------------
+--  Options header sample: one chrome-only bar per unit, built ONCE on the
+--  header's column host and painted static on every call (no kick machinery,
+--  no ticker, no events; a plain SetValue fill). Never a slot in `bars`, so
+--  the cast lifecycle and the refresh pass never see it.
+--------------------------------------------------------------------------------
+local sampleBars = {}
+
+-- Hangs the sample at the host's TOPLEFT and returns its size (width, height
+-- in the host's units); nil before the settings exist.
+function ns.TFB_PaintSample(host, which)
+    local cfg = BarCfg(which)
+    local tf = TF()
+    if not (cfg and tf) then return nil end
+    local bar = sampleBars[which]
+    if not bar then
+        bar = BuildBarChrome(which, host)
+        sampleBars[which] = bar
+    end
+    bar.frame:SetParent(host)
+    bar.frame:ClearAllPoints()
+    bar.frame:SetPoint("TOPLEFT", host, "TOPLEFT", 0, 0)
+    StyleBar(bar)
+    PaintSampleCast(bar, which, tf)
+    bar.frame:Show()
+    return cfg.width or 260, cfg.height or 22
 end
 
 function ns.TFB_SetPreview(which, on)

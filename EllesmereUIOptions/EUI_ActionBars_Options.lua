@@ -6,6 +6,14 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 local ADDON_NAME = "EllesmereUIActionBars"
 local ns = EllesmereUI._ModuleNS[ADDON_NAME]  -- module namespace (published by the module at its load)
 if not ns then return end  -- module disabled: no options page
+-- Options page pool (EllesmereUI_FramePool.lua, first in this addon): a frame
+-- made here on a pool host (a kept page or header root and every frame it
+-- hands out) is reset and dressed again by the next build instead of made
+-- anew; on any other parent this is CreateFrame. Captured once here.
+local CreateFrame = EllesmereUI._Pool.CreateFrame
+-- Keep: an object this file holds across builds leaves the pool. Gen: the
+-- dress generation of a pooled object (nil when it is not pooled).
+local PoolKeep, PoolGen = EllesmereUI._Pool.Keep, EllesmereUI._Pool.Gen
 local EAB = ns.EAB
 local VisibilityCompat = EAB and EAB.VisibilityCompat
 -- Anchor dropdown for the three button texts (keybind / charges / macro name);
@@ -41,10 +49,10 @@ local PAGE_DISPLAY        = "Bar Display"
 local PAGE_XPBAR          = "XP Bar"
 local PAGE_MENUBAGSREP    = "Menu, Bags & Rep Bars"
 local PAGE_ANIMATIONS     = "Bar Animations"
-local SECTION_ICON_APPEARANCE = "ICONS"
+local SECTION_ICON_APPEARANCE = "APPEARANCE"
 local SECTION_LAYOUT      = "LAYOUT"
 local SECTION_TEXT        = "TEXT"
-local SECTION_VISIBILITY  = "VISIBILITY"
+local SECTION_VISIBILITY  = "VISIBILITY & FADING"
 
 -- EllesmereUI is created by another addon in the suite; wait for it.
 local initFrame = CreateFrame("Frame")
@@ -141,7 +149,9 @@ initFrame:SetScript("OnEvent", function(self)
     EllesmereUI._consumePendingActionBarSelect = function()
         local pending = EllesmereUI._pendingActionBarSelect
         EllesmereUI._pendingActionBarSelect = nil
-        if pending and barLabels[pending] then _selectedBarKey = pending end
+        if pending and barLabels[pending] then
+            _selectedBarKey = pending
+        end
     end
 
     ---------------------------------------------------------------------------
@@ -251,6 +261,9 @@ initFrame:SetScript("OnEvent", function(self)
     local headerFixedH = 0 -- fixed height in content header (dropdown + label + padding), excluding preview
     local _barsHeaderBuilder  -- stored header builder for cache restore
     local _abPreviewHintFS                 -- hint FontString for Single Bar Edit
+    -- The header Bar Display's own builds use, and the header the hint's host
+    -- was last moved into (page reuse gives each page a header of its own).
+    local _abDisplayHdr, _abHintHdr
     local barsHeaderBaseH = 0              -- bars header height WITHOUT hint
 
     local function IsPreviewHintDismissed()
@@ -259,9 +272,10 @@ initFrame:SetScript("OnEvent", function(self)
 
     -- Lightweight refresh: re-read settings, update visuals.
     local function UpdatePreview()
-        -- Recover activePreview from content header if lost (e.g. page cache restore)
-        if not optState.activePreview and EllesmereUI._contentHeaderPreview then
-            optState.activePreview = EllesmereUI._contentHeaderPreview
+        -- Recover activePreview from this module's header preview slot if lost
+        -- (e.g. page cache restore)
+        if not optState.activePreview and EllesmereUI._abHeaderPreview then
+            optState.activePreview = EllesmereUI._abHeaderPreview
         end
         if optState.activePreview and optState.activePreview.Update then
             optState.activePreview:Update()
@@ -270,8 +284,8 @@ initFrame:SetScript("OnEvent", function(self)
 
     -- Full refresh also recalculates content header height (for bar scale changes)
     local function UpdatePreviewAndResize()
-        if not optState.activePreview and EllesmereUI._contentHeaderPreview then
-            optState.activePreview = EllesmereUI._contentHeaderPreview
+        if not optState.activePreview and EllesmereUI._abHeaderPreview then
+            optState.activePreview = EllesmereUI._abHeaderPreview
         end
         if optState.activePreview and optState.activePreview.Update then
             optState.activePreview:Update()
@@ -286,6 +300,22 @@ initFrame:SetScript("OnEvent", function(self)
 
     EllesmereUI:RegisterOnShow(UpdatePreview)
 
+    -- Action Bar Spells (ActionBars_Options\BarSpells_Options.lua): the section
+    -- is built only while the profile has bar spells for this character, and a
+    -- spec change can bring them or take them away (Retail, one profile for
+    -- both specs). On the active Bar Display page: built again when the
+    -- section no longer matches, else its rows re-read (Auto Populate is per
+    -- spec). RefreshPage waits for the next show while the panel is closed.
+    local function BarSpellsRecheck()
+        if EllesmereUI:GetActiveModule() ~= "EllesmereUIActionBars"
+           or EllesmereUI:GetActivePage() ~= PAGE_DISPLAY then return end
+        if ns.ABO_BarSpellsStale() then
+            EllesmereUI:RefreshPage(true)
+        elseif optState.barSpellsBuilt then
+            EllesmereUI:RefreshPage()
+        end
+    end
+
     -- Rebuild the preview on spec change (new talent group).
     do
         local specChangeFrame = CreateFrame("Frame")
@@ -297,6 +327,10 @@ initFrame:SetScript("OnEvent", function(self)
                     EllesmereUI:SetContentHeader(_barsHeaderBuilder)
                     UpdatePreviewAndResize()
                 end
+            end
+            -- Action Bar Spells: a frame later, when the new spec reads settled.
+            if ns.ABO_BarSpellsSpecSensitive and ns.ABO_BarSpellsSpecSensitive() then
+                C_Timer.After(0, BarSpellsRecheck)
             end
         end)
     end
@@ -415,14 +449,10 @@ initFrame:SetScript("OnEvent", function(self)
             local l, r = ns.AB_CapsSides(o.key())
             return not (l or r)
         end
-        -- The row slot C.Build swaps for the checklist; its label carries the
-        -- tooltip and dims on a vertical bar.
+        -- The row slot C.Build swaps for the checklist; its label dims on a
+        -- vertical bar.
         function C.Cfg()
-            local classic = EllesmereUI.BlizzStyle.Active("actionbars") == "classic"
             return { type="dropdown", text=o.label,
-              tooltip=(not C.stock) and "Which ends of the bar show end cap art; the cog picks the art."
-                  or classic and "Which ends of the bar show the gryphons."
-                  or "Which ends of the bar show the gryphons or wyverns.",
               values={ __placeholder = "..." }, order={ "__placeholder" },
               disabled=C.Vertical,
               disabledTooltip="Vertical Orientation", requireState="disabled",
@@ -455,40 +485,41 @@ initFrame:SetScript("OnEvent", function(self)
         -- The checklist in `rgn` (a DualRow half built from C.Cfg), its cog
         -- and its Apply to All link.
         function C.Build(rgn)
-            if EllesmereUI._prebuilding then return end
-            if rgn._control then rgn._control:Hide() end
-            local cbDD, cbDDRefresh = EllesmereUI.BuildVisOptsCBDropdown(
-                rgn, 170, rgn:GetFrameLevel() + 2,
-                { { key = "L", label = "Left Endcap" }, { key = "R", label = "Right Endcap" } },
-                function(k)
-                    local l, r = ns.AB_CapsSides(o.key())
-                    if k == "L" then return l end
-                    return r
-                end,
-                function(k, v)
-                    -- Both sides are written, the untouched one as the bar
-                    -- shows it now: a written side never reads a default.
-                    local s = o.store()
-                    local l, r = ns.AB_CapsSides(o.key())
-                    if k == "L" then l = v and true or false else r = v and true or false end
-                    s.endCapLeft, s.endCapRight = l, r
-                    o.write()
-                end, nil, nil, nil, nil, nil,
-                -- Spec Overrides see each click as it happens (the slot's capture).
-                { notifyWrites = true })
-            PP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
-            rgn._control = cbDD
-            rgn._lastInline = nil
-            EllesmereUI.RegisterWidgetRefresh(cbDDRefresh)
-            -- The checklist has no disabled state of its own: grey it and
-            -- block clicks on a vertical bar (the row label explains).
-            local function ApplyCapsDisabled()
-                local off = C.Vertical()
-                cbDD:SetAlpha(off and 0.3 or 1)
-                cbDD:EnableMouse(not off)
+            if not EllesmereUI._prebuilding then
+                if rgn._control then rgn._control:Hide() end
+                local cbDD, cbDDRefresh = EllesmereUI.BuildVisOptsCBDropdown(
+                    rgn, 170, rgn:GetFrameLevel() + 2,
+                    { { key = "L", label = "Left Endcap" }, { key = "R", label = "Right Endcap" } },
+                    function(k)
+                        local l, r = ns.AB_CapsSides(o.key())
+                        if k == "L" then return l end
+                        return r
+                    end,
+                    function(k, v)
+                        -- Both sides are written, the untouched one as the bar
+                        -- shows it now: a written side never reads a default.
+                        local s = o.store()
+                        local l, r = ns.AB_CapsSides(o.key())
+                        if k == "L" then l = v and true or false else r = v and true or false end
+                        s.endCapLeft, s.endCapRight = l, r
+                        o.write()
+                    end, nil, nil, nil, nil, nil,
+                    -- Spec Overrides see each click as it happens (the slot's capture).
+                    { undoDeep = o.store, undoAfter = function() o.write() end, notifyWrites = true })
+                PP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
+                rgn._control = cbDD
+                rgn._lastInline = nil
+                EllesmereUI.RegisterWidgetRefresh(cbDDRefresh)
+                -- The checklist has no disabled state of its own: grey it and
+                -- block clicks on a vertical bar (the row label explains).
+                local function ApplyCapsDisabled()
+                    local off = C.Vertical()
+                    cbDD:SetAlpha(off and 0.3 or 1)
+                    cbDD:EnableMouse(not off)
+                end
+                ApplyCapsDisabled()
+                EllesmereUI.RegisterWidgetRefresh(ApplyCapsDisabled)
             end
-            ApplyCapsDisabled()
-            EllesmereUI.RegisterWidgetRefresh(ApplyCapsDisabled)
 
             local rows = {}
             if not C.stock then
@@ -500,18 +531,14 @@ initFrame:SetScript("OnEvent", function(self)
                     order[#order + 1] = "forever"
                 end
                 rows[#rows + 1] = { type="dropdown", label="Art", values=values, order=order,
-                  tooltip=EllesmereUI.IS_FOREVER
-                      and "Modern shows gryphons or wyverns by faction, Classic the vanilla gryphons, WoW Forever this client's own."
-                      or "Modern shows gryphons or wyverns by faction, Classic the vanilla gryphons.",
                   get=function() return ns.AB_CapsArt(o.key()) end,
                   set=function(v) o.write("endCapArt", v) end }
             end
             rows[#rows + 1] = { type="slider", label="Size", min=50, max=200, step=5,
-              tooltip="Percent of the end caps' normal size.",
               get=function() return ns.AB_CapsVal(o.key(), "endCapScale") or 100 end,
               set=function(v) o.write("endCapScale", v) end }
             rows[#rows + 1] = { type="slider", label="X Offset", min=-100, max=100, step=1,
-              tooltip="Positive values move both end caps away from the bar.",
+              tooltip="Positive values move both end caps outward.",
               get=function() return ns.AB_CapsVal(o.key(), "endCapOffsetX") or 0 end,
               set=function(v) o.write("endCapOffsetX", v) end }
             rows[#rows + 1] = { type="slider", label="Y Offset", min=-100, max=100, step=1,
@@ -519,7 +546,6 @@ initFrame:SetScript("OnEvent", function(self)
               set=function(v) o.write("endCapOffsetY", v) end }
             EllesmereUI.BuildInlineCog(rgn, {
                 title = "End Cap Settings",
-                icon = C.stock and EllesmereUI.RESIZE_ICON or nil,
                 disabled = function()
                     return C.Vertical() or C.Off()
                 end,
@@ -530,6 +556,7 @@ initFrame:SetScript("OnEvent", function(self)
                 rawTooltip = true,
                 rows = rows,
             })
+            if EllesmereUI._prebuilding then return end
 
             if o.syncKeys then
                 EllesmereUI.BuildSyncIcon({
@@ -621,9 +648,9 @@ initFrame:SetScript("OnEvent", function(self)
         end
 
         -- The sections live in ActionBars_Options\BarVisibilityLayout_Options.lua
-        -- (Bar 10 caution, VISIBILITY, LAYOUT) and BarAppearance_Options.lua (BAR
-        -- BACKGROUND, ICON APPEARANCE, ICON EFFECTS, PAGING, TEXT); the second
-        -- returns the rows the click navigation below maps to.
+        -- (Bar 10 caution, VISIBILITY & FADING, LAYOUT) and BarAppearance_Options.lua
+        -- (APPEARANCE, EFFECTS, BEHAVIOR & PAGING, TEXT); the second returns the
+        -- rows the click navigation below maps to.
         local ctx = {
             BgDisabled = BgDisabled, SDB = SDB, SGet = SGet, SSeedTextOffsets = SSeedTextOffsets,
             SSet = SSet, SSetColor = SSetColor, SUpdatePreview = SUpdatePreview,
@@ -645,7 +672,7 @@ initFrame:SetScript("OnEvent", function(self)
             local clickMappings = {
                 icon       = { section = iconsSectionHeader, target = classColorBorderRow },
                 keybind    = { section = textSectionHeader,  target = keybindRow, slotSide = "right" },
-                charges    = { section = textSectionHeader,  target = chargesRow, slotSide = "left" },
+                charges    = { section = textSectionHeader,  target = chargesRow, slotSide = "right" },
             }
 
             local function NavigateToSetting(key)
@@ -665,7 +692,13 @@ initFrame:SetScript("OnEvent", function(self)
                     local region = (m.slotSide == "left") and m.target._leftRegion or m.target._rightRegion
                     if region then glowTarget = region end
                 end
-                C_Timer.After(0.15, function() PlaySettingGlow(glowTarget) end)
+                -- The glow is for the row of the build that was clicked: a row
+                -- the page pool dressed again in the meantime (a rebuild) gets none.
+                local glowGen = PoolGen(glowTarget)
+                C_Timer.After(0.15, function()
+                    if PoolGen(glowTarget) ~= glowGen then return end
+                    PlaySettingGlow(glowTarget)
+                end)
             end
 
             local hitStyle = { tightText = true }
@@ -713,6 +746,12 @@ initFrame:SetScript("OnEvent", function(self)
         -- jump to a bar-specific setting restores this exact selection first via _setActionBarKey
         -- (full reasoning: the matching _buildingSelector comment in EUI_CooldownManager_Options.lua).
         EllesmereUI._buildingSelector = { setter = EllesmereUI._setActionBarKey, key = SelectedKey() }
+        -- Undo: a step keeps this bar and undo selects it again. No name: the
+        -- page also holds rows that are the same for every bar.
+        do
+            local key = SelectedKey()
+            EllesmereUI._UndoView("bar:" .. key, function() _selectedBarKey = key end)
+        end
 
         ShowEditOverlay(SelectedKey())
 
@@ -720,6 +759,7 @@ initFrame:SetScript("OnEvent", function(self)
         --  CONTENT HEADER  (dropdown + preview)
         -------------------------------------------------------------------
         _barsHeaderBuilder = function(hdr, hdrW)
+            if EllesmereUI:GetActivePage() == PAGE_DISPLAY then _abDisplayHdr = hdr end
             local PAD = EllesmereUI.CONTENT_PAD
             local PV_PAD = 10  -- internal padding inside BuildLivePreview
             local fy = -20
@@ -734,9 +774,8 @@ initFrame:SetScript("OnEvent", function(self)
                 function() return SelectedKey() end,
                 function(v)
                     _selectedBarKey = v
-                    EllesmereUI:InvalidateContentHeaderCache()
-                    EllesmereUI:SetContentHeader(_barsHeaderBuilder)
                     -- Always force a full rebuild: visibility-only bars and StanceBar share visOnly/dataBar flags, so a conditional misses transitions.
+                    -- The rebuild builds this header as well (BuildBarDisplayPage sets it), so no header is built here first.
                     EllesmereUI:RefreshPage(true)
                     ShowEditOverlay(v)
                 end,
@@ -746,6 +785,8 @@ initFrame:SetScript("OnEvent", function(self)
                     if not IsBarEnabled(key) then return EllesmereUI.DisabledTooltip("this action bar") end
                 end
             )
+            -- Switches the bar only: no undo step (a step keeps its own bar).
+            ddBtn._undoView = true
             -- The Quick Keybind Mode key button sits KB_GAP left of the
             -- dropdown, and the two are centred as one block.
             local KB_GAP = 5
@@ -798,12 +839,19 @@ initFrame:SetScript("OnEvent", function(self)
             if not IsPreviewHintDismissed() then
                 if not _abPreviewHintFS then
                     local hintHost = CreateFrame("Frame", nil, hdr)
+                    -- Built once and held by this file across builds (each
+                    -- build moves it into its header below): out of the page pool.
+                    PoolKeep(hintHost)
                     hintHost:SetAllPoints(hdr)
                     _abPreviewHintFS = EllesmereUI.MakeFont(hintHost, 11, nil, 1, 1, 1)
                     _abPreviewHintFS:SetAlpha(0.45)
                     _abPreviewHintFS:SetText(EllesmereUI.L("Click elements to scroll to and highlight their options"))
                 end
                 _abPreviewHintFS:GetParent():SetParent(hdr)
+                _abHintHdr = hdr
+                -- The level a new host gets: a header the page pool dressed
+                -- again may have raised its kept host on the way.
+                _abPreviewHintFS:GetParent():SetFrameLevel(hdr:GetFrameLevel() + 1)
                 _abPreviewHintFS:GetParent():Show()
                 _abPreviewHintFS:ClearAllPoints()
                 _abPreviewHintFS:SetPoint("BOTTOM", hdr, "BOTTOM", 0, 17)
@@ -823,6 +871,10 @@ initFrame:SetScript("OnEvent", function(self)
         --  Build shared settings (single mode)
         -------------------------------------------------------------------
         y = BuildSharedBarSettings(parent, y)
+
+        -- ACTION BAR SPELLS, the last section: built only while the profile has
+        -- bar spells for this character (ActionBars_Options\BarSpells_Options.lua).
+        if ns.ABO_BuildBarSpells then y = ns.ABO_BuildBarSpells(parent, y) end
 
         return math.abs(y)
     end
@@ -899,11 +951,19 @@ initFrame:SetScript("OnEvent", function(self)
         getHeaderBuilder = function(pageName)
             if pageName == PAGE_DISPLAY then
                 return _barsHeaderBuilder
+            elseif pageName == PAGE_XPBAR then
+                return ns.ABO_XPHeaderBuilder()
             end
             return nil
         end,
         onPageCacheRestore = function(pageName)
             if pageName == PAGE_DISPLAY then
+                -- The ACTION BAR SPELLS section no longer matches the profile (a
+                -- spec change behind the kept page): build the page again a frame
+                -- later, once the page switch is done.
+                if ns.ABO_BarSpellsStale and ns.ABO_BarSpellsStale() then
+                    C_Timer.After(0, BarSpellsRecheck)
+                end
                 UpdatePreview()
                 ShowEditOverlay(SelectedKey())
                 local dismissed = IsPreviewHintDismissed()
@@ -913,7 +973,20 @@ initFrame:SetScript("OnEvent", function(self)
                     else
                         _abPreviewHintFS:SetAlpha(0.45)
                         _abPreviewHintFS:Show()
-                        if _abPreviewHintFS:GetParent() then _abPreviewHintFS:GetParent():Show() end
+                        local host = _abPreviewHintFS:GetParent()
+                        if host then
+                            -- The spec change handler built a bars header for
+                            -- another page and took the host along (page reuse
+                            -- gives each page its own header): back into this one.
+                            if _abDisplayHdr and _abHintHdr ~= _abDisplayHdr then
+                                _abHintHdr = _abDisplayHdr
+                                host:SetParent(_abDisplayHdr)
+                                host:SetFrameLevel(_abDisplayHdr:GetFrameLevel() + 1)
+                                _abPreviewHintFS:ClearAllPoints()
+                                _abPreviewHintFS:SetPoint("BOTTOM", _abDisplayHdr, "BOTTOM", 0, 17)
+                            end
+                            host:Show()
+                        end
                     end
                 end
                 if barsHeaderBaseH > 0 then
@@ -921,6 +994,7 @@ initFrame:SetScript("OnEvent", function(self)
                 end
             else
                 HideEditOverlay()
+                if pageName == PAGE_XPBAR then ns.ABO_XPPreviewRefresh() end
             end
         end,
         onReset     = function()
@@ -929,7 +1003,7 @@ initFrame:SetScript("OnEvent", function(self)
             if EAB.db and EAB.db.sv then
                 EAB.db.sv._capturedOnce_EAB = nil
             end
-            -- No reload here: Reset EUI Module Settings reloads after this returns.
+            -- No reload here: the Reset Settings tab reloads after this returns.
         end,
     })
 end)

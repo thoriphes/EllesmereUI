@@ -20,11 +20,19 @@ local PoolKept, PoolOwned, PoolAttach = Pool.Kept, Pool.Owned, Pool.Attach
 local PoolGen = Pool.Gen
 local PP = EllesmereUI.PanelPP
 local isRussian = GetLocale() == "ruRU"
+-- Relaxed Animations (EllesmereUI_Motion.lua); nil while the feature is off. Its
+-- setter (after _widgetInternals below) also hands it to the part files.
+local M
+-- The widget layer's Relaxed Animations helpers (one table, to keep the upvalue
+-- count down; its functions are filled in above WireDropdownScripts). Every
+-- caller tests M first, so none of them runs while the feature is off. The
+-- names are the engine's blend channels, one per kind of widget.
+local MOT = { DD = "ddHover", ROW = "rowHover", CB = "cbHover" }
 
 -- Utility functions (used heavily)
 local SolidTex         = EllesmereUI.SolidTex
 local MakeFont         = EllesmereUI.MakeFont
-local MakeBorder       = EllesmereUI.MakeBorder
+local MakeRoundedBorder = EllesmereUI.MakeRoundedBorder
 local DisablePixelSnap = EllesmereUI.DisablePixelSnap
 local RowBg            = EllesmereUI.RowBg
 local lerp             = EllesmereUI.lerp
@@ -87,6 +95,48 @@ local CB = {
     BRD_A = EllesmereUI.CB_BRD_A, ACT_BRD_A = EllesmereUI.CB_ACT_BRD_A,
 }
 
+-- The toggle's and slider's round shapes, drawn texel to pixel on a pixel
+-- layer (EllesmereUI_RoundedCorners.lua; packed into a table to reduce the
+-- upvalue count). Each fit sizes its art in whole pixels for the layer's
+-- scale and sets a piece again only when its size moved.
+local PX = {
+    Layer = EllesmereUI.MakePixelLayer,
+    Pill = EllesmereUI.SetPillArt,
+    Circle = EllesmereUI.SetCircleArt,
+}
+-- Toggle: the track's width and height, the knob's pad and size (two pads
+-- off the height keep its parity, so the knob sits centred on a whole
+-- pixel); L.apply re-places the knob.
+function PX.ToggleFit(L, k)
+    local w, h = L.parent:GetSize()
+    local hp, wp = math.floor(h * k + 0.5), math.floor(w * k + 0.5)
+    local pad = math.max(1, math.floor(L.pad * k + 0.5))
+    if hp == L.hp and wp == L.wp and pad == L.padPx then return end
+    L.hp, L.wp, L.padPx = hp, wp, pad
+    local d = math.max(2, hp - 2 * pad)
+    L.d = d
+    PX.Pill(L.track, hp)
+    PX.Circle(L.knob, d)
+    L.knob:SetSize(d, d)
+    L.apply()
+end
+-- Slider: the track and fill pills' height and the thumb's circle (its
+-- texture and the blocker behind it, on the thumb in the track's units).
+function PX.SliderFit(L, k)
+    local h = math.floor(L.trackRef:GetHeight() * k + 0.5)
+    if h ~= L.hp then
+        L.hp = h
+        PX.Pill(L.track, h)
+        PX.Pill(L.fill, h)
+    end
+    local d = math.floor(L.thumbRef:GetWidth() * k + 0.5)
+    if d ~= L.d then
+        L.d = d
+        PX.Circle(L.thumb, d)
+        PX.Circle(L.blocker, d)
+    end
+end
+
 -------------------------------------------------------------------------------
 
 --  BuildToggleControl(parent, frameLevel, getValue, setValue, opts)
@@ -103,9 +153,11 @@ local function BuildToggleControl(parent, frameLevel, getValue, setValue, opts)
     do
         local _s = setValue
         setValue = function(...)
+            local u = EllesmereUI._UndoBegin(parent, getValue, _s, "toggle")
             local snap = EllesmereUI._SOAttribution(parent)
             _s(...)
             EllesmereUI._NotifySettingWrite(parent, snap)
+            if u then EllesmereUI._UndoEnd(u) end
         end
     end
     do local _r = setValue; setValue = function(...) _r(...); EllesmereUI._settingsChanged = true end end
@@ -139,70 +191,41 @@ local function BuildToggleControl(parent, frameLevel, getValue, setValue, opts)
     RealPP.Size(toggle, TOGGLE_W, TOGGLE_H)
     toggle:SetFrameLevel(frameLevel)
 
-    local tBg = SolidTex(toggle, "BACKGROUND", offTR, offTG, offTB, offTA)
-    DisablePixelSnap(tBg)
-    tBg:SetAllPoints()
-
-    -- PanelPP for knob offsets: SetPoint coords are relative to the toggle (panel coordinate space).
-    local PanelPP = EllesmereUI.PanelPP or RealPP
-    local snappedPad = PanelPP.Scale(KNOB_PAD)
-
-    local knob = toggle:CreateTexture(nil, "ARTWORK")
-    DisablePixelSnap(knob)
-    knob:SetColorTexture(offKR, offKG, offKB, offKA)
-
-    -- Two-point vertical anchoring: knob top/bottom sit exactly snappedPad from the track edges (no independent size calc); width is set explicitly from snapped track height minus the two pads so the knob stays square.
-    local snappedTrackH = PanelPP.Scale(TOGGLE_H)
-    local snappedTrackW = PanelPP.Scale(TOGGLE_W)
-    local knobSz = snappedTrackH - snappedPad * 2
-
-    -- OFF = left edge, ON = right edge. Raw offsets, no PP.Scale. POS_ON is computed at SetKnobPos time from the toggle's actual rendered width so it matches the real right edge despite any RealPP/PanelPP scale mismatch.
-    local POS_OFF = snappedPad
-    local POS_ON  = 0  -- computed dynamically in SetKnobPos
-
-    -- Raw SetPoint (bypass PP snapping); TOPLEFT + BOTTOMLEFT with explicit width gives an equal vertical gap.
-    local function SetKnobPos(xOff)
-        knob:ClearAllPoints()
-        knob:SetPoint("TOPLEFT", toggle, "TOPLEFT", xOff, -snappedPad)
-        knob:SetPoint("BOTTOMLEFT", toggle, "BOTTOMLEFT", xOff, snappedPad)
-        knob:SetWidth(knobSz)
-    end
-
-    local function GetPosOn()
-        local w = toggle:GetWidth()
-        if w and w > 0 then
-            return w - snappedPad - knobSz
-        end
-        return snappedTrackW - snappedPad - knobSz
-    end
+    -- The track (a pill) and the knob (a circle) are white art on a pixel
+    -- layer, colored through their vertex color: round edges crisp at every
+    -- Window Scale, the knob placed in whole pixels (PX.ToggleFit sizes them).
+    local L = PX.Layer(toggle, PX.ToggleFit)
+    local layer = L._frame
+    local tBg = layer:CreateTexture(nil, "BACKGROUND")
+    tBg:SetAllPoints(layer)
+    local knob = layer:CreateTexture(nil, "ARTWORK")
+    L.track, L.knob, L.pad = tBg, knob, KNOB_PAD
 
     local animProgress = getValue() and 1 or 0
     local animTarget   = animProgress
     local ANIM_DUR = 0.075
 
+    -- OFF = the knob one pad in from the left edge, ON = one pad in from the
+    -- right, in whole pixels between them.
     local function ApplyVisual(p)
-        local posOn = GetPosOn()
-        local xOff = lerp(POS_OFF, posOn, p)
-        -- Round mid-animation only; at endpoints use pre-snapped values so effective-scale rounding can't shift the knob.
-        if p > 0 and p < 1 then
-            local es = toggle:GetEffectiveScale()
-            if es and es > 0 then
-                xOff = math.floor(xOff * es + 0.5) / es
-            end
+        local pad = L.padPx
+        if pad then
+            knob:ClearAllPoints()
+            knob:SetPoint("TOPLEFT", layer, "TOPLEFT", math.floor(lerp(pad, L.wp - pad - L.d, p) + 0.5), -pad)
         end
-        SetKnobPos(xOff)
-        tBg:SetColorTexture(
+        tBg:SetVertexColor(
             lerp(offTR, ELLESMERE_GREEN.r, p),
             lerp(offTG, ELLESMERE_GREEN.g, p),
             lerp(offTB, ELLESMERE_GREEN.b, p),
             lerp(offTA, onTA, p))
-        knob:SetColorTexture(
+        knob:SetVertexColor(
             lerp(offKR, onKR, p),
             lerp(offKG, onKG, p),
             lerp(offKB, onKB, p),
             lerp(offKA, onKA, p))
-        DisablePixelSnap(knob)
     end
+    L.apply = function() ApplyVisual(animProgress) end
+    L:Fit()
     ApplyVisual(animProgress)
 
     -- The click handlers stand down after the setter when it rebuilt the page and
@@ -219,6 +242,23 @@ local function BuildToggleControl(parent, frameLevel, getValue, setValue, opts)
         end)
     else
         local function AnimOnUpdate(self, elapsed)
+            -- Relaxed Animations: the glide the click started runs over the
+            -- engine's knob time, eased out, from where the knob stood (the
+            -- track's color follows the same progress; nil while off).
+            local from = M and M.KNOB_DUR and self._mKnob
+            if from then
+                local t = self._mKnobT + elapsed / M.KNOB_DUR
+                if t >= 1 then
+                    animProgress = animTarget
+                    self._mKnob = nil
+                    self:SetScript("OnUpdate", nil)
+                else
+                    self._mKnobT = t
+                    animProgress = from + (animTarget - from) * M.Out(t)
+                end
+                ApplyVisual(animProgress)
+                return
+            end
             local dir = (animTarget == 1) and 1 or -1
             animProgress = animProgress + dir * (elapsed / ANIM_DUR)
             if (dir == 1 and animProgress >= 1) or (dir == -1 and animProgress <= 0) then
@@ -233,6 +273,9 @@ local function BuildToggleControl(parent, frameLevel, getValue, setValue, opts)
             setValue(v)
             if PoolGen(toggle) ~= g then return end
             animTarget = v and 1 or 0
+            -- Relaxed Animations: the eased glide starts where the knob stands
+            -- (a click during a glide turns it from there; nil while off).
+            if M and M.KNOB_DUR then toggle._mKnob, toggle._mKnobT = animProgress, 0 end
             toggle:SetScript("OnUpdate", AnimOnUpdate)
         end)
     end
@@ -251,27 +294,30 @@ end
 
 -------------------------------------------------------------------------------
 
---  BuildCheckboxControl(parent, frameLevel) -- box + border + checkmark texture
+--  BuildCheckboxControl(parent, frameLevel[, pp]) -- box + border + checkmark texture
+--  pp: pixel grid, default PanelPP; frames outside the panel pass EllesmereUI.PP.
 --  Returns: box (Frame), check (Texture), boxBorder, applyVisual (fn)
 --  applyVisual(isOn, isHovering) updates colors/visibility.
 -------------------------------------------------------------------------------
-local function BuildCheckboxControl(parent, frameLevel)
-    local RealPP = EllesmereUI.PP
+local function BuildCheckboxControl(parent, frameLevel, pp)
+    pp = pp or PP
     local BOX_SZ  = 18
     local BOX_PAD = 2
 
     local box = CreateFrame("Frame", nil, parent)
-    RealPP.Size(box, BOX_SZ, BOX_SZ)
+    pp.Size(box, BOX_SZ, BOX_SZ)
     box:SetFrameLevel(frameLevel)
 
     local boxBg = SolidTex(box, "BACKGROUND", CB.BOX_R, CB.BOX_G, CB.BOX_B, 1)
     DisablePixelSnap(boxBg)
     boxBg:SetAllPoints()
-    local boxBorder = MakeBorder(box, BORDER_R, BORDER_G, BORDER_B, CB.BRD_A, PP)
+    local boxBorder = MakeRoundedBorder(box, BORDER_R, BORDER_G, BORDER_B, CB.BRD_A, boxBg)
 
     local check = SolidTex(box, "ARTWORK", ELLESMERE_GREEN.r, ELLESMERE_GREEN.g, ELLESMERE_GREEN.b, 1)
     DisablePixelSnap(check)
-    RealPP.SetInside(check, box, BOX_PAD, BOX_PAD)
+    pp.SetInside(check, box, BOX_PAD, BOX_PAD)
+    -- The outline's radius less the inset, so the fill's corners follow it.
+    EllesmereUI.RoundBody(box, check, 2)
 
     local function ApplyVisual(isOn, isHovering)
         check:SetColorTexture(ELLESMERE_GREEN.r, ELLESMERE_GREEN.g, ELLESMERE_GREEN.b, 1)
@@ -282,6 +328,8 @@ local function BuildCheckboxControl(parent, frameLevel)
         else
             check:Hide()
             local a = isHovering and 1 or 0.8
+            -- Relaxed Animations: an eased hover hands its mix (0 to 1) here.
+            if M and type(isHovering) == "number" then a = 0.8 + 0.2 * isHovering end
             boxBg:SetColorTexture(CB.BOX_R, CB.BOX_G, CB.BOX_B, 1 * a)
             boxBorder:SetColor(BORDER_R, BORDER_G, BORDER_B, CB.BRD_A * a)
         end
@@ -449,18 +497,23 @@ local function IsDividerKey(key)
     return type(key) == "string" and key:match("^%-%-%-") ~= nil
 end
 
--- Build a dropdown popup menu + item buttons; returns { menu, menuItems, refresh }. ddBtn = button the menu hangs off; menuW = menu pixel width; order = key array; values = { key = displayName } (displayName: string or { text=..., note=... }); ddLbl = label FontString updated on selection; style = "wide"/"regular" (WD_ vs RD_ colours).
+-- Build a dropdown popup menu + item buttons; returns { menu, menuItems, refresh }. ddBtn = button the menu hangs off; menuW = menu pixel width; order = key array; values = { key = displayName } (displayName: string or { text=..., note=... }); ddLbl = label FontString updated on selection; style = "wide"/"regular" (WD_ vs RD_ colors).
 local DD_MAX_HEIGHT = 200
 
 local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue, ddLbl, style, disabledValuesFn)
     do
         local _r = setValue
         setValue = function(...)
+            local u = EllesmereUI._UndoBegin(ddBtn, getValue, _r, "dropdown", values)
             -- Spec Overrides auto-capture (see BuildToggleControl): dropdown button sits inside the host slot's region.
             local snap = EllesmereUI._SOAttribution(ddBtn)
+            -- The slot's Apply to link stays a few seconds after the pick (read before
+            -- the setter, which may rebuild the page).
+            EllesmereUI._SyncPickNotice(ddBtn)
             _r(...)
             EllesmereUI._settingsChanged = true
             EllesmereUI._NotifySettingWrite(ddBtn, snap)
+            if u then EllesmereUI._UndoEnd(u) end
         end
     end
     local isWide = (style == "wide")
@@ -470,7 +523,7 @@ local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue
         if _noLoc or type(s) ~= 'string' then return s end
         return EllesmereUI.L(s)
     end
-    -- Menu bg/border: same colours for both styles (DD_BTN with menu-specific alpha)
+    -- Menu bg/border: same colors for both styles (DD_BTN with menu-specific alpha)
     local _menuOpts = values._menuOpts
     local _moIcon = _menuOpts and _menuOpts.icon
     local _moIconAtlas = _menuOpts and _menuOpts.iconAtlas
@@ -483,14 +536,16 @@ local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue
     local _moMaxTextPct = _menuOpts and _menuOpts.maxTextWidthPct
     local _moOnItemHover = _menuOpts and _menuOpts.onItemHover
     local _moOnItemLeave = _menuOpts and _menuOpts.onItemLeave
-    -- Caption font override ({ path, size, flags }) and native atlas icon colours, so a
+    -- Caption font override ({ path, size, flags }) and native atlas icon colors, so a
     -- menu can match the UI it opens from (e.g. the CDM options' own flyouts).
     local _moLabelFont = _menuOpts and _menuOpts.labelFont
     local _moIconNative = _menuOpts and _menuOpts.iconNativeColor
     -- Optional in-menu search box (_menuOpts.searchable): filter field hides non-matching items and repositions the rest. Flat lists only (no subnav, no dividers).
     local _moSearchable = _menuOpts and _menuOpts.searchable
     local SEARCH_H = 26
-    local searchPad = _moSearchable and (SEARCH_H + 8) or 0
+    -- The search field is the list's flush first row (inside the 1 unit border,
+    -- a divider as its last unit); the rows below keep their 4-unit top gap.
+    local searchPad = _moSearchable and (SEARCH_H + 4) or 0
     local searchEdit, searchPlaceholder
     local searchResetScroll  -- assigned inside the scrolling branch; nil otherwise
     local padInit, padStepSync, padReveal  -- controller helpers: padInit (scrolling branch only) builds the other two on first use
@@ -520,29 +575,34 @@ local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue
         menu:SetPoint("TOPLEFT", ddBtn, "BOTTOMLEFT", 0, -2)
     end
     menu:Hide()
-    SolidTex(menu, "BACKGROUND", mBgR, mBgG, mBgB, mBgA):SetAllPoints()
-    MakeBorder(menu, mBrR, mBrG, mBrB, mBrA, PP)
+    local menuBg = SolidTex(menu, "BACKGROUND", mBgR, mBgG, mBgB, mBgA)
+    menuBg:SetAllPoints()
+    menu._ddBrd = MakeRoundedBorder(menu, mBrR, mBrG, mBrB, mBrA, menuBg, nil, true)
 
     if _moSearchable then
         -- Options panel is Expressway-locked by design; EllesmereUI.EXPRESSWAY is locale-aware (CJK/Cyrillic get the system glyph font). The user's global font intentionally never restyles the settings UI.
         local fontPath = (_moLabelFont and _moLabelFont[1]) or EllesmereUI.EXPRESSWAY or "Fonts\\FRIZQT__.TTF"
         searchEdit = CreateFrame("EditBox", nil, menu)
-        searchEdit:SetSize(menuW - 16, SEARCH_H)
-        searchEdit:SetPoint("TOP", menu, "TOP", 0, -4)
+        searchEdit:SetPoint("TOPLEFT", menu, "TOPLEFT", 1, -1)
+        searchEdit:SetPoint("TOPRIGHT", menu, "TOPRIGHT", -1, -1)
+        searchEdit:SetHeight(searchPad - 1)
         searchEdit:SetFrameLevel(menu:GetFrameLevel() + 4)
         searchEdit:SetFont(fontPath, 11, "")
         searchEdit:SetTextColor(1, 1, 1, 0.9)
         searchEdit:SetJustifyH("LEFT")
         searchEdit:SetAutoFocus(false)
         searchEdit:SetMaxLetters(30)
-        searchEdit:SetTextInsets(4, 4, 0, 0)
-        local sBg = searchEdit:CreateTexture(nil, "BACKGROUND")
-        sBg:SetAllPoints()
-        sBg:SetColorTexture(0, 0, 0, 0.4)
+        -- Text at the row labels' x (rows sit 1 unit in, labels 10 into a row).
+        searchEdit:SetTextInsets(10, 10, 0, 0)
+        local sDiv = searchEdit:CreateTexture(nil, "ARTWORK")
+        sDiv:SetHeight(1)
+        sDiv:SetPoint("BOTTOMLEFT", searchEdit, "BOTTOMLEFT", 0, 0)
+        sDiv:SetPoint("BOTTOMRIGHT", searchEdit, "BOTTOMRIGHT", 0, 0)
+        sDiv:SetColorTexture(1, 1, 1, 0.10)
         searchPlaceholder = searchEdit:CreateFontString(nil, "OVERLAY")
         searchPlaceholder:SetFont(fontPath, 11, "")
         searchPlaceholder:SetTextColor(0.5, 0.5, 0.5, 0.6)
-        searchPlaceholder:SetPoint("LEFT", searchEdit, "LEFT", 4, 0)
+        searchPlaceholder:SetPoint("LEFT", searchEdit, "LEFT", 10, 0)
         searchPlaceholder:SetText(EllesmereUI.L("Search..."))
         searchEdit:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
     end
@@ -601,8 +661,9 @@ local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue
                 flyout:SetClampedToScreen(true)
                 flyout:SetSize(menuW, 10)
                 flyout:Hide()
-                SolidTex(flyout, 'BACKGROUND', mBgR, mBgG, mBgB, mBgA):SetAllPoints()
-                MakeBorder(flyout, mBrR, mBrG, mBrB, mBrA, PP)
+                local flyBg = SolidTex(flyout, 'BACKGROUND', mBgR, mBgG, mBgB, mBgA)
+                flyBg:SetAllPoints()
+                MakeRoundedBorder(flyout, mBrR, mBrG, mBrB, mBrA, flyBg, nil, true)
                 item._flyout = flyout
                 if not menu._flyouts then menu._flyouts = {} end
                 menu._flyouts[#menu._flyouts + 1] = flyout
@@ -626,7 +687,7 @@ local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue
                         flyoutTimer = nil
                     end)
                 end
-                local fH = 4
+                local fH, fW = 4, menuW
                 -- This populate's rows (the flyout also keeps idle rows an earlier populate parked).
                 local flyRows = {}
                 item._flyoutRows = flyRows
@@ -644,6 +705,7 @@ local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue
                         cLbl:SetPoint('LEFT', ci, 'LEFT', 10, 0)
                         cLbl:SetText(TR(childText))
                         cLbl:SetJustifyH('LEFT')
+                        local rowW = cLbl:GetStringWidth() + 22
                         if sn.icon then
                             local iconPath, l, r, t, b = sn.icon(childKey)
                             if iconPath then
@@ -653,8 +715,10 @@ local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue
                                 ico:SetTexture(iconPath)
                                 if l then ico:SetTexCoord(l, r, t, b) end
                                 cLbl:SetPoint('RIGHT', ico, 'LEFT', -4, 0)
+                                rowW = rowW + icoSz + 4
                             end
                         end
+                        if rowW > fW then fW = rowW end
                         local cHl = SolidTex(ci, 'ARTWORK', 1, 1, 1, 1); cHl:SetAlpha(0)
                         cHl:SetAllPoints()
                         ci._key = childKey
@@ -696,13 +760,17 @@ local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue
                         fH = fH + (sn.itemHeight or 26)
                     end
                 end
-                flyout:SetHeight(fH + 4)
+                flyout:SetSize(fW, fH + 4)
 
                 item:SetScript('OnEnter', function()
                     iLbl:SetTextColor(1, 1, 1, 1)
                     arrowTex:SetAlpha(1)
                     iHl:SetAlpha(DD_ITEM_HL_A)
                     if flyoutTimer then flyoutTimer:Cancel(); flyoutTimer = nil end
+                    -- Close the previous flyout now; its delayed close would leave it under this one.
+                    for _, fo in ipairs(menu._flyouts) do
+                        if fo ~= flyout then fo:Hide() end
+                    end
                     flyout:ClearAllPoints()
                     flyout:SetPoint('TOPLEFT', item, 'TOPRIGHT', 2, 0)
                     flyout:Show()
@@ -766,7 +834,7 @@ local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue
                     if tile then bgTex:SetHorizTile(true); bgTex:SetVertTile(true) end
                     bgTex:SetAlpha(0.45)
                     if bgLook and bgLook.tint then
-                        -- Alpha rides the colour write (one alpha channel per texture).
+                        -- Alpha rides the color write (one alpha channel per texture).
                         local t = bgLook.tint
                         bgTex:SetVertexColor(t[1], t[2], t[3], 0.45)
                     elseif _moBgVertexColor then
@@ -790,6 +858,14 @@ local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue
                 local EG = EllesmereUI.ELLESMERE_GREEN
                 iLbl:SetTextColor(EG.r, EG.g, EG.b, 0.8)
                 item._isAction = true  -- Refresh keeps the accent across menu opens
+            elseif _menuOpts and _menuOpts.labelColor then
+                -- Optional .labelColor(key) -> r, g, b[, a]: the label's idle color;
+                -- hover shows the same hue at full alpha, Refresh restores it.
+                local lr, lg, lb, la = _menuOpts.labelColor(key)
+                if lr then
+                    item._lblColor = { lr, lg, lb, la or 1 }
+                    iLbl:SetTextColor(lr, lg, lb, la or 1)
+                end
             end
             -- Optional icon, three sources: _menuOpts.icon(key) -> texture path (+ texcoord); .iconAtlas(key) -> atlas name; .iconPressedAtlas(key) -> pressed-state atlas. With .iconOnClick the icon becomes a clickable Button on its own frame level so clicks don't reach the item's OnClick.
             local _haveAtlas = _moIconAtlas and _moIconAtlas(key) or nil
@@ -798,11 +874,25 @@ local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue
                 _iconPath, _il, _ir, _it, _ib = _moIcon(key)
             end
             if _haveAtlas or _iconPath then
-                local icoSz = _moItemH - 8
+                -- Optional, both icon kinds: .iconSize(key) -> edge length (default row
+                -- height - 8), .iconColor(key) -> r, g, b[, a] idle tint (hover: alpha 1),
+                -- .iconInset -> right inset, number or fn(key). Unset, the inset is 6;
+                -- with .iconClearScroll it moves clear of the scrollbar when the menu scrolls.
+                local icoSz = (_menuOpts and _menuOpts.iconSize and _menuOpts.iconSize(key)) or (_moItemH - 8)
+                local icoInset = _menuOpts and _menuOpts.iconInset
+                if type(icoInset) == "function" then icoInset = icoInset(key) end
+                item._icoClearScroll = icoInset == nil and _menuOpts and _menuOpts.iconClearScroll or nil
+                icoInset = icoInset or 6
+                if _menuOpts and _menuOpts.iconColor then
+                    local cr, cg, cb, ca = _menuOpts.iconColor(key)
+                    if cr then item._icoColor = { cr, cg, cb, ca or 1 } end
+                end
+                local icoC = item._icoColor
                 if _moIconOnClick then
                     local iconBtn = CreateFrame("Button", nil, item)
                     iconBtn:SetSize(icoSz, icoSz)
-                    iconBtn:SetPoint("RIGHT", item, "RIGHT", -6, 0)
+                    iconBtn:SetPoint("RIGHT", item, "RIGHT", -icoInset, 0)
+                    item._icon = iconBtn
                     iconBtn:SetFrameLevel(item:GetFrameLevel() + 2)
                     if _haveAtlas then
                         iconBtn:SetNormalAtlas(_haveAtlas)
@@ -811,43 +901,57 @@ local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue
                             iconBtn:SetPushedAtlas(pressedAtlas)
                         end
                         iconBtn:SetHighlightAtlas(_haveAtlas)
-                        -- Atlas icons carry an intrinsic colour; SetVertexColor only scales it, so desaturate first, then tint to #929292
-                        -- (skipped when the menu keeps native colours).
+                        -- Atlas icons carry an intrinsic color; SetVertexColor only scales it, so desaturate first, then tint to #929292
+                        -- (skipped when the menu keeps native colors).
                         local _nr, _ng, _nb = 0.573, 0.573, 0.573
                         local nrmTex = iconBtn:GetNormalTexture()
                         if nrmTex and not _moIconNative then
                             if nrmTex.SetDesaturated then nrmTex:SetDesaturated(true) end
                             nrmTex:SetVertexColor(_nr, _ng, _nb, 1)
                         end
+                        if nrmTex and icoC then nrmTex:SetVertexColor(icoC[1], icoC[2], icoC[3], icoC[4]) end
                         local psdTex = iconBtn:GetPushedTexture()
                         if psdTex and not _moIconNative then
                             if psdTex.SetDesaturated then psdTex:SetDesaturated(true) end
                             psdTex:SetVertexColor(_nr, _ng, _nb, 1)
                         end
+                        if psdTex and icoC then psdTex:SetVertexColor(icoC[1], icoC[2], icoC[3], 1) end
                         local hlTex = iconBtn:GetHighlightTexture()
                         if hlTex then
                             if not _moIconNative then
                                 if hlTex.SetDesaturated then hlTex:SetDesaturated(true) end
                                 hlTex:SetVertexColor(_nr, _ng, _nb, 1)
                             end
+                            if icoC then hlTex:SetVertexColor(icoC[1], icoC[2], icoC[3], 1) end
                             hlTex:SetAlpha(0.4)
                         end
                     else
                         local ico = iconBtn:CreateTexture(nil, "ARTWORK")
+                        EllesmereUI.SkipListClip(ico)
                         ico:SetAllPoints()
                         ico:SetTexture(_iconPath)
                         if _il then ico:SetTexCoord(_il, _ir, _it, _ib) end
-                        ico:SetVertexColor(0.8, 0.8, 0.8, 1)
+                        if icoC then
+                            ico:SetVertexColor(icoC[1], icoC[2], icoC[3], icoC[4])
+                        else
+                            ico:SetVertexColor(0.8, 0.8, 0.8, 1)
+                        end
                         iconBtn._ico = ico
                     end
                     iconBtn:SetScript("OnEnter", function()
-                        if iconBtn._ico then iconBtn._ico:SetVertexColor(1, 1, 1, 1) end
+                        if iconBtn._ico then
+                            if icoC then iconBtn._ico:SetVertexColor(icoC[1], icoC[2], icoC[3], 1)
+                            else iconBtn._ico:SetVertexColor(1, 1, 1, 1) end
+                        end
                         if _moIconTooltip then
                             ShowWidgetTooltip(iconBtn, _moIconTooltip(key))
                         end
                     end)
                     iconBtn:SetScript("OnLeave", function()
-                        if iconBtn._ico then iconBtn._ico:SetVertexColor(0.8, 0.8, 0.8, 1) end
+                        if iconBtn._ico then
+                            if icoC then iconBtn._ico:SetVertexColor(icoC[1], icoC[2], icoC[3], icoC[4])
+                            else iconBtn._ico:SetVertexColor(0.8, 0.8, 0.8, 1) end
+                        end
                         if _moIconTooltip then HideWidgetTooltip() end
                     end)
                     iconBtn:SetScript("OnClick", function()
@@ -856,19 +960,22 @@ local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue
                     iLbl:SetPoint("RIGHT", iconBtn, "LEFT", -4, 0)
                 else
                     local ico = item:CreateTexture(nil, "ARTWORK")
+                    EllesmereUI.SkipListClip(ico)
                     -- _menuOpts.iconWidth(key) allows non-square icons; default square.
                     ico:SetSize((_menuOpts and _menuOpts.iconWidth and _menuOpts.iconWidth(key)) or icoSz, icoSz)
-                    ico:SetPoint("RIGHT", item, "RIGHT", -6, 0)
+                    ico:SetPoint("RIGHT", item, "RIGHT", -icoInset, 0)
+                    item._icon, item._icoTex = ico, ico
                     if _haveAtlas then
                         ico:SetAtlas(_haveAtlas)
                     else
                         ico:SetTexture(_iconPath)
                         if _il then ico:SetTexCoord(_il, _ir, _it, _ib) end
                     end
+                    if icoC then ico:SetVertexColor(icoC[1], icoC[2], icoC[3], icoC[4]) end
                     iLbl:SetPoint("RIGHT", ico, "LEFT", -4, 0)
                 end
             end
-            local iNote  -- annotation: smaller font, 75% alpha, same colour
+            local iNote  -- annotation: smaller font, 75% alpha, same color
             if noteText then
                 iNote = MakeFont(item, 11, nil, TEXT_DIM_R, TEXT_DIM_G, TEXT_DIM_B, TEXT_DIM_A)
                 iNote:SetAlpha(0.75)
@@ -890,7 +997,15 @@ local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue
                         return
                     end
                 end
-                iLbl:SetTextColor(1, 1, 1, 1)
+                -- Relaxed Animations: the hover look eases in (nil while off).
+                if M and MOT.RowEase(item, 1) then
+                    if _moOnItemHover then _moOnItemHover(key, item) end
+                    return
+                end
+                local lc = item._lblColor
+                if lc then iLbl:SetTextColor(lc[1], lc[2], lc[3], 1) else iLbl:SetTextColor(1, 1, 1, 1) end
+                local ic = item._icoColor
+                if ic and item._icoTex then item._icoTex:SetVertexColor(ic[1], ic[2], ic[3], 1) end
                 if iNote then iNote:SetTextColor(1, 1, 1, 1) end
                 iHl:SetAlpha(DD_ITEM_HL_A)
                 -- Second arg (item frame) is additive: (key)-only handlers ignore it; others use it to anchor tooltips.
@@ -898,12 +1013,22 @@ local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue
             end)
             item:SetScript("OnLeave", function()
                 if disabledValuesFn and disabledValuesFn(key) then HideWidgetTooltip(); return end
+                -- Relaxed Animations: the rest look eases back (nil while off).
+                if M and MOT.RowEase(item, 0, (item._key == getValue()) and DD_ITEM_SEL_A or 0) then
+                    if _moOnItemLeave then _moOnItemLeave(key, item) end
+                    return
+                end
                 if dnAction then
                     local EG = EllesmereUI.ELLESMERE_GREEN
                     iLbl:SetTextColor(EG.r, EG.g, EG.b, 0.8)
+                elseif item._lblColor then
+                    local lc = item._lblColor
+                    iLbl:SetTextColor(lc[1], lc[2], lc[3], lc[4])
                 else
                     iLbl:SetTextColor(TEXT_DIM_R, TEXT_DIM_G, TEXT_DIM_B, TEXT_DIM_A)
                 end
+                local ic = item._icoColor
+                if ic and item._icoTex then item._icoTex:SetVertexColor(ic[1], ic[2], ic[3], ic[4]) end
                 if iNote then iNote:SetTextColor(TEXT_DIM_R, TEXT_DIM_G, TEXT_DIM_B, TEXT_DIM_A) end
                 iHl:SetAlpha((item._key == getValue()) and DD_ITEM_SEL_A or 0)
                 if _moOnItemLeave then _moOnItemLeave(key, item) end
@@ -912,7 +1037,7 @@ local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue
                 if disabledValuesFn and disabledValuesFn(key) then return end
                 if dnAction then
                     menu:Hide()
-                    dnAction()
+                    dnAction(ddBtn)
                     return
                 end
                 -- The label write stands down when the setter rebuilt the page and the label was
@@ -943,12 +1068,29 @@ local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue
         menu:SetHeight((_menuOpts and _menuOpts.maxHeight or DD_MAX_HEIGHT) + searchPad)
 
         local sf = CreateFrame("ScrollFrame", nil, menu)
-        sf:SetPoint("TOPLEFT", menu, "TOPLEFT", 0, -searchPad)
-        sf:SetPoint("BOTTOMRIGHT", menu, "BOTTOMRIGHT", 0, 0)
+        -- inset: the controller step strips' height (0 without them). An edge
+        -- the scroll area would touch keeps 1 unit, so a scrolled row's text
+        -- (no mask takes a font string) stops at the border instead of
+        -- running over it.
+        local function PlaceScroll(inset)
+            local top = searchPad + inset
+            sf:SetPoint("TOPLEFT", menu, "TOPLEFT", 0, -(top > 0 and top or 1))
+            sf:SetPoint("BOTTOMRIGHT", menu, "BOTTOMRIGHT", 0, inset > 0 and inset or 1)
+        end
+        PlaceScroll(0)
         sf:SetFrameLevel(menu:GetFrameLevel() + 1)
         sf:EnableMouseWheel(true)
         sf:SetScrollChild(innerContainer)
         innerContainer:SetWidth(menuW)
+        -- The track below sits 4-8px in from the right: icons of a menu with
+        -- .iconClearScroll move to 10 so they clear it; an explicit .iconInset stays.
+        for i = 1, #menuItems do
+            local it = menuItems[i]
+            if it._icon and it._icoClearScroll then
+                it._icon:ClearAllPoints()
+                it._icon:SetPoint("RIGHT", it, "RIGHT", -10, 0)
+            end
+        end
 
         -- Thin scrollbar track (4px, right side; matches main panel style)
         local ddTrack = CreateFrame("Frame", nil, sf)
@@ -1079,9 +1221,7 @@ local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue
                     padDown = MakePadStep(1, "BOTTOM", 0)
                 end
                 padUp:SetShown(show); padDown:SetShown(show)
-                local inset = show and PAD_STEP_H or 0
-                sf:SetPoint("TOPLEFT", menu, "TOPLEFT", 0, -searchPad - inset)
-                sf:SetPoint("BOTTOMRIGHT", menu, "BOTTOMRIGHT", 0, inset)
+                PlaceScroll(show and PAD_STEP_H or 0)
             end
 
             -- Controller cursor: scroll the row it is about to land on into view;
@@ -1206,6 +1346,8 @@ local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue
     local function Refresh()
         local cur = getValue()
         for _, item in ipairs(menuItems) do
+            -- Relaxed Animations: a running hover ease stops before the paint (nil while off).
+            if M then MOT.RowSnap(item) end
             local off = disabledValuesFn and disabledValuesFn(item._key)
             -- Subnav parent: highlight if cur is one of its child keys
             if item._isSubnavParent then
@@ -1223,9 +1365,18 @@ local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue
             else
                 item._highlight:SetAlpha((item._key == cur and not off) and DD_ITEM_SEL_A or 0)
                 item._label:SetAlpha(1)
+                -- A disabled row dims its icon too (alpha only, its color stays).
+                if item._icoTex then item._icoTex:SetAlpha(off and 0.25 or 1) end
                 if item._isAction then
-                    local EG = EllesmereUI.ELLESMERE_GREEN
-                    item._label:SetTextColor(EG.r, EG.g, EG.b, 0.8)
+                    if off then
+                        item._label:SetTextColor(TEXT_DIM_R, TEXT_DIM_G, TEXT_DIM_B, 0.18)
+                    else
+                        local EG = EllesmereUI.ELLESMERE_GREEN
+                        item._label:SetTextColor(EG.r, EG.g, EG.b, 0.8)
+                    end
+                elseif item._lblColor then
+                    local lc = item._lblColor
+                    item._label:SetTextColor(lc[1], lc[2], lc[3], off and 0.18 or lc[4])
                 else
                     item._label:SetTextColor(TEXT_DIM_R, TEXT_DIM_G, TEXT_DIM_B, off and 0.18 or TEXT_DIM_A)
                 end
@@ -1268,29 +1419,238 @@ local function BuildDropdownMenu(ddBtn, menuW, order, values, getValue, setValue
     return menu, menuItems, Refresh
 end
 
+-- EllesmereUI.SeatDropdownMenu(menu): a list hangs off its button, so a button
+-- on a half pixel (a centred header dropdown) put every row and caption on one
+-- too. Call after the list's scale is set: nudges its anchor so its top left
+-- corner lands on a whole screen pixel. The caller's own offsets stay the base,
+-- so repeated opens never drift.
+do
+    local floor, abs = math.floor, math.abs
+    function EllesmereUI.SeatDropdownMenu(menu)
+        -- Relaxed Animations: a shown list fades in through the engine's shared
+        -- group (a pooled frame owns none). A list seated before its show is
+        -- faded by its caller once shown.
+        if M then M.ArriveShared(menu, "menu") end
+        if menu:GetNumPoints() ~= 1 then return end
+        local pt, rel, rpt, x, y = menu:GetPoint(1)
+        -- Not the offsets this function set (read back as floats): the caller
+        -- anchored the list again, so those are the new base.
+        local sx, sy = menu._seatedX, menu._seatedY
+        if not sx or abs(x - sx) > 0.01 or abs(y - sy) > 0.01 then
+            menu._seatX, menu._seatY = x, y
+        end
+        x, y = menu._seatX, menu._seatY
+        menu:SetPoint(pt, rel, rpt, x, y)
+        local l, t = menu:GetLeft(), menu:GetTop()
+        local k = menu:GetEffectiveScale() / EllesmereUI.PP.perfect
+        if l and t and k > 0 and not (issecretvalue(l) or issecretvalue(t)) then
+            l, t = l * k, t * k
+            x, y = x + (floor(l + 0.5) - l) / k, y + (floor(t + 0.5) - t) / k
+            menu:SetPoint(pt, rel, rpt, x, y)
+        end
+        menu._seatedX, menu._seatedY = x, y
+    end
+end
+
+-------------------------------------------------------------------------------
+--  Relaxed Animations in the widget layer (EllesmereUI_Motion.lua). Reached
+--  only through a caller that tested M, so none of it runs while the feature
+--  is off. A widget's state lives in a field of our own frame, made at its
+--  first eased change (the options pool wipes it with the frame, and its reset
+--  settles the frame's blends first, so a recycled frame takes no paint).
+--    * Hover eases: the engine's blend mixes a widget's rest look (0) and its
+--      hover look (1), painted by one function per kind of widget. A state
+--      painted at once (a list opening or closing, a refresh) stops a running
+--      ease first, so its next frame cannot paint over it.
+--    * A list unrolls from its button once its show has run (MOT.UnrollOpen
+--      says when it keeps the fade instead).
+--    * A checkbox's fill pops in on the click that turned it on.
+-------------------------------------------------------------------------------
+-- A dropdown button's look at mix v (its color array s: RD_DD_COLOURS or
+-- WD_DD_COLOURS); a held value alpha (_valueDimA) stays as it is.
+function MOT.DDPaint(btn, v)
+    local st = btn._mDD
+    st.v = v
+    local s = st.s
+    st.lbl:SetTextColor(lerp(s[17], s[21], v), lerp(s[18], s[22], v), lerp(s[19], s[23], v),
+        btn._valueDimA or lerp(s[20], s[24], v))
+    st.brd:SetColor(lerp(s[9], s[13], v), lerp(s[10], s[14], v), lerp(s[11], s[15], v), lerp(s[12], s[16], v))
+    st.bg:SetColorTexture(lerp(s[1], s[5], v), lerp(s[2], s[6], v), lerp(s[3], s[7], v), lerp(s[4], s[8], v))
+end
+
+-- Eases a dropdown button to its hover look (to = 1) or its rest look (0).
+-- False: nothing eases (blocked, hidden or already there): the caller paints.
+function MOT.DDEase(btn, lbl, bg, brd, s, to)
+    local st = btn._mDD
+    if not (st and st.lbl == lbl) then
+        st = { lbl = lbl, bg = bg, brd = brd, s = s, v = 1 - to }
+        btn._mDD = st
+    end
+    return M.Blend(btn, MOT.DD, st.v, to, MOT.DDPaint)
+end
+
+-- A dropdown button painted at once: a running ease stops (a blend refused for
+-- want of a paint function drops the running one, unwritten).
+function MOT.DDSnap(btn, v)
+    local st = btn._mDD
+    if not st then return end
+    M.Blend(btn, MOT.DD, v, v, nil)
+    st.v = v
+end
+
+-- A list unrolls from its button. Called once its show has run (so its outline
+-- fitted at its full height: the fit caps the outline's corners by the list's
+-- height), never on the open that built it (its outline's first fit lands a
+-- frame later, mid-glide). The fade its show started (the seat's) gives way
+-- to the unroll; a list the engine refuses fades in again. It keeps the fade
+-- while the controller cursor is about to land in it (its rows must stand in
+-- place), while the screen's edge holds it up (it would be pushed up as it
+-- grew) and when it opens upward (hung from a bottom point). Keeping the fade,
+-- an unroll from the list's last open still gliding lands first (it would go
+-- on writing heights on a list that now opens another way) and the fade starts
+-- again.
+function MOT.UnrollOpen(menu)
+    local keepFade = EllesmereUI.PadCursorShown()
+    if not keepFade then
+        local b = menu:GetBottom()
+        local pt = menu:GetPoint(1)
+        keepFade = not b or issecretvalue(b) or b * menu:GetEffectiveScale() < 1
+            or (pt ~= "TOPLEFT" and pt ~= "TOP" and pt ~= "TOPRIGHT")
+    end
+    if keepFade then
+        if M.Folding(menu) then
+            M.Settle(menu)
+            M.ArriveShared(menu, "menu")
+        end
+        return
+    end
+    M.Settle(menu)
+    if not M.UnrollShared(menu) then M.ArriveShared(menu, "menu") end
+end
+
+-- A list row's look at mix v, as the row's own hover scripts paint its two
+-- ends: rest (an action's accent, a tinted row's own color, else the dim
+-- text; the highlight it rests at, a selected row's) and hover (white, or the
+-- tint at full alpha; the hover highlight).
+function MOT.RowPaint(item, v)
+    local st = item._mRow
+    st.v = v
+    local lc = item._lblColor
+    local r, g, b, a, hr, hg, hb = TEXT_DIM_R, TEXT_DIM_G, TEXT_DIM_B, TEXT_DIM_A, 1, 1, 1
+    if item._isAction then
+        local EG = EllesmereUI.ELLESMERE_GREEN
+        r, g, b, a = EG.r, EG.g, EG.b, 0.8
+    elseif lc then
+        r, g, b, a, hr, hg, hb = lc[1], lc[2], lc[3], lc[4], lc[1], lc[2], lc[3]
+    end
+    item._label:SetTextColor(lerp(r, hr, v), lerp(g, hg, v), lerp(b, hb, v), lerp(a, 1, v))
+    local note = item._note
+    if note then
+        note:SetTextColor(lerp(TEXT_DIM_R, 1, v), lerp(TEXT_DIM_G, 1, v), lerp(TEXT_DIM_B, 1, v), lerp(TEXT_DIM_A, 1, v))
+    end
+    local ic, tex = item._icoColor, item._icoTex
+    if ic and tex then tex:SetVertexColor(ic[1], ic[2], ic[3], lerp(ic[4], 1, v)) end
+    item._highlight:SetAlpha(lerp(st.hl, DD_ITEM_HL_A, v))
+end
+
+-- Eases a row to its hover look (to = 1) or its rest look (0). restHl: the
+-- highlight it rests at once left (the leave knows the selection); a row at
+-- rest keeps the one it shows. False: the caller paints now.
+function MOT.RowEase(item, to, restHl)
+    local st = item._mRow
+    if not st then
+        st = { v = 1 - to }
+        item._mRow = st
+    end
+    if restHl then
+        st.hl = restHl
+    elseif st.v <= 0 or not st.hl then
+        st.hl = item._highlight:GetAlpha()
+    end
+    if M.Blend(item, MOT.ROW, st.v, to, MOT.RowPaint) then return true end
+    -- Refused (a running ease dropped with it): the caller paints this end now.
+    st.v = to
+    return false
+end
+
+-- A row painted at once (the list's refresh as it shows): a running ease stops.
+function MOT.RowSnap(item)
+    local st = item._mRow
+    if not st then return end
+    M.Blend(item, MOT.ROW, 0, 0, nil)
+    st.v = 0
+end
+
+-- The pool runs a box's recycle hook before it resets the box's fill: a pop
+-- still playing stops there, so a fill handed to another build never takes the
+-- pop's end alpha.
+function MOT.PopRecycle(box)
+    local check = box._mPop
+    if M and check then M.Settle(check) end
+end
+
+-- A checkbox's fill (a texture of its box) pops in: the player's click turned
+-- it on. Also for the part files' checkboxes (_widgetInternals.PopCheck).
+function MOT.Pop(check)
+    if M.Pop(check) then
+        local box = check:GetParent()
+        box._mPop = check
+        box._euiOnRecycle = MOT.PopRecycle
+    end
+end
+
+-- A dropdown button's hover tooltip, asked on hover and when the list closes under the cursor:
+-- the button's own (_ttText with _ttOpts), and a value cut off with "..." (single-line label between
+-- the button's left edge and its arrow) in full, above the own tooltip when the button has both (the
+-- joined text is no catalog key, so L() leaves it alone).
+local function ShowDropdownTip(ddBtn, ddLbl)
+    local own = ddBtn._ttText
+    local cut = ddLbl:IsTruncated()
+    if issecretvalue(cut) or not cut then
+        if own then ShowWidgetTooltip(ddBtn, own, ddBtn._ttOpts) end
+        return
+    end
+    ddBtn._cutValueTip = true
+    if not own then
+        ShowWidgetTooltip(ddBtn, ddLbl:GetText())
+        return
+    end
+    if type(own) == "function" then own = own() end
+    ShowWidgetTooltip(ddBtn, (ddLbl:GetText() or "") .. "\n" .. EllesmereUI.L(own), ddBtn._ttOpts)
+end
+local function HideDropdownTip(ddBtn)
+    if not (ddBtn._ttText or ddBtn._cutValueTip) then return end
+    ddBtn._cutValueTip = nil
+    HideWidgetTooltip()
+end
+
 -- Wire OnEnter/OnLeave/OnClick/OnShow/OnHide for a dropdown button + menu. s = { bg_r..a, bg_hr..ha, brd_r..a, brd_hr..ha, txt_r..a, txt_hr..ha } (24 values)
 -- ddBtn._valueDimA, when set, holds the value text at that alpha in both states (a greyed-out current value stays greyed under the cursor).
 local function WireDropdownScripts(ddBtn, ddLbl, bg, brd, menu, refresh, s, keepClickHandler)
     local function ApplyNormal()
+        -- Relaxed Animations: a state painted at once stops a running ease (nil while off).
+        if M then MOT.DDSnap(ddBtn, 0) end
         ddLbl:SetTextColor(s[17], s[18], s[19], ddBtn._valueDimA or s[20])
         brd:SetColor(s[9], s[10], s[11], s[12])
         bg:SetColorTexture(s[1], s[2], s[3], s[4])
     end
     local function ApplyHover()
+        if M then MOT.DDSnap(ddBtn, 1) end
         ddLbl:SetTextColor(s[21], s[22], s[23], ddBtn._valueDimA or s[24])
         brd:SetColor(s[13], s[14], s[15], s[16])
         bg:SetColorTexture(s[5], s[6], s[7], s[8])
     end
+    -- Relaxed Animations: the hover look eases in and out (nil while off). A
+    -- wiring with no look of its own (one stand-in for its fill and outline,
+    -- bg == brd: a button that paints itself) paints at once.
     ddBtn:SetScript("OnEnter", function()
-        ApplyHover()
-        if ddBtn._ttText and not menu:IsShown() then
-            ShowWidgetTooltip(ddBtn, ddBtn._ttText, ddBtn._ttOpts)
-        end
+        if not (M and bg ~= brd and MOT.DDEase(ddBtn, ddLbl, bg, brd, s, 1)) then ApplyHover() end
+        if not menu:IsShown() then ShowDropdownTip(ddBtn, ddLbl) end
     end)
     ddBtn:SetScript("OnLeave", function()
         if not menu:IsShown() then
-            ApplyNormal()
-            if ddBtn._ttText then HideWidgetTooltip() end
+            if not (M and bg ~= brd and MOT.DDEase(ddBtn, ddLbl, bg, brd, s, 0)) then ApplyNormal() end
+            HideDropdownTip(ddBtn)
         end
     end)
     -- keepClickHandler: caller owns OnClick/OnHide (BuildDropdownControl's lazy-menu path). Overwriting OnClick
@@ -1299,8 +1659,14 @@ local function WireDropdownScripts(ddBtn, ddLbl, bg, brd, menu, refresh, s, keep
     -- HookScripts callers attached to OnClick, since SetScript discards existing hooks.
     if not keepClickHandler then
         ddBtn:SetScript("OnClick", function()
-            if ddBtn._ttText then HideWidgetTooltip() end
-            if menu:IsShown() then menu:Hide() else menu:Show() end
+            HideDropdownTip(ddBtn)
+            if menu:IsShown() then
+                menu:Hide()
+            else
+                menu:Show()
+                -- Relaxed Animations: the list unrolls (nil while off).
+                if M then MOT.UnrollOpen(menu) end
+            end
         end)
         ddBtn:HookScript("OnHide", function() menu:Hide() end)
     end
@@ -1319,17 +1685,30 @@ local function WireDropdownScripts(ddBtn, ddLbl, bg, brd, menu, refresh, s, keep
             while f and f ~= UIParent do s = s * (f:GetScale() or 1); f = f:GetParent() end
             self:SetScale(s)
         end
+        -- The rows are painted before the seat, which starts the list's fade
+        -- under Relaxed Animations: a text alpha written while a fade plays on
+        -- the list does not take, and the rows kept the alpha they had when
+        -- the fade began.
+        refresh()
+        -- Seat the list, then its outline: the outline's layer fit on its own
+        -- show, before this scale and seat.
+        EllesmereUI.SeatDropdownMenu(self)
+        if self._ddBrd then self._ddBrd:Fit() end
         -- Track the open menu globally so popups don't treat clicks on it (which can extend outside the popup/panel) as a dismissing outside click.
         EllesmereUI._openDropdownMenu = self
         ApplyHover()
-        refresh()
         -- This SetScript replaces BuildDropdownMenu's OnShow hook, so drive its search auto-focus directly.
         if menu._focusSearch then menu._focusSearch() end
         -- Controller open edge (step strips, cursor into the list); returns at once without one.
         if menu._padOpen then menu._padOpen() end
         self:SetScript("OnUpdate", function(m)
-            local flyoverFlyout = false; if m._flyouts then for _, fo in ipairs(m._flyouts) do if fo:IsShown() and fo:IsMouseOver() then flyoverFlyout = true; break end end end
-            if not m:IsMouseOver() and not ddBtn:IsMouseOver() and not flyoverFlyout and not m._ddThumbDragging and IsMouseButtonDown("LeftButton") then m:Hide(); return end
+            if not IsMouseButtonDown("LeftButton") then
+                -- A thumb hidden while held never sees its release: its flag clears with the button.
+                if m._ddThumbDragging then m._ddThumbDragging = false end
+            elseif not m:IsMouseOver() and not ddBtn:IsMouseOver() and not m._ddThumbDragging then
+                local flyoverFlyout = false; if m._flyouts then for _, fo in ipairs(m._flyouts) do if fo:IsShown() and fo:IsMouseOver() then flyoverFlyout = true; break end end end
+                if not flyoverFlyout then m:Hide(); return end
+            end
             -- Close when the button's bottom edge leaves the visible scroll area (skipped for buttons outside the scroll child, e.g. content header dropdowns).
             local scrollFrame = EllesmereUI._scrollFrame
             if scrollFrame then
@@ -1363,12 +1742,10 @@ local function WireDropdownScripts(ddBtn, ddLbl, bg, brd, menu, refresh, s, keep
         if self._flyouts then for _, fo in ipairs(self._flyouts) do fo:Hide() end end
         if ddBtn:IsMouseOver() then
             ApplyHover()
-            if ddBtn._ttText then
-                ShowWidgetTooltip(ddBtn, ddBtn._ttText, ddBtn._ttOpts)
-            end
+            ShowDropdownTip(ddBtn, ddLbl)
         else
             ApplyNormal()
-            if ddBtn._ttText then HideWidgetTooltip() end
+            HideDropdownTip(ddBtn)
         end
         -- Controller cursor: back onto the dropdown button (a no-op once that is hidden too).
         if EllesmereUI.PadCursorShown() then EllesmereUI.PadFocus(ddBtn) end
@@ -1377,7 +1754,7 @@ local function WireDropdownScripts(ddBtn, ddLbl, bg, brd, menu, refresh, s, keep
     EllesmereUI.TrackOverlay(menu)
 end
 
--- Pre-built colour arrays for the two dropdown styles
+-- Pre-built color arrays for the two dropdown styles
 local WD_DD_COLOURS = {
     DD_BG_R, DD_BG_G, DD_BG_B, DD_BG_A,  DD_BG_R, DD_BG_G, DD_BG_B, DD_BG_HA,
     1, 1, 1, DD_BRD_A,  1, 1, 1, DD_BRD_HA,
@@ -1433,14 +1810,16 @@ local function QueueDragFinish(fn)
 end
 
 -- Slider core (track + fill + thumb + input + drag logic). Returns: trackFrame, valBox, RefreshSlider, thumb
-local function BuildSliderCore(parent, trackW, trackH, thumbSz, inputW, inputH, inputFontSz, inputAlpha, minVal, maxVal, step, getValue, setValue, isMultiWidget, snapPoints)
+local function BuildSliderCore(parent, trackW, trackH, thumbSz, inputW, inputH, inputFontSz, inputAlpha, minVal, maxVal, step, getValue, setValue, isMultiWidget, snapPoints, valueSnap)
     -- Spec Overrides auto-capture: see BuildToggleControl (slot read before the setter runs).
     do
         local _s = setValue
         setValue = function(...)
+            local u = EllesmereUI._UndoBegin(parent, getValue, _s, "slider", step)
             local snap = EllesmereUI._SOAttribution(parent)
             _s(...)
             EllesmereUI._NotifySettingWrite(parent, snap)
+            if u then EllesmereUI._UndoEnd(u) end
         end
     end
     do local _r = setValue; setValue = function(...) _r(...); EllesmereUI._settingsChanged = true end end
@@ -1455,13 +1834,26 @@ local function BuildSliderCore(parent, trackW, trackH, thumbSz, inputW, inputH, 
     PP.Size(trackFrame, trackW, 20)
     trackFrame:SetFrameLevel(parent:GetFrameLevel() + 1)
 
-    local trackDark = SolidTex(trackFrame, "BACKGROUND", trkR, trkG, trkB, trkA)
+    -- trackDark and trackFill only measure, never draw (the drag reads
+    -- trackDark's left edge, the thumb rides trackFill's right edge); the
+    -- pills on a pixel layer draw them, round-ended and crisp at every Window
+    -- Scale, the fill's right end under the thumb.
+    local trackDark = SolidTex(trackFrame, "BACKGROUND", 0, 0, 0, 0)
     PP.Size(trackDark, trackW, trackH)
     PP.Point(trackDark, "CENTER", trackFrame, "CENTER", 0, 0)
 
-    local trackFill = SolidTex(trackFrame, "BORDER", ELLESMERE_GREEN.r, ELLESMERE_GREEN.g, ELLESMERE_GREEN.b, SL.FILL_A)
+    local trackFill = SolidTex(trackFrame, "BORDER", 0, 0, 0, 0)
     PP.Height(trackFill, trackH)
     PP.Point(trackFill, "LEFT", trackDark, "LEFT", 0, 0)
+
+    local L = PX.Layer(trackFrame, PX.SliderFit)
+    local trackPill = L._frame:CreateTexture(nil, "BACKGROUND")
+    trackPill:SetAllPoints(trackDark)
+    trackPill:SetVertexColor(trkR, trkG, trkB, trkA)
+    local fillPill = L._frame:CreateTexture(nil, "BORDER")
+    fillPill:SetPoint("TOPLEFT", trackDark, "TOPLEFT", 0, 0)
+    fillPill:SetPoint("BOTTOMRIGHT", trackFill, "BOTTOMRIGHT", 0, 0)
+    fillPill:SetVertexColor(ELLESMERE_GREEN.r, ELLESMERE_GREEN.g, ELLESMERE_GREEN.b, SL.FILL_A)
 
     local thumb = CreateFrame("Button", nil, trackFrame)
     PP.Size(thumb, thumbSz, thumbSz)
@@ -1475,9 +1867,14 @@ local function BuildSliderCore(parent, trackW, trackH, thumbSz, inputW, inputH, 
     thumbBlockerFrame:SetIgnoreParentAlpha(true)
     local thumbBlocker = thumbBlockerFrame:CreateTexture(nil, "BACKGROUND")
     thumbBlocker:SetAllPoints()
-    thumbBlocker:SetColorTexture(DARK_BG.r, DARK_BG.g, DARK_BG.b, 1)
-    local thumbTex = SolidTex(thumb, "ARTWORK", ELLESMERE_GREEN.r, ELLESMERE_GREEN.g, ELLESMERE_GREEN.b, 1)
+    thumbBlocker:SetVertexColor(DARK_BG.r, DARK_BG.g, DARK_BG.b, 1)
+    -- The thumb and its blocker are circles (white art, vertex color).
+    local thumbTex = thumb:CreateTexture(nil, "ARTWORK")
     thumbTex:SetAllPoints()
+    thumbTex:SetVertexColor(ELLESMERE_GREEN.r, ELLESMERE_GREEN.g, ELLESMERE_GREEN.b, 1)
+    L.track, L.fill, L.thumb, L.blocker = trackPill, fillPill, thumbTex, thumbBlocker
+    L.trackRef, L.thumbRef = trackDark, thumb
+    L:Fit()
 
     local valBox = CreateFrame("EditBox", nil, parent)
     PP.Size(valBox, inputW, inputH)
@@ -1488,8 +1885,9 @@ local function BuildSliderCore(parent, trackW, trackH, thumbSz, inputW, inputH, 
     valBox:SetJustifyH("CENTER")
     valBox:SetFont(EXPRESSWAY, inputFontSz, "")
     valBox:SetTextColor(TEXT_DIM_R, TEXT_DIM_G, TEXT_DIM_B, TEXT_DIM_A)
-    SolidTex(valBox, "BACKGROUND", SL.INPUT_R, SL.INPUT_G, SL.INPUT_B, inputAlpha):SetAllPoints()
-    MakeBorder(valBox, BORDER_R, BORDER_G, BORDER_B, SL.INPUT_BRD_A, PP)
+    local valBg = SolidTex(valBox, "BACKGROUND", SL.INPUT_R, SL.INPUT_G, SL.INPUT_B, inputAlpha)
+    valBg:SetAllPoints()
+    MakeRoundedBorder(valBox, BORDER_R, BORDER_G, BORDER_B, SL.INPUT_BRD_A, valBg)
 
     local function FormatVal(v)
         if step >= 1 then return tostring(math.floor(v + 0.5))
@@ -1502,10 +1900,15 @@ local function BuildSliderCore(parent, trackW, trackH, thumbSz, inputW, inputH, 
     -- min is itself a multiple of the step, and a slider whose min is not --
     -- an odd-count one like min 1, step 2 -- landed on the evens with its own
     -- minimum unreachable. Identical for every slider whose min IS a multiple
-    -- of its step, which is all the rest of them.
+    -- of its step, which is all the rest of them. valueSnap (optional) then maps
+    -- a grid value onto the values the setting allows (a range with a gap, such
+    -- as 0 then 30 to 180): the drag, a typed value and the shown number all land
+    -- on an allowed value.
     local function SnapStep(v)
         local snapped = minVal + math.floor((v - minVal) / step + 0.5) * step
-        return math.max(minVal, math.min(maxVal, snapped))
+        snapped = math.max(minVal, math.min(maxVal, snapped))
+        if valueSnap then snapped = valueSnap(snapped) end
+        return snapped
     end
 
     local currentVal = getValue()
@@ -1732,7 +2135,15 @@ local function BuildSliderCore(parent, trackW, trackH, thumbSz, inputW, inputH, 
         -- is swallowed.
         if EllesmereUI.PadCursorShown() and not IsMouseButtonDown(button) then
             padNudged = true
-            local v = SnapStep(currentVal + (button == "RightButton" and -step or step))
+            -- One step, or on through values a valueSnap maps back onto the
+            -- current one, to the next allowed value that way.
+            local dir = button == "RightButton" and -step or step
+            local probe, v = currentVal, currentVal
+            for _ = 1, 1000 do
+                probe = probe + dir
+                v = SnapStep(probe)
+                if v ~= currentVal or probe <= minVal or probe >= maxVal then break end
+            end
             if v ~= currentVal then
                 local g = PoolGen(trackFrame)
                 setValue(v)
@@ -1774,14 +2185,14 @@ local function BuildSliderCore(parent, trackW, trackH, thumbSz, inputW, inputH, 
         if button == "LeftButton" and isDragging then EndDrag() end
     end)
 
-    -- Re-read the getter, update the visual, and re-apply the accent colour (theme may have changed on another tab).
+    -- Re-read the getter, update the visual, and re-apply the accent color (theme may have changed on another tab).
     local function RefreshSlider()
         local v = getValue()
         if v then
             currentVal = v; rawDragVal = v; UpdateSliderVisual(v)
         end
-        trackFill:SetColorTexture(ELLESMERE_GREEN.r, ELLESMERE_GREEN.g, ELLESMERE_GREEN.b, SL.FILL_A)
-        thumbTex:SetColorTexture(ELLESMERE_GREEN.r, ELLESMERE_GREEN.g, ELLESMERE_GREEN.b, 1)
+        fillPill:SetVertexColor(ELLESMERE_GREEN.r, ELLESMERE_GREEN.g, ELLESMERE_GREEN.b, SL.FILL_A)
+        thumbTex:SetVertexColor(ELLESMERE_GREEN.r, ELLESMERE_GREEN.g, ELLESMERE_GREEN.b, 1)
     end
     RegisterWidgetRefresh(RefreshSlider)
 
@@ -1951,6 +2362,18 @@ function EllesmereUI.BorderOffsetRowCfgs(spec)
            Make("Border Height Offset", spec.getY, spec.setY, function(_, y) return y end)
 end
 
+-- The same two offsets as rows of an inline cog's popup (BuildInlineCog rows);
+-- spec as above, its disabled / disabledTooltip carried onto both rows.
+function EllesmereUI.BorderOffsetCogRows(spec)
+    local function Row(cfg)
+        return { type = "slider", label = cfg.text, min = cfg.min, max = cfg.max, step = cfg.step,
+            get = cfg.getValue, set = cfg.setValue,
+            disabled = cfg.disabled, disabledTooltip = cfg.disabledTooltip }
+    end
+    local x, y = EllesmereUI.BorderOffsetRowCfgs(spec)
+    return Row(x), Row(y)
+end
+
 -------------------------------------------------------------------------------
 --  WIDGET FACTORY
 -------------------------------------------------------------------------------
@@ -1966,8 +2389,9 @@ EllesmereUI.DD_STYLE = {
     ITEM_HL_A = DD_ITEM_HL_A, ITEM_SEL_A = DD_ITEM_SEL_A,
 }
 
--- Section header  (e.g. "APPEARANCE", "KEY BINDING TEXT")
-function WidgetFactory:SectionHeader(parent, text, yOffset)
+-- Section header  (e.g. "APPEARANCE", "KEY BINDING TEXT"). tooltip (optional):
+-- shown while the title is hovered.
+function WidgetFactory:SectionHeader(parent, text, yOffset, tooltip)
     local splitParent = parent._splitParent
     local fullW = (splitParent or parent):GetWidth() - CONTENT_PAD * 2
     local frame = CreateFrame("Frame", nil, parent)
@@ -1978,6 +2402,17 @@ function WidgetFactory:SectionHeader(parent, text, yOffset)
     PP.Point(label, "BOTTOMLEFT", frame, "BOTTOMLEFT", 0, 8)
     label:SetText(EllesmereUI.L(text))
     frame._label = label
+
+    -- Title tooltip: a hit frame round the title, as a row label's; clicks
+    -- pass through.
+    if tooltip then
+        local hit = CreateFrame("Frame", nil, frame)
+        hit:SetPoint("TOPLEFT", label, "TOPLEFT", -5, 5)
+        hit:SetPoint("BOTTOMRIGHT", label, "BOTTOMRIGHT", 5, -5)
+        hit:SetScript("OnEnter", function() ShowWidgetTooltip(label, tooltip) end)
+        hit:SetScript("OnLeave", function() HideWidgetTooltip() end)
+        hit:SetMouseClickEnabled(false)
+    end
 
     -- Separator spans full width when in split mode
     local sepParent = splitParent or frame
@@ -2016,38 +2451,53 @@ end
 -- A dropdown button whose menu is built on its first click (BuildDropdownControl,
 -- W:WideDropdown): light hover scripts until then, and a click that builds the
 -- menu (build() -> menu, refresh) and wires it; WireDropdownScripts then replaces
--- the hover scripts and keeps this OnClick and OnHide. s = the button's colour
+-- the hover scripts and keeps this OnClick and OnHide. s = the button's color
 -- array (RD_DD_COLOURS / WD_DD_COLOURS). Returns drop(): forgets the built menu
 -- (hidden), so the next click builds it again; true when there was one.
 local function WireLazyDropdown(ddBtn, ddLbl, bg, brd, s, build)
     local menu
     local function ApplyNormal()
+        -- Relaxed Animations: a state painted at once stops a running ease (nil while off).
+        if M then MOT.DDSnap(ddBtn, 0) end
         ddLbl:SetTextColor(s[17], s[18], s[19], ddBtn._valueDimA or s[20])
         brd:SetColor(s[9], s[10], s[11], s[12])
         bg:SetColorTexture(s[1], s[2], s[3], s[4])
     end
     local function ApplyHover()
+        if M then MOT.DDSnap(ddBtn, 1) end
         ddLbl:SetTextColor(s[21], s[22], s[23], ddBtn._valueDimA or s[24])
         brd:SetColor(s[13], s[14], s[15], s[16])
         bg:SetColorTexture(s[5], s[6], s[7], s[8])
     end
+    -- Relaxed Animations: the hover look eases in and out (nil while off).
     ddBtn:SetScript("OnEnter", function()
-        ApplyHover()
-        if ddBtn._ttText then ShowWidgetTooltip(ddBtn, ddBtn._ttText, ddBtn._ttOpts) end
+        if not (M and MOT.DDEase(ddBtn, ddLbl, bg, brd, s, 1)) then ApplyHover() end
+        ShowDropdownTip(ddBtn, ddLbl)
     end)
     ddBtn:SetScript("OnLeave", function()
-        if not (menu and menu:IsShown()) then ApplyNormal() end
-        if ddBtn._ttText then HideWidgetTooltip() end
+        if not (menu and menu:IsShown()) then
+            if not (M and MOT.DDEase(ddBtn, ddLbl, bg, brd, s, 0)) then ApplyNormal() end
+        end
+        HideDropdownTip(ddBtn)
     end)
     ddBtn:SetScript("OnClick", function()
-        if ddBtn._ttText then HideWidgetTooltip() end
+        HideDropdownTip(ddBtn)
+        local built = false
         if not menu then
             local refresh
             menu, refresh = build()
             -- keepClickHandler=true: this OnClick survives, so after drop() the next click builds the menu again.
             WireDropdownScripts(ddBtn, ddLbl, bg, brd, menu, refresh, s, true)
+            built = true
         end
-        if menu:IsShown() then menu:Hide() else menu:Show() end
+        if menu:IsShown() then
+            menu:Hide()
+        else
+            menu:Show()
+            -- Relaxed Animations: the list unrolls, except on the open that built
+            -- it, which keeps the fade (MOT.UnrollOpen; nil while off).
+            if M and not built then MOT.UnrollOpen(menu) end
+        end
     end)
     ddBtn:HookScript("OnHide", function() if menu then menu:Hide() end end)
     return function()
@@ -2065,9 +2515,9 @@ local function BuildDropdownControl(parent, ddW, fLevel, values, order, getValue
     ddBtn:SetFrameLevel(fLevel)
     local ddBg = SolidTex(ddBtn, "BACKGROUND", DD_BG_R, DD_BG_G, DD_BG_B, DD_BG_A)
     ddBg:SetAllPoints()
-    local ddBrd = MakeBorder(ddBtn, 1, 1, 1, DD_BRD_A, PP)
-    -- The value's resting alpha is the text colour's, the channel the hover
-    -- colours (RD_DD_COLOURS) write, so a hover and leave land back on it.
+    local ddBrd = MakeRoundedBorder(ddBtn, 1, 1, 1, DD_BRD_A, ddBg)
+    -- The value's resting alpha is the text color's, the channel the hover
+    -- colors (RD_DD_COLOURS) write, so a hover and leave land back on it.
     local ddLbl = MakeFont(ddBtn, 13, nil, 1, 1, 1, DD_TXT_A)
     ddLbl:SetJustifyH("LEFT")
     ddLbl:SetWordWrap(false)
@@ -2162,12 +2612,20 @@ local function _FlushLabelClamps()
         if label and bound and label:IsShown() then
             local truncated = false
             local ll, bl, sw = label:GetLeft(), bound:GetLeft(), label:GetStringWidth()
+            -- A row label menu's arrow (BuildRowLabelMenu) sits right after the text: keep its room too.
+            local arrow = region._labelArrow
+            local reserve = arrow and (6 + arrow:GetWidth()) or 0
             if ll and bl and sw and not (issecretvalue and (issecretvalue(ll) or issecretvalue(bl) or issecretvalue(sw))) then
-                truncated = sw > (bl - 12 - ll) + 0.5
+                truncated = sw + reserve > (bl - 12 - ll) + 0.5
             end
             -- Bound ONLY when overflowing: a right anchor stretches the rect and displaces label-edge-anchored subtitles on short labels.
             if truncated then
-                label:SetPoint("RIGHT", bound, "LEFT", -12, 0)
+                label:SetPoint("RIGHT", bound, "LEFT", -12 - reserve, 0)
+                -- The arrow was placed at the full text width: follow the cut label instead.
+                if arrow then
+                    arrow:ClearAllPoints()
+                    arrow:SetPoint("LEFT", label, "RIGHT", 6, -1)
+                end
             end
             region._labelTruncated = truncated
             if truncated and not region._labelHasHit and not region._labelRevealHit then
@@ -2292,6 +2750,8 @@ function WidgetFactory:Checkbox(parent, text, yOffset, getValue, setValue, toolt
 
     local box, check, boxBorder, cbApply = BuildCheckboxControl(btn, frame:GetFrameLevel() + 1)
     PP.Point(box, "LEFT", btn, "LEFT", 20, 0)
+    -- Relaxed Animations: the fill a click pops in (nil while off).
+    if M then btn._mCheck = check end
 
     local label = MakeFont(btn, 14, nil, TEXT_WHITE.r, TEXT_WHITE.g, TEXT_WHITE.b)
     label:SetPoint("LEFT", box, "RIGHT", 10, 0)
@@ -2308,6 +2768,8 @@ function WidgetFactory:Checkbox(parent, text, yOffset, getValue, setValue, toolt
             label:SetTextColor(TEXT_WHITE.r, TEXT_WHITE.g, TEXT_WHITE.b, 1)
         else
             local a = isHovering and 1 or 0.8
+            -- Relaxed Animations: an eased hover holds its mix (0 to 1) here.
+            if M and type(isHovering) == "number" then a = 0.8 + 0.2 * isHovering end
             label:SetTextColor(TEXT_WHITE.r * a, TEXT_WHITE.g * a, TEXT_WHITE.b * a, a)
         end
     end
@@ -2317,16 +2779,41 @@ function WidgetFactory:Checkbox(parent, text, yOffset, getValue, setValue, toolt
         local v = not getValue()
         -- Stands down when the setter rebuilt the page and dressed this row again (the rebuild painted it).
         local g = PoolGen(btn)
+        local u = EllesmereUI._UndoBegin(frame, getValue, setValue, "toggle")
         setValue(v)
+        if u then EllesmereUI._UndoEnd(u) end
         if PoolGen(btn) ~= g then return end
         ApplyVisual()
+        -- Relaxed Animations: the fill pops in when this click turned it on, on a
+        -- checkbox built while the feature is on (nil while off).
+        if M and v and btn._mCheck and getValue() then MOT.Pop(btn._mCheck) end
     end)
 
+    -- Relaxed Animations: the hover look eases in and out (nil while off). Its
+    -- paint, made at the first eased hover, holds the mix in isHovering while it
+    -- eases (a plain state at either end) and paints the current state with it,
+    -- so a click or a refresh during the ease paints the right look.
     btn:SetScript("OnEnter", function()
+        if M then
+            local fn = btn._mCB or function(_, mix)
+                isHovering = mix >= 1 or (mix > 0 and mix)
+                ApplyVisual()
+            end
+            btn._mCB = fn
+            if M.Blend(btn, MOT.CB, isHovering == true and 1 or isHovering or 0, 1, fn) then return end
+        end
         isHovering = true
         ApplyVisual()
     end)
     btn:SetScript("OnLeave", function()
+        if M then
+            local fn = btn._mCB or function(_, mix)
+                isHovering = mix >= 1 or (mix > 0 and mix)
+                ApplyVisual()
+            end
+            btn._mCB = fn
+            if M.Blend(btn, MOT.CB, isHovering == true and 1 or isHovering or 0, 0, fn) then return end
+        end
         isHovering = false
         ApplyVisual()
     end)
@@ -2360,7 +2847,23 @@ EllesmereUI._widgetInternals = {
     QueueLabelClamp = QueueLabelClamp,
     LabelTooltipText = LabelTooltipText,
     WireLazyDropdown = WireLazyDropdown,
+    ShowDropdownTip = ShowDropdownTip,
+    HideDropdownTip = HideDropdownTip,
+    -- Relaxed Animations, for the part files' lists and checkboxes (called only
+    -- while _motion is set): a list's unroll, a dropdown button's hover ease and
+    -- its painted state, a checkbox fill's pop.
+    UnrollOpen = MOT.UnrollOpen,
+    DropdownEase = MOT.DDEase,
+    DropdownSnap = MOT.DDSnap,
+    PopCheck = MOT.Pop,
 }
+-- Relaxed Animations: M here, and for the part files on the table above
+-- (_widgetInternals._motion, read at the call; nil while the feature is off).
+-- Appended at this deferred init: while the feature is on it is called at once.
+EllesmereUI.Motion.setters[#EllesmereUI.Motion.setters + 1] = function(v)
+    M = v
+    EllesmereUI._widgetInternals._motion = v
+end
 
 -------------------------------------------------------------------------------
 --  Exports  (widget helpers EllesmereUI table for EllesmereUI_Presets.lua)
@@ -2501,14 +3004,15 @@ EllesmereUI.CreatePreviewHitOverlay = function(element, navigate, key, isText, f
     local btn = CreateFrame("Button", nil, anchor)
     if isText then
         local minS, pad = tight and 1 or 4, tight and 2 or 4
+        local function Measure()
+            local w = element:GetStringWidth() or 0
+            local hh = element:GetStringHeight() or 0
+            if w < minS then w = minS end
+            if hh < minS then hh = minS end
+            return w, hh
+        end
         local function ResizeToText()
-            local ok, tw, th = pcall(function()
-                local w = element:GetStringWidth() or 0
-                local hh = element:GetStringHeight() or 0
-                if w < minS then w = minS end
-                if hh < minS then hh = minS end
-                return w, hh
-            end)
+            local ok, tw, th = pcall(Measure)
             if not ok then tw = 40; th = 12 end
             btn:SetSize(tw + pad, th + pad)
         end
@@ -2577,18 +3081,23 @@ EllesmereUI.DismissPreviewHint = function(hint, headerBaseH, hintH, startY)
     local g = PoolGen(hint)
     ticker = C_Timer.NewTicker(0.016, function()
         if PoolGen(hint) ~= g then ticker:Cancel(); return end
+        -- The hint's page was left mid-fade (the panel is up and the hint is not
+        -- visible): the hint still fades out, but the header showing now is
+        -- another page's and keeps its height (the hint's page sets its own on
+        -- return). A closed or folded panel shows no other page meanwhile.
+        local ownHeader = hint:IsVisible() or not EllesmereUI:IsShown() or EllesmereUI._panelCollapsed
         steps = steps + 1
         local progress = steps * 0.016 / 0.3
         if progress >= 1 then
             hint:Hide(); ticker:Cancel()
-            if headerBaseH > 0 then EllesmereUI:SetContentHeaderHeightSilent(headerBaseH) end
+            if ownHeader and headerBaseH > 0 then EllesmereUI:SetContentHeaderHeightSilent(headerBaseH) end
             return
         end
         hint:SetAlpha(0.45 * (1 - progress))
         hint:ClearAllPoints()
         hint:SetPoint("BOTTOM", anchorTo, "BOTTOM", 0, y0 + progress * 12)
         local hh = startHeaderH - hintH * progress
-        if hh > 0 then EllesmereUI:SetContentHeaderHeightSilent(hh) end
+        if ownHeader and hh > 0 then EllesmereUI:SetContentHeaderHeightSilent(hh) end
     end)
 end
 
@@ -2596,6 +3105,9 @@ EllesmereUI.BuildSliderCore     = BuildSliderCore
 EllesmereUI.BuildDropdownControl = BuildDropdownControl
 EllesmereUI.BuildToggleControl   = BuildToggleControl
 EllesmereUI.BuildCheckboxControl = BuildCheckboxControl
+-- The toggle's pixel-layer fit for hand-built pills: L.track, L.knob, L.pad
+-- (units), L.apply places the knob from L.padPx, L.wp and L.d.
+EllesmereUI.TogglePillFit        = PX.ToggleFit
 
 -------------------------------------------------------------------------------
 --  ShowPickMenu -- generic pick-one context menu (right-click "Add To" on
@@ -2625,7 +3137,7 @@ function EllesmereUI.ShowPickMenu(anchor, opts)
         local bg = menu:CreateTexture(nil, "BACKGROUND")
         bg:SetAllPoints()
         bg:SetColorTexture(0.067, 0.067, 0.067, 0.98)
-        EllesmereUI.MakeBorder(menu, 1, 1, 1, 0.2)
+        MakeRoundedBorder(menu, 1, 1, 1, 0.2, bg, nil, true)
 
         local catcher = CreateFrame("Button", nil, EllesmereUI.OverlayParent())
         catcher:SetAllPoints(UIParent)
@@ -2710,6 +3222,7 @@ function EllesmereUI.ShowPickMenu(anchor, opts)
             hov:SetColorTexture(1, 1, 1, 0)
             row._hov = hov
             local ic = row:CreateTexture(nil, "ARTWORK")
+            EllesmereUI.SkipListClip(ic)
             ic:SetSize(16, 16)
             ic:SetPoint("LEFT", row, "LEFT", 8, 0)
             ic:SetTexCoord(0.08, 0.92, 0.08, 0.92)

@@ -62,12 +62,63 @@ local function IsIgnoredQuest(questID, isTrivial)
     return expansion ~= nil and expansion >= 0 and expansion < GetServerExpansionLevel()
 end
 
+-- Hold Shift to Enable runs the feature only while Shift is down; Hold Shift
+-- to Skip runs it only while Shift is up. prefix is "autoAccept" or "autoTurnIn".
+local function ShiftAllows(prefix)
+    if Cfg(prefix .. "ShiftEnable") then return IsShiftKeyDown() end
+    if Cfg(prefix .. "ShiftSkip") then return not IsShiftKeyDown() end
+    return true
+end
+
+-- Available item turn-ins have no completion flag: learned per session from the progress page.
+local turnIns, blockedAt = {}, {}
+
+local function HeldTotal(items)
+    local total = 0
+    for itemID in pairs(items) do total = total + (C_Item.GetItemCount(itemID) or 0) end
+    return total
+end
+
+local function HoldsAll(items)
+    for itemID, count in pairs(items) do
+        if (C_Item.GetItemCount(itemID) or 0) < count then return false end
+    end
+    return true
+end
+
+local function LearnTurnIn()
+    local questID = GetQuestID()
+    if not questID or questID == 0 or C_QuestLog.GetLogIndexForQuestID(questID) then return end
+    if (GetQuestMoneyToGet() or 0) > 0 then return end
+    if GetNumQuestCurrencies() > 0 then return end
+    local items = {}
+    for i = 1, GetNumQuestItems() do
+        local link = GetQuestItemLink("required", i)
+        local itemID = link and tonumber(link:match("item:(%d+)"))
+        local _, _, count = GetQuestItemInfo("required", i)
+        if not itemID or not count then return end
+        items[itemID] = (items[itemID] or 0) + count
+    end
+    if not next(items) then return end
+    turnIns[questID] = items
+    -- Bags look ready but the game says no: skip it until the held items change.
+    if not IsQuestCompletable() and HoldsAll(items) then
+        blockedAt[questID] = HeldTotal(items)
+    else
+        blockedAt[questID] = nil
+    end
+end
+
+local function CanTurnIn(questID)
+    if Cfg("autoTurnInPickItems") ~= true then return false end
+    local items = questID and turnIns[questID]
+    if not items or not HoldsAll(items) then return false end
+    return blockedAt[questID] ~= HeldTotal(items)
+end
+
 local function InstallAutoQuests()
     local autoFrame = CreateFrame("Frame")
     local autoPreventNPCGUID = nil
-    autoFrame:RegisterEvent("QUEST_DETAIL")
-    autoFrame:RegisterEvent("QUEST_COMPLETE")
-    autoFrame:RegisterEvent("GOSSIP_SHOW")
     -- Deliberately NOT enrolled in EQT._eventFrames, so the raid/arena/M+
     -- suspension leaves it alone. That suspension exists to stop skin and
     -- layout work while the tracker is hidden; this frame does neither, it
@@ -78,7 +129,7 @@ local function InstallAutoQuests()
 
         if event == "GOSSIP_SHOW" then
             if C_GossipInfo then
-                if Cfg("autoTurnIn") and C_GossipInfo.GetActiveQuests then
+                if Cfg("autoTurnIn") and ShiftAllows("autoTurnIn") and C_GossipInfo.GetActiveQuests then
                     local active = C_GossipInfo.GetActiveQuests()
                     if active then
                         for _, quest in ipairs(active) do
@@ -88,13 +139,20 @@ local function InstallAutoQuests()
                             end
                         end
                     end
+                    for _, quest in ipairs(C_GossipInfo.GetAvailableQuests() or {}) do
+                        if CanTurnIn(quest.questID) then
+                            C_GossipInfo.SelectAvailableQuest(quest.questID)
+                            return
+                        end
+                    end
                 end
                 if Cfg("autoAccept") and C_GossipInfo.GetAvailableQuests then
-                    if Cfg("autoAcceptShiftSkip") and IsShiftKeyDown() then return end
+                    if not ShiftAllows("autoAccept") then return end
                     local available = C_GossipInfo.GetAvailableQuests()
                     if available then
                         for i = #available, 1, -1 do
-                            if IsIgnoredQuest(available[i].questID, available[i].isTrivial) then
+                            if IsIgnoredQuest(available[i].questID, available[i].isTrivial)
+                                or turnIns[available[i].questID] then
                                 table.remove(available, i)
                             end
                         end
@@ -121,6 +179,52 @@ local function InstallAutoQuests()
             return
         end
 
+        -- The quest greeting: an NPC with quests and no gossip lists them as
+        -- Current Quests and Available Quests (common on WoW Forever). The same
+        -- order as the gossip above, by the greeting's own indexes.
+        if event == "QUEST_GREETING" then
+            if Cfg("autoTurnIn") and ShiftAllows("autoTurnIn") then
+                for i = 1, GetNumActiveQuests() do
+                    local _, isComplete = GetActiveTitle(i)
+                    if isComplete then
+                        SelectActiveQuest(i)
+                        return
+                    end
+                end
+                for i = 1, GetNumAvailableQuests() do
+                    local questID = select(5, GetAvailableQuestInfo(i))
+                    if CanTurnIn(questID) then
+                        SelectAvailableQuest(i)
+                        return
+                    end
+                end
+            end
+            if Cfg("autoAccept") and ShiftAllows("autoAccept") then
+                local first, count = nil, 0
+                for i = 1, GetNumAvailableQuests() do
+                    local isTrivial, _, _, _, questID = GetAvailableQuestInfo(i)
+                    if not IsIgnoredQuest(questID, isTrivial) and not (questID and turnIns[questID]) then
+                        count = count + 1
+                        first = first or i
+                    end
+                end
+                if first then
+                    if Cfg("autoAcceptPreventMulti") then
+                        local npcGUID = UnitGUID("npc")
+                        if count > 1 then
+                            autoPreventNPCGUID = npcGUID
+                        end
+                        if autoPreventNPCGUID ~= npcGUID then
+                            SelectAvailableQuest(first)
+                        end
+                    else
+                        SelectAvailableQuest(first)
+                    end
+                end
+            end
+            return
+        end
+
         -- QUEST_AUTOCOMPLETE handling removed: calling ShowQuestComplete() from addon
         -- execution runs Blizzard's quest-complete panel flow (ShowUIPanel, UIPanel
         -- attribute writes on WorldMapFrame) under our taint, and that state is read by
@@ -131,19 +235,52 @@ local function InstallAutoQuests()
 
         if event == "QUEST_DETAIL" then
             if not Cfg("autoAccept") then return end
-            if Cfg("autoAcceptShiftSkip") and IsShiftKeyDown() then return end
+            if not ShiftAllows("autoAccept") then return end
             local questID = GetQuestID()
             if IsIgnoredQuest(questID, C_QuestLog.IsQuestTrivial(questID)) then return end
             AcceptQuest()
+        elseif event == "QUEST_PROGRESS" then
+            -- A turn-in that asks for items shows this page (Continue) before
+            -- the reward page. One that costs gold stays with the player, as
+            -- Blizzard asks before taking it.
+            LearnTurnIn()
+            if not Cfg("autoTurnIn") then return end
+            if not ShiftAllows("autoTurnIn") then return end
+            if IsQuestCompletable() and (GetQuestMoneyToGet() or 0) == 0 then
+                CompleteQuest()
+            end
         elseif event == "QUEST_COMPLETE" then
             if not Cfg("autoTurnIn") then return end
-            if Cfg("autoTurnInShiftSkip") and IsShiftKeyDown() then return end
+            if not ShiftAllows("autoTurnIn") then return end
             local numChoices = GetNumQuestChoices()
             if numChoices <= 1 then
                 GetQuestReward(numChoices)
             end
         end
     end)
+
+    -- The dialog events are registered only while Auto Accept or Auto Turn In
+    -- is on; their toggles and profile swaps call this.
+    local registered = false
+    function EQT.SyncAutoQuests()
+        local want = (Cfg("autoAccept") or Cfg("autoTurnIn")) and true or false
+        if want == registered then return end
+        registered = want
+        if want then
+            autoFrame:RegisterEvent("QUEST_DETAIL")
+            autoFrame:RegisterEvent("QUEST_PROGRESS")
+            autoFrame:RegisterEvent("QUEST_COMPLETE")
+            autoFrame:RegisterEvent("GOSSIP_SHOW")
+            autoFrame:RegisterEvent("QUEST_GREETING")
+        else
+            autoFrame:UnregisterEvent("QUEST_DETAIL")
+            autoFrame:UnregisterEvent("QUEST_PROGRESS")
+            autoFrame:UnregisterEvent("QUEST_COMPLETE")
+            autoFrame:UnregisterEvent("GOSSIP_SHOW")
+            autoFrame:UnregisterEvent("QUEST_GREETING")
+        end
+    end
+    EQT.SyncAutoQuests()
 end
 
 -------------------------------------------------------------------------------
@@ -400,4 +537,8 @@ function EQT.InitQoL()
     InstallSplashFrameFix()
     InstallAutoQuests()
     InstallQuestItemHotkey()
+    -- WoW Forever's quest tools (EllesmereUIQuestTracker_Forever.lua; nil on retail).
+    if EQT.ApplyQuestWatches then EQT.ApplyQuestWatches() end
+    if EQT.ApplyQuestProgress then EQT.ApplyQuestProgress() end
+    if EQT.ApplyQuestLinks then EQT.ApplyQuestLinks() end
 end

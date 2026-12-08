@@ -6,6 +6,12 @@ local ADDON_NAME = "EllesmereUIQuickdraw"
 local ns = EllesmereUI._ModuleNS[ADDON_NAME]  -- module namespace (published by the module at its load)
 if not ns then return end  -- module disabled: no options page
 
+-- Page reuse: frames this file builds go through the options frame pool
+-- (EllesmereUI_FramePool.lua), which hands a kept page its previous build's
+-- frames back reset to new; on any other parent it is the plain CreateFrame.
+local Pool = EllesmereUI._Pool
+local CreateFrame = Pool.CreateFrame
+
 local PAGE_DISPLAY = "Quickdraw"
 local BINDING_PREFIX = "EUI_RADIAL"
 -- Every palette has a <Binding> entry of its own, so the keybind row below
@@ -635,7 +641,10 @@ initFrame:SetScript("OnEvent", function(self)
                     or (slot.kind == "cycleworldmarker"
                         and "world marker, next on each press")
                     or (slot.kind == "randommount" and "mount")
+                    or (slot.kind == "randomhearth"
+                        and "random hearthstone, rolled again on each open")
                     or (slot.kind == "panel" and "interface panel")
+                    or (slot.kind == "equipmentset" and "equipment set")
                     or (slot.kind == "spec" and "specialization")
                     -- Same icon and same name as a fixed spec entry on the
                     -- character that made it, so the caption is the only place
@@ -657,20 +666,43 @@ initFrame:SetScript("OnEvent", function(self)
                     -- repeating it.
                     or (slot.kind == "dynamicrez"
                         and "resurrection, chosen for this character")
+                    or (slot.kind == "macrotext" and "custom macro")
                     or slot.kind
             end
             text = EllesmereUI.L(name or slot.kind)
                 .. "\n|cff999999" .. EllesmereUI.L(caption) .. "|r"
-                .. EllesmereUI.L("\n|cff66ccffDrag to reorder."
+            if slot.isDefault and slot.kind ~= "palette" then
+                text = text .. "\n|cffffd100" .. EllesmereUI.L("Default Action") .. "|r"
+            end
+            -- Custom macros and nested menus: Shift + right-click edits.
+            if slot.kind == "palette" then
+                text = text .. EllesmereUI.L("\n|cff66ccffDrag to reorder."
+                    .. "\nRight-click to change action."
+                    .. "\nShift-right-click to change icon or label."
+                    .. "\nMiddle-click to remove."
+                    .. "\nDrop an action here to replace it.|r")
+            elseif slot.kind == "macrotext" then
+                text = text .. EllesmereUI.L("\n|cff66ccffDrag to reorder."
+                    .. "\nRight-click to change action."
+                    .. "\nShift-right-click to edit icon, label or text."
+                    .. "\nMiddle-click to remove."
+                    .. "\nDrop an action here to replace it.|r")
+            else
+                text = text .. EllesmereUI.L("\n|cff66ccffDrag to reorder."
                     .. "\nRight-click to change action."
                     .. "\nMiddle-click to remove."
                     .. "\nDrop an action here to replace it.|r")
+            end
         else
             text = EllesmereUI.L("Add an action"
                 .. "\n|cff66ccffLeft-click to pick an action from a list."
                 .. "\nYou can also drop an action from the cursor here.|r")
         end
-        EllesmereUI.ShowWidgetTooltip(widget, text)
+        local side = previewView and previewView:SlotTooltipSide()
+        EllesmereUI.ShowWidgetTooltip(widget, text,
+            (side == "above" and { anchor = "below" })
+            or (side == "left" and { anchor = "right" })
+            or (side == "right" and { anchor = "left" }) or nil)
     end
 
     local function HidePreviewTooltip()
@@ -686,6 +718,8 @@ initFrame:SetScript("OnEvent", function(self)
         if widget.isPlaceholder then
             if not ns.AddSlot(palette, slot) then return end
         else
+            -- A replaced Default Action stays the default.
+            slot.isDefault = palette.slots[widget.index].isDefault
             palette.slots[widget.index] = slot
         end
         ClearCursor()
@@ -739,12 +773,23 @@ initFrame:SetScript("OnEvent", function(self)
     local function SpellEntries()
         local out, seen = {}, {}
         local bank = Enum.SpellBookSpellBank.Player
+        -- WoW Forever: names that have lower ranks, and each spell's top rank.
+        local ranked, tops = {}, {}
 
-        local function Add(spellID, name, icon)
-            if type(spellID) ~= "number" or seen[spellID] or not name then return end
-            seen[spellID] = true
-            out[#out + 1] = { icon = icon, name = name,
-                              slot = { kind = "spell", id = spellID } }
+        local function Add(spellID, name, icon, rankText)
+            local key = rankText and ("#" .. tostring(spellID)) or spellID
+            if type(spellID) ~= "number" or seen[key] or not name then return end
+            seen[key] = true
+            local entry = { icon = icon, name = name,
+                            slot = { kind = "spell", id = spellID } }
+            -- A rank row casts exactly that rank, and sorts below its spell's
+            -- own row (sortName, rankNum: see the picker's sort).
+            if rankText then
+                entry.name = name .. " (" .. rankText .. ")"
+                entry.sortName, entry.rankNum = name, tonumber(rankText:match("%d+")) or 0
+                entry.slot.rankPinned = true
+            end
+            out[#out + 1] = entry
         end
 
         -- Dynamic Rez ahead of the spellbook itself, the way the Mount Journal's
@@ -774,14 +819,37 @@ initFrame:SetScript("OnEvent", function(self)
                 for i = li.itemIndexOffset + 1, li.itemIndexOffset + li.numSpellBookItems do
                     local info = C_SpellBook.GetSpellBookItemInfo(i, bank)
                     -- FutureSpell (a rank not learned yet) falls out here too:
-                    -- only Spell and Flyout are handled.
+                    -- only Spell and Flyout are handled. On WoW Forever the book
+                    -- holds every learned rank: the spell's own row follows the
+                    -- highest known rank, and each rank also gets a row that
+                    -- casts exactly that rank.
                     if info and not info.isPassive and not info.isOffSpec then
                         if info.itemType == Enum.SpellBookItemType.Spell then
+                            local rankText
+                            if EllesmereUI.IS_FOREVER then
+                                rankText = info.subName
+                                if not rankText or rankText == "" then
+                                    rankText = C_Spell.GetSpellSubtext(info.actionID)
+                                end
+                                if rankText == "" then rankText = nil end
+                            end
                             -- actionID, not spellID: for a spell actionID is the
                             -- BASE id while spellID is whatever override is up
                             -- right now, and the base is what the game resolves
-                            -- overrides from when the button fires.
-                            Add(info.actionID, info.name, info.iconID)
+                            -- overrides from when the button fires. A lower rank
+                            -- whose text has not loaded would only repeat its
+                            -- spell's row.
+                            if EllesmereUI.IS_FOREVER and C_SpellBook.IsSpellBookItemLowRank(i, bank) then
+                                if rankText then
+                                    Add(info.actionID, info.name, info.iconID, rankText)
+                                    ranked[info.name] = true
+                                end
+                            else
+                                Add(info.actionID, info.name, info.iconID)
+                                if rankText then
+                                    tops[#tops + 1] = { info.actionID, info.name, info.iconID, rankText }
+                                end
+                            end
                         elseif info.itemType == Enum.SpellBookItemType.Flyout then
                             -- A flyout is not castable itself, so its known
                             -- slots are offered as individual spells.
@@ -790,13 +858,18 @@ initFrame:SetScript("OnEvent", function(self)
                                 local spellID, _, isKnown, spellName =
                                     GetFlyoutSlotInfo(info.actionID, s)
                                 if isKnown then
-                                    Add(spellID, spellName, C_Spell.GetSpellTexture(spellID))
+                                    -- One icon only: the second return would land in rankText.
+                                    Add(spellID, spellName, (C_Spell.GetSpellTexture(spellID)))
                                 end
                             end
                         end
                     end
                 end
             end
+        end
+        -- The top rank of a spell with lower ones gets its own rank row too.
+        for _, t in ipairs(tops) do
+            if ranked[t[2]] then Add(t[1], t[2], t[3], t[4]) end
         end
         return out
     end
@@ -946,6 +1019,14 @@ initFrame:SetScript("OnEvent", function(self)
 
     local function ToyEntries()
         local out = {}
+        -- A different owned hearthstone on every open, pinned ahead of the
+        -- collection the way the random mount leads the mounts. Named for what
+        -- the ENTRY is rather than for the toy it happens to draw right now.
+        do
+            local slot = { kind = "randomhearth" }
+            local icon = ns.SlotDisplay(slot)
+            out[1] = { icon = icon, name = "Random Hearthstone", slot = slot, pin = true }
+        end
         ScanToysUnfiltered(function()
             for i = 1, (C_ToyBox.GetNumFilteredToys() or 0) do
                 local itemID = C_ToyBox.GetToyFromIndex(i)
@@ -974,7 +1055,7 @@ initFrame:SetScript("OnEvent", function(self)
         local function AddBlock(first, count)
             for i = first, first + (count or 0) - 1 do
                 local name, icon = GetMacroInfo(i)
-                if name then
+                if name and EllesmereUI.MacroUsableHere(i) then
                     -- Stored by name, matching SlotFromCursor: the index moves
                     -- when the macro list is reordered, the name does not.
                     out[#out + 1] = { icon = icon, name = name,
@@ -1064,7 +1145,8 @@ initFrame:SetScript("OnEvent", function(self)
 
     -- Profession POSITIONS (DynamicSpecEntries counterpart): the five
     -- GetProfessions slots as openers, then the same five as second abilities,
-    -- then the two primary slots as gathering specialization abilities.
+    -- then the two primary slots as gathering specialization abilities (retail
+    -- only: WoW Forever's professions have no specializations).
     -- Unlearned or inapplicable positions resolve to nothing and go dark under
     -- Hide Unavailable Actions (see Dynamic Profession in EllesmereUIQuickdraw).
     local function DynamicProfessionEntries()
@@ -1080,7 +1162,7 @@ initFrame:SetScript("OnEvent", function(self)
             local icon = ns.SlotDisplay(slot)
             out[#out + 1] = { icon = icon, name = ns.ProfessionPositionName(i, true), slot = slot }
         end
-        for i = 1, 2 do
+        for i = 1, EllesmereUI.IS_FOREVER and 0 or 2 do
             local slot = { kind = "dynamicprofession", index = i, specialization = true }
             local icon = ns.SlotDisplay(slot)
             out[#out + 1] = {
@@ -1152,9 +1234,29 @@ initFrame:SetScript("OnEvent", function(self)
         return out
     end
 
+    -- Every emote the client knows, by token; see the Emotes block in
+    -- EUI_Quickdraw_Slots.lua for why the token and not the command text.
+    local function EmoteEntries()
+        local out = {}
+        for _, slot in ipairs(ns.EmoteSlots()) do
+            local icon, name = ns.SlotDisplay(slot)
+            out[#out + 1] = { icon = icon, name = name, slot = slot }
+        end
+        return out
+    end
+
     local function OutfitEntries()
         local out = {}
         for _, slot in ipairs(ns.OutfitSlots and ns.OutfitSlots() or {}) do
+            local icon, name = ns.SlotDisplay(slot)
+            out[#out + 1] = { icon = icon, name = name, slot = slot }
+        end
+        return out
+    end
+
+    local function EquipmentSetEntries()
+        local out = {}
+        for _, slot in ipairs(ns.EquipmentSetSlots()) do
             local icon, name = ns.SlotDisplay(slot)
             out[#out + 1] = { icon = icon, name = name, slot = slot }
         end
@@ -1206,9 +1308,12 @@ initFrame:SetScript("OnEvent", function(self)
         { key = "toy",       label = "Toys",         build = ToyEntries,
           keywordHint = true },
         { key = "macro",     label = "Macros",       build = MacroEntries },
+        { key = "emote",     label = "Emotes",       build = EmoteEntries },
         { key = "battlepet", label = "Battle Pets",  build = PetEntries },
         { key = "outfit",    label = "Outfits",      build = OutfitEntries,
           keepOrder = true },
+        { key = "equipmentset", label = "Equipment Sets",
+          build = EquipmentSetEntries },
         -- keepOrder on both: the markers run star to skull, the order every
         -- marker menu in the game shows. noSearch on both too -- a fixed
         -- handful of rows has nothing worth filtering, and the nav strip
@@ -1227,8 +1332,9 @@ initFrame:SetScript("OnEvent", function(self)
         { key = "spec",      label = "Specializations", build = AllSpecEntries,
           keepOrder = true, noSearch = true },
         -- keepOrder: Profession 1, Profession 2, Cooking, Fishing and
-        -- Archaeology in the fixed order the game lists them, then the same
-        -- five positions' second abilities. noSearch: ten rows.
+        -- Archaeology (First Aid on WoW Forever) in the fixed order the game
+        -- lists them, then the same five positions' second abilities.
+        -- noSearch: ten rows.
         { key = "profession", label = "Professions", build = DynamicProfessionEntries,
           keepOrder = true, noSearch = true },
         -- keepOrder: the panels run in the order the micro menu draws them,
@@ -1268,6 +1374,8 @@ initFrame:SetScript("OnEvent", function(self)
             -- every removal path closes the picker, but a guard is cheaper
             -- than the certainty.
             if not palette.slots[pickerReplaceIndex] then return false end
+            -- A replaced Default Action stays the default.
+            slot.isDefault = palette.slots[pickerReplaceIndex].isDefault
             palette.slots[pickerReplaceIndex] = slot
         elseif not ns.AddSlot(palette, slot) then
             -- ns.AddSlot refuses a full palette. Unreachable from here -- a
@@ -1284,7 +1392,7 @@ initFrame:SetScript("OnEvent", function(self)
         if pickerMenu then return pickerMenu end
 
         local FONT = (EllesmereUI.GetFontPath())
-            or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\Expressway.TTF"
+            or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\EUI Highway.ttf"
         local bgR  = EllesmereUI.DD_BG_R or 0.075
         local bgG  = EllesmereUI.DD_BG_G or 0.113
         local bgB  = EllesmereUI.DD_BG_B or 0.141
@@ -1310,7 +1418,7 @@ initFrame:SetScript("OnEvent", function(self)
         local mbg = menu:CreateTexture(nil, "BACKGROUND")
         mbg:SetAllPoints()
         mbg:SetColorTexture(bgR, bgG, bgB, bgA)
-        EllesmereUI.MakeBorder(menu, 1, 1, 1, brdA, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(menu, 1, 1, 1, brdA, mbg, nil, true)
 
         menu.title = EllesmereUI.MakeFont(menu, 12, nil, 1, 1, 1, 0.9)
         menu.title:SetPoint("TOP", menu, "TOP", 0, -7)
@@ -1367,7 +1475,7 @@ initFrame:SetScript("OnEvent", function(self)
         local sBg = menu.search:CreateTexture(nil, "BACKGROUND")
         sBg:SetAllPoints()
         sBg:SetColorTexture(0, 0, 0, 0.4)
-        EllesmereUI.MakeBorder(menu.search, 1, 1, 1, 0.10, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(menu.search, 1, 1, 1, 0.10, sBg)
         menu.searchPH = menu.search:CreateFontString(nil, "OVERLAY")
         menu.searchPH:SetFont(FONT, 11, "")
         menu.searchPH:SetTextColor(0.5, 0.5, 0.5, 0.6)
@@ -1456,6 +1564,7 @@ initFrame:SetScript("OnEvent", function(self)
             r.icon:SetSize(PICK_ROW_H - 6, PICK_ROW_H - 6)
             r.icon:SetPoint("LEFT", r, "LEFT", 6, 0)
             r.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+            EllesmereUI.SkipListClip(r.icon)
             r.label = EllesmereUI.MakeFont(r, 11, nil, tR, tG, tB, tA)
             r.label:SetJustifyH("LEFT")
             r.label:SetWordWrap(false)
@@ -1477,7 +1586,7 @@ initFrame:SetScript("OnEvent", function(self)
         local custom = CreateFrame("Frame", nil, menu)
         custom:SetPoint("TOPLEFT", menu.back, "BOTTOMLEFT", 7, -6)
         custom:SetPoint("TOPRIGHT", menu.back, "BOTTOMRIGHT", -7, -6)
-        custom:SetHeight(150)
+        custom:SetHeight(158)
         custom:SetFrameLevel(menu:GetFrameLevel() + 2)
         custom:Hide()
         menu.custom = custom
@@ -1500,12 +1609,66 @@ initFrame:SetScript("OnEvent", function(self)
             local bg = box:CreateTexture(nil, "BACKGROUND")
             bg:SetAllPoints()
             bg:SetColorTexture(0, 0, 0, 0.4)
-            EllesmereUI.MakeBorder(box, 1, 1, 1, 0.10, EllesmereUI.PP)
+            EllesmereUI.MakeRoundedBorder(box, 1, 1, 1, 0.10, bg)
             return box
         end
 
+        -- Icon: stored as slot.icon; none keeps the question mark.
+        local ICON_SZ = 38
+        local iconBtn = CreateFrame("Button", nil, custom)
+        iconBtn:SetSize(ICON_SZ, ICON_SZ)
+        iconBtn:SetPoint("TOPLEFT", custom, "TOPLEFT", 1, -1)
+        iconBtn:SetFrameLevel(custom:GetFrameLevel() + 1)
+        local iBg = iconBtn:CreateTexture(nil, "BACKGROUND")
+        iBg:SetAllPoints()
+        iBg:SetColorTexture(0, 0, 0, 0.4)
+        EllesmereUI.MakeRoundedBorder(iconBtn, 1, 1, 1, 0.15, iBg)
+        iconBtn.tex = iconBtn:CreateTexture(nil, "ARTWORK")
+        iconBtn.tex:SetPoint("TOPLEFT", 2, -2)
+        iconBtn.tex:SetPoint("BOTTOMRIGHT", -2, 2)
+        -- Drawn as the menu draws it, atlas tables included.
+        local function ShowIcon(icon)
+            icon = icon or QUESTION_MARK
+            ns.SetIconTexture(iconBtn.tex, icon)
+            ns.ApplyIconCrop(iconBtn.tex, icon)
+        end
+        ShowIcon(nil)
+        local function SetChosenIcon(icon)
+            custom.icon = icon
+            ShowIcon(icon)
+        end
+        custom.SetChosenIcon = SetChosenIcon
+        iconBtn:SetScript("OnEnter", function(s)
+            iBg:SetColorTexture(1, 1, 1, 0.12)
+            EllesmereUI.ShowWidgetTooltip(s, EllesmereUI.L("Choose Icon"))
+        end)
+        iconBtn:SetScript("OnLeave", function()
+            iBg:SetColorTexture(0, 0, 0, 0.4)
+            EllesmereUI.HideWidgetTooltip()
+        end)
+
+        -- The suite's icon picker: the question mark first (it clears the icon),
+        -- then every icon the game offers; a file id or an icon name typed in.
+        local QUESTION_MARK_ID = GetFileIDFromPath(QUESTION_MARK)
+        local PICK_LEAD = { QUESTION_MARK }
+        local iconPick   -- this pane's open of the shared picker
+        local function PickIcon(icon)
+            if icon == QUESTION_MARK or icon == QUESTION_MARK_ID then icon = nil end
+            SetChosenIcon(icon)
+        end
+        iconBtn:SetScript("OnClick", function()
+            local cur = custom.icon
+            iconPick = EllesmereUI.ShowIconPicker({
+                title = EllesmereUI.L("Choose Icon"),
+                -- An atlas entry (the Pings preset) is not in the picker's list.
+                current = type(cur) ~= "table" and cur or nil,
+                lead = PICK_LEAD, customID = true, customName = true,
+                onPick = PickIcon,
+            })
+        end)
+
         local nameLbl = EllesmereUI.MakeFont(custom, 10, nil, tR, tG, tB, tA)
-        nameLbl:SetPoint("TOPLEFT", custom, "TOPLEFT", 1, 0)
+        nameLbl:SetPoint("TOPLEFT", iconBtn, "TOPRIGHT", 8, 1)
         nameLbl:SetText(EllesmereUI.L("Label"))
         local nameBox = MakeInput(custom, 22, false)
         nameBox:SetPoint("TOPLEFT", nameLbl, "BOTTOMLEFT", 0, -3)
@@ -1513,7 +1676,7 @@ initFrame:SetScript("OnEvent", function(self)
         nameBox:SetMaxLetters(24)
 
         local textLbl = EllesmereUI.MakeFont(custom, 10, nil, tR, tG, tB, tA)
-        textLbl:SetPoint("TOPLEFT", nameBox, "BOTTOMLEFT", 0, -8)
+        textLbl:SetPoint("TOPLEFT", iconBtn, "BOTTOMLEFT", 0, -8)
         textLbl:SetText(EllesmereUI.L("Macro Text"))
         local textBox = MakeInput(custom, 62, true)
         textBox:SetPoint("TOPLEFT", textLbl, "BOTTOMLEFT", 0, -3)
@@ -1527,7 +1690,7 @@ initFrame:SetScript("OnEvent", function(self)
         local aBg = addBtn:CreateTexture(nil, "BACKGROUND")
         aBg:SetAllPoints()
         aBg:SetColorTexture(ACCENT.r, ACCENT.g, ACCENT.b, 0.20)
-        EllesmereUI.MakeBorder(addBtn, ACCENT.r, ACCENT.g, ACCENT.b, 0.7, EllesmereUI.PP)
+        EllesmereUI.MakeRoundedBorder(addBtn, ACCENT.r, ACCENT.g, ACCENT.b, 0.7, aBg)
         local aTx = EllesmereUI.MakeFont(addBtn, 11, nil, 1, 1, 1, 0.9)
         aTx:SetPoint("CENTER")
         aTx:SetText(EllesmereUI.L("Add"))
@@ -1538,22 +1701,57 @@ initFrame:SetScript("OnEvent", function(self)
             aBg:SetColorTexture(ACCENT.r, ACCENT.g, ACCENT.b, 0.20)
         end)
         addBtn:SetScript("OnClick", function()
+            if custom.mode == "nest" then
+                -- Nested menu: only its icon and label; unset ones fall back
+                -- in SlotDisplay.
+                local palette = pickerReplaceIndex and Palette(editPalette)
+                local old = palette and palette.slots[pickerReplaceIndex]
+                if not (old and old.kind == "palette") then return end
+                local slot = {}
+                for k, v in pairs(old) do slot[k] = v end
+                local label = strtrim(nameBox:GetText() or "")
+                slot.name = label ~= "" and label or nil
+                slot.icon = custom.icon
+                AssignEntry({ slot = slot })
+                return
+            end
             local body = strtrim(textBox:GetText() or "")
             if body == "" then return end
             local label = strtrim(nameBox:GetText() or "")
             if label == "" then label = "Macro" end
-            -- No icon is stored: SlotDisplay falls back to the question mark,
-            -- which is what an unnamed custom macro looks like on an action bar
-            -- too.
-            if AssignEntry({ slot = { kind = "macrotext", macrotext = body, name = label } }) then
-                nameBox:SetText("")
-                textBox:SetText("")
+            -- No icon picked: SlotDisplay falls back to the question mark.
+            if AssignEntry({ slot = { kind = "macrotext", macrotext = body, name = label,
+                                      icon = custom.icon } }) then
+                custom.Fill(nil)
             end
         end)
+        -- slot: the entry being edited, or nil for a new macro. mode "nest":
+        -- a nested menu's icon and label only, no macro text.
+        function custom.Fill(slot, mode)
+            local nest = mode == "nest"
+            custom.mode = mode
+            nameBox:SetText(slot and slot.name or "")
+            textBox:SetText(slot and slot.macrotext or "")
+            SetChosenIcon(slot and slot.icon or nil)
+            if nest and not (slot and slot.icon) then
+                -- Show the borrowed icon without storing it.
+                ShowIcon(ns.SlotDisplay(slot))
+            end
+            textLbl:SetShown(not nest)
+            textBox:SetShown(not nest)
+            addBtn:ClearAllPoints()
+            addBtn:SetPoint("TOPRIGHT", nest and nameBox or textBox, "BOTTOMRIGHT", 0, nest and -18 or -8)
+            custom:SetHeight(nest and 96 or 158)
+            aTx:SetText(slot and EllesmereUI.L("Save") or EllesmereUI.L("Add"))
+            custom.filled = slot ~= nil
+            EllesmereUI.CloseIconPicker(iconPick)
+        end
+
         menu:SetScript("OnHide", function(m)
             m.search:ClearFocus()
             nameBox:ClearFocus()
             textBox:ClearFocus()
+            EllesmereUI.CloseIconPicker(iconPick)
             -- Replace mode ends with the menu, however it went down --
             -- committed, dismissed, or torn down by a page rebuild.
             pickerReplaceIndex = nil
@@ -1561,9 +1759,19 @@ initFrame:SetScript("OnEvent", function(self)
 
         -- Click-outside dismissal, same test the CDM picker uses. The anchor is
         -- excluded so the "+" click that toggles the menu shut is not also read
-        -- as a click outside it.
+        -- as a click outside it. While the icon picker shows, and through the
+        -- press that closes it (one on its dimmer), a click is the picker's.
         menu:SetScript("OnUpdate", function(m)
-            if IsMouseButtonDown("LeftButton") and not m:IsMouseOver()
+            local down = IsMouseButtonDown("LeftButton")
+            if EllesmereUI.IconPickerShown(iconPick) then
+                m.pickerPress = true
+                return
+            end
+            if m.pickerPress then
+                if down then return end
+                m.pickerPress = nil
+            end
+            if down and not m:IsMouseOver()
                and not (pickerAnchor and pickerAnchor:IsMouseOver()) then
                 m:Hide()
             end
@@ -1712,7 +1920,10 @@ initFrame:SetScript("OnEvent", function(self)
             if not cat.keepOrder then
                 table.sort(list, function(a, b)
                     if (a.pin or false) ~= (b.pin or false) then return a.pin == true end
-                    return a.name < b.name
+                    -- WoW Forever's lower ranks follow their spell's row, highest first.
+                    local an, bn = a.sortName or a.name, b.sortName or b.name
+                    if an ~= bn then return an < bn end
+                    return (a.rankNum or math.huge) > (b.rankNum or math.huge)
                 end)
             end
             pickerLists[cat.key] = list
@@ -1766,12 +1977,13 @@ initFrame:SetScript("OnEvent", function(self)
         menu:Show()
     end
 
-    ShowPickerCustom = function()
+    -- mode "nest": edit a nested menu entry's icon and label.
+    ShowPickerCustom = function(mode)
         local menu = EnsurePickerMenu()
         -- No cat recorded: menu.cat means "a list view is up, re-filter it on a
         -- keystroke", and there is no list here.
         menu.cat = nil
-        menu.title:SetText(EllesmereUI.L("Custom Macro"))
+        menu.title:SetText(mode == "nest" and EllesmereUI.L("Edit Menu Entry") or EllesmereUI.L("Custom Macro"))
         menu.back:Show()
         -- Restated rather than left as it was: the row is shared, and the view
         -- before this one may have been a sub-category's.
@@ -1782,6 +1994,16 @@ initFrame:SetScript("OnEvent", function(self)
         -- scroll child's children.
         menu.scroll:Hide()
         menu.catDivider:Hide()
+        -- Editing fills the pane; a new macro keeps any unsaved draft.
+        local palette = pickerReplaceIndex and Palette(editPalette)
+        local slot = palette and palette.slots[pickerReplaceIndex]
+        if mode == "nest" then
+            menu.custom.Fill(slot, "nest")
+        elseif slot and slot.kind == "macrotext" then
+            menu.custom.Fill(slot)
+        elseif menu.custom.filled or menu.custom.mode then
+            menu.custom.Fill(nil)
+        end
         menu.custom:Show()
         menu:SetHeight(PICK_HEAD_H + PICK_ROW_H + 6 + menu.custom:GetHeight() + 4)
         menu:Show()
@@ -1789,7 +2011,8 @@ initFrame:SetScript("OnEvent", function(self)
 
     -- replaceIndex: open in replace mode on that slot (right-click on an
     -- entry); nil is the "+" append mode.
-    local function TogglePicker(widget, replaceIndex)
+    -- edit: Shift + right-click, open the entry's editor instead of the list.
+    local function TogglePicker(widget, replaceIndex, edit)
         local menu = EnsurePickerMenu()
         if menu:IsShown() and pickerAnchor == widget then
             HidePicker()
@@ -1809,7 +2032,15 @@ initFrame:SetScript("OnEvent", function(self)
         -- briefly show the wrong view.
         menu.cat = nil
         menu.search:SetText("")
-        ShowPickerCategories()
+        local palette = edit and replaceIndex and Palette(editPalette)
+        local slot = palette and palette.slots[replaceIndex]
+        if slot and slot.kind == "macrotext" then
+            ShowPickerCustom()
+        elseif slot and slot.kind == "palette" then
+            ShowPickerCustom("nest")
+        else
+            ShowPickerCategories()
+        end
     end
 
     ---------------------------------------------------------------------------
@@ -1819,9 +2050,32 @@ initFrame:SetScript("OnEvent", function(self)
     --  from what THIS character knows or carries at the moment the chooser
     --  opens -- a preset must never seed a slot that cannot fire. A preset
     --  whose builder comes back empty is left out of the chooser, which is
-    --  also how the class-specific ones gate themselves: IsPlayerSpell answers
+    --  also how the class-specific ones gate themselves: KnowsSpell answers
     --  no to every spell on the wrong class.
     ---------------------------------------------------------------------------
+    -- IsPlayerSpell is a deprecated global, loaded only behind loadDeprecationFallbacks.
+    local function KnowsSpell(spellID)
+        return C_SpellBook.IsSpellKnown(spellID)
+            or (C_SpellBook.IsSpellKnownOrInSpellBook
+                and C_SpellBook.IsSpellKnownOrInSpellBook(spellID)) or false
+    end
+
+    -- The spell presets' one walk: each known spell of the list as an entry,
+    -- in list order, up to MAX_SLOTS (dropped counts the rest).
+    local function KnownSpellSlots(list)
+        local out, dropped = {}, 0
+        for _, spellID in ipairs(list or {}) do
+            if KnowsSpell(spellID) then
+                if #out < MAX_SLOTS then
+                    out[#out + 1] = { kind = "spell", id = spellID }
+                else
+                    dropped = dropped + 1
+                end
+            end
+        end
+        return out, dropped
+    end
+
     local function TargetMarkerSlots()
         local out = {}
         for i = 1, 8 do out[#out + 1] = { kind = "raidtarget", id = i } end
@@ -1882,7 +2136,7 @@ initFrame:SetScript("OnEvent", function(self)
         54452,  64488,  93672,  142542, 162973, 163045, 165669, 165670,
         165802, 166746, 166747, 168907, 172179, 180290, 182773, 183716,
         184353, 188952, 190196, 190237, 193588, 200630, 206195, 208704,
-        209035, 212337, 228940,
+        209035, 212337, 228940, 281615,
     }
     -- A builder returns what it found and, second, how many it had to leave
     -- out. A preset that quietly stopped at the cap was the "it also seems to
@@ -1918,6 +2172,13 @@ initFrame:SetScript("OnEvent", function(self)
         return out, dropped
     end
 
+    local function EquipmentSetSlots()
+        local out = ns.EquipmentSetSlots()
+        local dropped = math.max(0, #out - MAX_SLOTS)
+        for i = #out, MAX_SLOTS + 1, -1 do out[i] = nil end
+        return out, dropped
+    end
+
     -- Self-teleports only, keyed by class. Mage portals are deliberately not
     -- here: a palette entry fires for its owner, and the teleport is the spell
     -- an owner wants.
@@ -1935,18 +2196,7 @@ initFrame:SetScript("OnEvent", function(self)
         },
     }
     local function TeleportSlots()
-        local out, dropped = {}, 0
-        local list = TELEPORT_SPELLS[select(2, UnitClass("player"))]
-        for _, spellID in ipairs(list or {}) do
-            if IsPlayerSpell(spellID) then
-                if #out < MAX_SLOTS then
-                    out[#out + 1] = { kind = "spell", id = spellID }
-                else
-                    dropped = dropped + 1
-                end
-            end
-        end
-        return out, dropped
+        return KnownSpellSlots(TELEPORT_SPELLS[select(2, UnitClass("player"))])
     end
 
     -- The same bag walk ItemEntries does, narrowed to drinkable consumables.
@@ -1976,7 +2226,7 @@ initFrame:SetScript("OnEvent", function(self)
 
     -- Every form a druid can be in, plus the two that are really ways of
     -- moving between them. Aquatic and Flight are listed even though Travel
-    -- Form has absorbed both on most builds: IsPlayerSpell is what decides,
+    -- Form has absorbed both on most builds: KnowsSpell is what decides,
     -- and a spell nobody has simply does not appear.
     local FORM_SPELLS = {
         5487,    -- Bear Form
@@ -1989,16 +2239,7 @@ initFrame:SetScript("OnEvent", function(self)
         114282,  -- Treant Form
     }
     local function FormSlots()
-        local out, dropped = {}, 0
-        for _, spellID in ipairs(FORM_SPELLS) do
-            if IsPlayerSpell(spellID) then
-                if #out < MAX_SLOTS then
-                    out[#out + 1] = { kind = "spell", id = spellID }
-                else
-                    dropped = dropped + 1
-                end
-            end
-        end
+        local out, dropped = KnownSpellSlots(FORM_SPELLS)
         -- Getting OUT is the half of shapeshifting no form spell covers, and
         -- there is no spell for it at all -- /cancelform is the whole of it.
         -- Only offered once a form has been found, so the preset stays hidden
@@ -2020,17 +2261,22 @@ initFrame:SetScript("OnEvent", function(self)
         PALADIN = { 465, 32223, 183435, 317920 },  -- Devotion, Crusader, Retribution, Concentration
     }
     local function StanceSlots()
-        local out, dropped = {}, 0
-        for _, spellID in ipairs(STANCE_SPELLS[select(2, UnitClass("player"))] or {}) do
-            if IsPlayerSpell(spellID) then
-                if #out < MAX_SLOTS then
-                    out[#out + 1] = { kind = "spell", id = spellID }
-                else
-                    dropped = dropped + 1
-                end
-            end
-        end
-        return out, dropped
+        return KnownSpellSlots(STANCE_SPELLS[select(2, UnitClass("player"))])
+    end
+
+    -- Warlock demons and hunter pet slots; Infernal and Doomguard are cooldowns, not pets.
+    local PET_SPELLS = {
+        688,     -- Summon Imp
+        697,     -- Summon Voidwalker
+        712,     -- Summon Succubus
+        713,     -- Summon Incubus
+        366222,  -- Summon Sayaad
+        691,     -- Summon Felhunter
+        30146,   -- Summon Felguard
+        883, 83242, 83243, 83244, 83245,  -- Call Pet 1-5
+    }
+    local function PetSlots()
+        return KnownSpellSlots(PET_SPELLS)
     end
 
     -- By position rather than by identity. A preset is the palette a player
@@ -2128,10 +2374,12 @@ initFrame:SetScript("OnEvent", function(self)
         { label = "Pings",          build = PingSlots },
         { label = "Hearthstones",   build = HearthstoneSlots },
         { label = "Outfits",        build = OutfitSlots },
+        { label = "Equipment Sets", build = EquipmentSetSlots },
         { label = "Teleports",      build = TeleportSlots },
         { label = "Potions",        build = PotionSlots },
         { label = "Druid Forms",    build = FormSlots },
         { label = "Stances",        build = StanceSlots },
+        { label = "Pets",           build = PetSlots },
         { label = "Specializations", build = SpecSlots },
         { label = "Professions",    build = ProfessionSlots },
         { label = "Quest Items",    build = QuestItemSlots },
@@ -2394,7 +2642,7 @@ initFrame:SetScript("OnEvent", function(self)
     local function RebuildMenuRows()
         local m = EnsureMenuMenu()
         local FONT = (EllesmereUI.GetFontPath())
-            or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\Expressway.TTF"
+            or "Interface\\AddOns\\EllesmereUI\\media\\fonts\\EUI Highway.ttf"
         local mH = 4
         local count = PaletteCount()
         for i = 1, count do
@@ -2588,9 +2836,9 @@ initFrame:SetScript("OnEvent", function(self)
         local bg = btn:CreateTexture(nil, "BACKGROUND")
         bg:SetAllPoints()
         bg:SetColorTexture(EllesmereUI.DD_BG_R, EllesmereUI.DD_BG_G, EllesmereUI.DD_BG_B, EllesmereUI.DD_BG_A)
-        local brd = EllesmereUI.MakeBorder(btn, 1, 1, 1, EllesmereUI.DD_BRD_A, PPQ)
-        -- The resting alpha is the text colour's, the channel the hover
-        -- colours below write, so a hover and leave land back on it.
+        local brd = EllesmereUI.MakeRoundedBorder(btn, 1, 1, 1, EllesmereUI.DD_BRD_A, bg)
+        -- The resting alpha is the text color's, the channel the hover
+        -- colors below write, so a hover and leave land back on it.
         local lbl = EllesmereUI.MakeFont(btn, 13, nil, 1, 1, 1, EllesmereUI.DD_TXT_A)
         lbl:SetJustifyH("LEFT")
         lbl:SetWordWrap(false)
@@ -2615,8 +2863,11 @@ initFrame:SetScript("OnEvent", function(self)
         btn:SetScript("OnClick", function()
             if Cfg("enabled") ~= true then return end
             local m = EnsureMenuMenu()
-            if m:IsShown() and m._anchor == btn then m:Hide() return end
-            m._anchor = btn
+            -- The same anchor only in the same dress: a page rebuild may dress
+            -- this button again (page reuse), and an open menu then re-anchors
+            -- to it as it would to a new button.
+            if m:IsShown() and m._anchor == btn and m._anchorGen == Pool.Gen(btn) then m:Hide() return end
+            m._anchor, m._anchorGen = btn, Pool.Gen(btn)
             m:ClearAllPoints()
             m:SetPoint("TOPLEFT", btn, "BOTTOMLEFT", 0, -2)
             RebuildMenuRows()
@@ -2673,7 +2924,7 @@ initFrame:SetScript("OnEvent", function(self)
             and EllesmereUI.L("Left-click to set a keybind, then press any key or\n"
                 .. "click any mouse button to use it.\n"
                 .. "Escape cancels. Right-click here to unbind.")
-            or EllesmereUI.L("Left-click to set a keybind.\nRight-click to unbind.")
+            or EllesmereUI.L("Left-click to set, right-click to unbind.")
         -- The palette's own keybind row sits under a heading that already says
         -- what the key is, but a spec-driven picker has only its label.
         if spec and spec.intro then tip = EllesmereUI.L(spec.intro) .. "\n\n" .. tip end
@@ -2710,6 +2961,8 @@ initFrame:SetScript("OnEvent", function(self)
                 return false
             end,
         })
+        -- A WoW binding that can take a key from another action: undo cannot give it back.
+        kbBtn._noUndo = true
         EllesmereUI.PanelPP.Point(kbBtn, "RIGHT", rgn, "RIGHT", -20, 0)
         rgn._lastInline = kbBtn
         return kbBtn
@@ -2760,6 +3013,8 @@ initFrame:SetScript("OnEvent", function(self)
             w:SetAlpha(0.4)
             w:SetFrameLevel(previewView:GetFrame():GetFrameLevel() + 20)
             HidePreviewTooltip()
+            previewView.tipSuppressed = true
+            previewView:HideSlotTooltip()
         end
         -- The entry under the cursor. The "+" entry resolves to the
         -- last real slot, so dropping there means "move to the end".
@@ -2779,6 +3034,7 @@ initFrame:SetScript("OnEvent", function(self)
             w:SetFrameLevel(previewView:GetFrame():GetFrameLevel() + 1)
         end
         dragFrom, dragging = nil, false
+        previewView.tipSuppressed = nil
         if previewBlock then previewBlock:SetScript("OnUpdate", nil) end
         previewView:SetSelection(nil)
     end
@@ -2805,7 +3061,12 @@ initFrame:SetScript("OnEvent", function(self)
                 if button == "MiddleButton" then
                     if self.isPlaceholder then return end
                     local palette = Palette(editPalette)
-                    if palette and ns.RemoveSlot(palette, self.index) then Refresh() end
+                    if palette and ns.RemoveSlot(palette, self.index) then
+                        -- The entries after it move up, so an open picker's
+                        -- replace index would now name another entry.
+                        HidePicker()
+                        Refresh()
+                    end
                     return
                 end
                 if button == "RightButton" then
@@ -2813,7 +3074,7 @@ initFrame:SetScript("OnEvent", function(self)
                     -- (AssignEntry). Nothing to change on the "+" -- its
                     -- left-click already opens the append picker.
                     if self.isPlaceholder then return end
-                    TogglePicker(self, self.index)
+                    TogglePicker(self, self.index, IsShiftKeyDown())
                     return
                 end
                 -- A loaded cursor still means "place this here" on every entry;
@@ -2866,6 +3127,10 @@ initFrame:SetScript("OnEvent", function(self)
 
         if not previewBlock then
             previewBlock = CreateFrame("Frame", nil, parent)
+            -- Held by this file across builds: out of its page's frame pool, so
+            -- no later dress of the page hands it out for another use, and the
+            -- live palette view built on it below stays as it is.
+            Pool.Keep(previewBlock)
             -- Opted out of the inline search (the RaidFrames overlays'
             -- _searchIgnore, same reason): the search re-anchors collected
             -- children with a single saved point against the WRAPPER it first
@@ -2934,6 +3199,7 @@ initFrame:SetScript("OnEvent", function(self)
                 -- panel down by itself. OnHide propagates from the wrapper, so
                 -- this covers closing the window and switching page alike.
                 HidePicker()
+                if previewView then previewView:SetSelection(nil) end
             end)
 
             -- Blocks the preview outright while the module is off, matching the
@@ -3089,13 +3355,7 @@ initFrame:SetScript("OnEvent", function(self)
                     RebuildPage()
                 end
             end,
-            { disabled = function() return Cfg("enabled") ~= true end, disabledTooltip = "the module" })
-        local tip = EllesmereUI.L("Choose the specs this action menu works in.")
-        cbDD:HookScript("OnEnter", function()
-            local open = EllesmereUI._openDropdownMenu
-            if not (open and open:IsShown()) then EllesmereUI.ShowWidgetTooltip(cbDD, tip) end
-        end)
-        cbDD:HookScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
+            { undoDeep = true, undoAfter = function() CheckShares() Refresh() if cbRefresh then cbRefresh() end end, disabled = function() return Cfg("enabled") ~= true end, disabledTooltip = "the module" })
         EllesmereUI.RegisterWidgetRefresh(cbRefresh)
 
         local label = EllesmereUI.MakeFont(row, 14, nil, 1, 1, 1)
@@ -3159,7 +3419,6 @@ initFrame:SetScript("OnEvent", function(self)
                         onConfirm = function() CopyAllMenuSettings(srcIdx, curIdx) end,
                     })
                 end)
-            ddBtn._ttText = "Copy every setting from another action menu to this one."
             EllesmereUI.RegisterWidgetRefresh(function() ddBtn._refreshLabel() end)
             totalW = totalW + PAIR_GAP + label:GetStringWidth() + GAP + DD_W
         end
@@ -3174,6 +3433,66 @@ initFrame:SetScript("OnEvent", function(self)
         return ROW_H
     end
 
+    -- "Default Action": the entry a release fires when the pointer never chose
+    -- another (unmoved, or in the arc's dead zone), stored as isDefault on the
+    -- slot (ns.SetDefaultSlot). Lists the edited menu's own entries except
+    -- nests, which fire nothing; refilled on every page refresh, since adding,
+    -- removing or reordering entries changes the list.
+    local function BuildDefaultRow(parent, y)
+        local PPQ = EllesmereUI.PanelPP
+        local palIdx = editPalette
+        local ROW_H = 40
+        if EllesmereUI._prebuilding then return ROW_H end
+        local contentPad = EllesmereUI.CONTENT_PAD or 45
+        local rowFrame = CreateFrame("Frame", nil, parent)
+        PPQ.Size(rowFrame, parent:GetWidth() - contentPad * 2, ROW_H)
+        PPQ.Point(rowFrame, "TOPLEFT", parent, "TOPLEFT", contentPad, y)
+
+        local values, order = {}, {}
+        local function Fill()
+            wipe(values)
+            wipe(order)
+            values[0] = EllesmereUI.L("None")
+            order[1] = 0
+            local pal = Palette(palIdx)
+            for i, slot in ipairs(pal and pal.slots or {}) do
+                if slot.kind ~= "palette" then
+                    local _, name = ns.SlotDisplay(slot)
+                    values[i] = name and EllesmereUI.L(name)
+                        or EllesmereUI.Lf("Action %1$s", i)
+                    order[#order + 1] = i
+                end
+            end
+        end
+        Fill()
+
+        local DD_W, GAP = 220, 12
+        local dd = EllesmereUI.BuildDropdownControl(
+            rowFrame, DD_W, rowFrame:GetFrameLevel() + 2, values, order,
+            function()
+                local pal = Palette(palIdx)
+                return (pal and ns.DefaultCell(pal.slots)) or 0
+            end,
+            function(i)
+                ns.SetDefaultSlot(Palette(palIdx), i ~= 0 and i or nil)
+                Refresh()
+            end)
+        EllesmereUI.RegisterWidgetRefresh(function()
+            Fill()
+            dd._invalidateMenu()
+        end)
+        -- The shared dropdown tooltip (hidden while the list is open).
+        dd._ttText = "Fires when you release the keybind without pointing at another action."
+
+        local label = EllesmereUI.MakeFont(rowFrame, 14, nil, 1, 1, 1)
+        label:SetText(EllesmereUI.L("Default Action"))
+        label:SetTextColor(1, 1, 1, 0.6)
+        local totalW = label:GetStringWidth() + GAP + DD_W
+        label:SetPoint("LEFT", rowFrame, "CENTER", -totalW / 2, 0)
+        dd:SetPoint("LEFT", label, "RIGHT", GAP, 0)
+        return ROW_H
+    end
+
     ---------------------------------------------------------------------------
     --  Build Page
     ---------------------------------------------------------------------------
@@ -3181,10 +3500,18 @@ initFrame:SetScript("OnEvent", function(self)
         -- The search index prebuild leaves no page behind for the watcher to
         -- keep current, so the watcher waits for the first live build.
         if not EllesmereUI._prebuilding then EnsureBindWatcher() end
+        -- The rows edit the selected action menu: undo selects a step's menu again.
+        do
+            local cur = editPalette
+            local pal = PaletteRead(cur)
+            EllesmereUI._UndoView("palette:" .. cur, function()
+                if PaletteRead(cur) then editPalette = cur end
+            end, (pal and pal.name) or AutoName(cur))
+        end
 
         local W = EllesmereUI.Widgets
         local y = yOffset
-        local row, h
+        local _, row, h
 
         if EllesmereUI.ClearContentHeader then EllesmereUI:ClearContentHeader() end
         parent._showRowDivider = true
@@ -3215,6 +3542,9 @@ initFrame:SetScript("OnEvent", function(self)
 
         local orientValues = { HORIZONTAL = "Horizontal", VERTICAL = "Vertical" }
         local orientOrder  = { "HORIZONTAL", "VERTICAL" }
+
+        local infoValues = { NONE = "None", TEXT = "Action Text", TOOLTIP = "Tooltip" }
+        local infoOrder  = { "NONE", "TEXT", "TOOLTIP" }
 
 
         -----------------------------------------------------------------------
@@ -3289,9 +3619,7 @@ initFrame:SetScript("OnEvent", function(self)
             { type="toggle", text="Toggle Menu Open",
               disabled=function() return Disabled() or not HasSelectKey() end,
               disabledTooltip="a Toggled Menu Select Action keybind",
-              tooltip="Keep this menu open when you let go of its keybind.\n"
-                  .. "Point at an entry and press the Select Action key to use it.\n"
-                  .. "Press the menu's own keybind again, or Escape, to close it.",
+              tooltip="Keeps the menu open after you let go of its keybind.",
               getValue=function() return ACfg("toggleMode") == true end,
               setValue=function(v) ASet("toggleMode", v); Refresh() end })
         BuildKeybindButton(row._leftRegion, {
@@ -3374,6 +3702,7 @@ initFrame:SetScript("OnEvent", function(self)
         -- Assign to Spec, and beside it Apply All Settings From while there is
         -- another menu to copy from.
         y = y - BuildApplyRow(parent, y, paletteCount > 1)
+        y = y - BuildDefaultRow(parent, y)
 
         -----------------------------------------------------------------------
         --  LAYOUT
@@ -3481,9 +3810,7 @@ initFrame:SetScript("OnEvent", function(self)
                       return Disabled() or ACfg("gridAutoColumns") ~= false
                   end,
                   requireState="disabled", disabledTooltip="Auto Columns",
-                  tooltip=EllesmereUI.Lf("How many entries a row of the grid holds. 1 stacks "
-                      .."them into a single column; %1$s -- the most slots an "
-                      .."action menu can hold -- lays them out in a single row.", MAX_SLOTS),
+                  tooltip="1 makes a single column; the maximum makes a single row.",
                   getValue=function() return ACfg("gridColumns") or 4 end,
                   setValue=function(v) ASet("gridColumns", v); Refresh() end })
             y = y - h
@@ -3597,8 +3924,6 @@ initFrame:SetScript("OnEvent", function(self)
             nestRow, h = W:DualRow(parent, y,
                 { type="slider", text="Nest Distance",
                   disabled=Disabled, disabledTooltip="the module",
-                  tooltip="The gap between a nested menu's icons and the entry "
-                      .."that opens it.",
                   min=0, max=160, step=1,
                   getValue=function() return ACfg("nestBand") or 40 end,
                   setValue=function(v) ASet("nestBand", v); Refresh() end },
@@ -3613,12 +3938,7 @@ initFrame:SetScript("OnEvent", function(self)
                     rows = {
                         { type="dropdown", label="Nest Width",
                           disabled=Disabled, disabledTooltip="the module",
-                          tooltip="How far along the arc a nest may spread its entries."
-                              .." Contained keeps it clear of the next nest either side,"
-                              .." so two of them are never drawn on top of one another."
-                              .." Overflowing lets it use the whole of Max Nest Span."
-                              .." A nest reaches over the plain entries it passes, and"
-                              .." they only give up their angles while it is open.",
+                          tooltip="Contained keeps neighboring nests from overlapping; Overflowing uses all of Max Nest Span.",
                           values={ NONE = "Contained", MIDPOINT = "Overflowing" },
                           order={ "NONE", "MIDPOINT" },
                           get=function() return ACfg("arcChildOverflow") or "NONE" end,
@@ -3626,9 +3946,7 @@ initFrame:SetScript("OnEvent", function(self)
                         { type="slider", label="Max Nest Span",
                           min=30, max=180, step=5,
                           disabled=Disabled, disabledTooltip="the module",
-                          tooltip="The widest angle a nest's entries may spread over."
-                              .." They stay on one ring for as long as they fit inside"
-                              .." it; the rest go onto a second ring further out.",
+                          tooltip="Entries that do not fit go onto a second ring.",
                           get=function() return ACfg("arcChildMaxSpan") or 90 end,
                           set=function(v) ASet("arcChildMaxSpan", v); Refresh() end },
                     },
@@ -3685,7 +4003,6 @@ initFrame:SetScript("OnEvent", function(self)
               setValue=function(v) ASet("showCooldowns", v); Refresh() end },
             { type="toggle", text="Dim Unusable Actions",
               disabled=Disabled, disabledTooltip="the module",
-              tooltip="Dims any actions you can't use right now.",
               getValue=function() return ACfg("showUsability") ~= false end,
               setValue=function(v) ASet("showUsability", v); Refresh() end })
         y = y - h
@@ -3702,115 +4019,96 @@ initFrame:SetScript("OnEvent", function(self)
         -- is a stand-in with no frame to build on.
         row, h = W:DualRow(parent, y,
             { type="label", text="Selection Color" },
-            { type="toggle", text="Show Action Text Label",
+            { type="dropdown", text="Action Info",
               disabled=Disabled, disabledTooltip="the module",
-              tooltip="Show the selected action's name next to the selected icon.",
-              getValue=function() return ACfg("showActionText") == true end,
-              setValue=function(v) ASet("showActionText", v); Refresh() end })
-        if not EllesmereUI._prebuilding then
+              values=infoValues, order=infoOrder,
+              -- A view over two keys (the module's DB_DEFAULTS note): both
+              -- written on every pick, so a menu never holds the two on.
+              getValue=function()
+                  if ACfg("actionTooltip") == true then return "TOOLTIP" end
+                  return ACfg("showActionText") == true and "TEXT" or "NONE"
+              end,
+              setValue=function(v)
+                  ASet("showActionText", v == "TEXT")
+                  ASet("actionTooltip", v == "TOOLTIP")
+                  Refresh()
+              end })
+        do
             local rgn = row._leftRegion
-            local PPQ = EllesmereUI.PanelPP
-
-            local customSwatch, updateCustom = EllesmereUI.BuildColorSwatch(
-                rgn, row:GetFrameLevel() + 3,
-                function()
-                    local c = ACfg("selectColor") or {}
-                    return c[1] or 0.047, c[2] or 0.824, c[3] or 0.624
-                end,
-                function(r2, g2, b2)
-                    ASet("selectColor", { r2, g2, b2 })
-                    ASet("selectColorCustom", true)
-                    ASet("useClassColor", false)
-                    Refresh()
-                end,
-                false, 20)
-            PPQ.Point(customSwatch, "RIGHT", rgn, "RIGHT", -20, 0)
-            local origClick = customSwatch:GetScript("OnClick")
-            customSwatch:SetScript("OnClick", function(self2, ...)
-                if Disabled() then return end
-                if ACfg("selectColorCustom") ~= true or ACfg("useClassColor") == true then
-                    -- First click only chooses the mode; the second opens the
-                    -- picker, exactly like the window-skin pairs.
-                    ASet("selectColorCustom", true)
-                    ASet("useClassColor", false)
-                    Refresh()
-                    return
-                end
-                if origClick then origClick(self2, ...) end
-            end)
-            customSwatch:SetScript("OnEnter", function()
-                EllesmereUI.ShowWidgetTooltip(customSwatch, "Custom Color")
-            end)
-            customSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-
-            local accentSwatch, updateAccent = EllesmereUI.BuildColorSwatch(
-                rgn, row:GetFrameLevel() + 3,
-                function() return EllesmereUI.ResolveActiveAccent() end,
-                function()
-                    ASet("selectColorCustom", false)
-                    ASet("useClassColor", false)
-                    Refresh()
-                end,
-                false, 20)
-            PPQ.Point(accentSwatch, "RIGHT", customSwatch, "LEFT", -8, 0)
-            accentSwatch:SetScript("OnClick", function()
-                if Disabled() then return end
-                ASet("selectColorCustom", false)
-                ASet("useClassColor", false)
-                Refresh()
-            end)
-            accentSwatch:SetScript("OnEnter", function()
-                EllesmereUI.ShowWidgetTooltip(accentSwatch, "Accent Color")
-            end)
-            accentSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-
-            -- The Class Color swatch: the player's own class color, resolved
-            -- live like the accent. Its click chooses the mode; there is no
-            -- picker behind it, the class decides the color.
-            local classSwatch, updateClass = EllesmereUI.BuildColorSwatch(
-                rgn, row:GetFrameLevel() + 3,
-                function()
-                    local c = RAID_CLASS_COLORS
-                        and RAID_CLASS_COLORS[select(2, UnitClass("player"))]
-                    if c then return c.r, c.g, c.b end
-                    return 1, 1, 1
-                end,
-                function()
-                    ASet("useClassColor", true)
-                    Refresh()
-                end,
-                false, 20)
-            PPQ.Point(classSwatch, "RIGHT", accentSwatch, "LEFT", -8, 0)
-            classSwatch:SetScript("OnClick", function()
-                if Disabled() then return end
-                ASet("useClassColor", true)
-                Refresh()
-            end)
-            classSwatch:SetScript("OnEnter", function()
-                EllesmereUI.ShowWidgetTooltip(classSwatch, "Class Color")
-            end)
-            classSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-            rgn._lastInline = classSwatch
-
-            local function refreshSwatches()
-                updateCustom(); updateAccent(); updateClass()
-                if Disabled() then
-                    customSwatch:SetAlpha(0.3)
-                    accentSwatch:SetAlpha(0.3)
-                    classSwatch:SetAlpha(0.3)
-                else
-                    -- Exactly one of the three lit: class outranks custom,
-                    -- matching the module's SelectColor resolution.
-                    local class = ACfg("useClassColor") == true
-                    local custom = not class and ACfg("selectColorCustom") == true
-                    classSwatch:SetAlpha(class and 1 or 0.3)
-                    customSwatch:SetAlpha(custom and 1 or 0.3)
-                    accentSwatch:SetAlpha((class or custom) and 0.3 or 1)
-                end
+            -- A label half has no control: an empty anchor 12 px in from the
+            -- right edge puts the custom swatch where the slot's control sits.
+            if not EllesmereUI._prebuilding then
+                local anchor = CreateFrame("Frame", nil, rgn)
+                EllesmereUI.PanelPP.Size(anchor, 1, 1)
+                EllesmereUI.PanelPP.Point(anchor, "LEFT", rgn, "RIGHT", -12, 0)
+                rgn._lastInline = anchor
             end
-            EllesmereUI.RegisterWidgetRefresh(refreshSwatches)
-            refreshSwatches()
-
+            -- Exactly one of the three lit: class outranks custom, matching
+            -- the module's SelectColor resolution.
+            local function IsClass() return ACfg("useClassColor") == true end
+            local function IsCustom() return not IsClass() and ACfg("selectColorCustom") == true end
+            EllesmereUI.BuildInlineSwatches(rgn, {
+                -- The Class Color swatch: the player's own class color, resolved
+                -- live like the accent. Its click chooses the mode; there is no
+                -- picker behind it, the class decides the color.
+                { tooltip = "Class Color", hasAlpha = false,
+                  getValue = function()
+                      local c = RAID_CLASS_COLORS
+                          and RAID_CLASS_COLORS[select(2, UnitClass("player"))]
+                      if c then return c.r, c.g, c.b end
+                      return 1, 1, 1
+                  end,
+                  setValue = function()
+                      ASet("useClassColor", true)
+                      Refresh()
+                  end,
+                  onClick = function()
+                      if Disabled() then return end
+                      ASet("useClassColor", true)
+                      Refresh()
+                  end,
+                  refreshAlpha = function() return (not Disabled() and IsClass()) and 1 or 0.3 end },
+                { tooltip = "Accent Color", hasAlpha = false,
+                  getValue = function() return EllesmereUI.ResolveActiveAccent() end,
+                  setValue = function()
+                      ASet("selectColorCustom", false)
+                      ASet("useClassColor", false)
+                      Refresh()
+                  end,
+                  onClick = function()
+                      if Disabled() then return end
+                      ASet("selectColorCustom", false)
+                      ASet("useClassColor", false)
+                      Refresh()
+                  end,
+                  refreshAlpha = function()
+                      return (not Disabled() and not IsClass() and not IsCustom()) and 1 or 0.3
+                  end },
+                { tooltip = "Custom Color", hasAlpha = false,
+                  getValue = function()
+                      local c = ACfg("selectColor") or {}
+                      return c[1] or 0.047, c[2] or 0.824, c[3] or 0.624
+                  end,
+                  setValue = function(r2, g2, b2)
+                      ASet("selectColor", { r2, g2, b2 })
+                      ASet("selectColorCustom", true)
+                      ASet("useClassColor", false)
+                      Refresh()
+                  end,
+                  onClick = function(self2)
+                      if Disabled() then return end
+                      if ACfg("selectColorCustom") ~= true or ACfg("useClassColor") == true then
+                          -- First click only chooses the mode; the second opens the
+                          -- picker, exactly like the window-skin pairs.
+                          ASet("selectColorCustom", true)
+                          ASet("useClassColor", false)
+                          Refresh()
+                          return
+                      end
+                      if self2._eabOrigClick then self2._eabOrigClick(self2) end
+                  end,
+                  refreshAlpha = function() return (not Disabled() and IsCustom()) and 1 or 0.3 end },
+            })
         end
         -- No Selection Effects cog: the zoom and both falloffs are hardcoded
         -- off in the module (FalloffRatios / SelectedZoom), pending the
@@ -3821,7 +4119,6 @@ initFrame:SetScript("OnEvent", function(self)
         wmRow, h = W:DualRow(parent, y,
             { type="toggle", text="Hide Unavailable Actions",
               disabled=Disabled, disabledTooltip="the module",
-              tooltip="Hides any actions not available to this character.",
               getValue=function() return ACfg("hideUnusable") ~= false end,
               setValue=function(v) ASet("hideUnusable", v); Refresh() end },
             -- Beside the filter rather than in ACTION MENU SETUP: both of
@@ -3830,11 +4127,7 @@ initFrame:SetScript("OnEvent", function(self)
             -- with no half of it empty.
             { type="toggle", text="Toggle World Markers",
               disabled=Disabled, disabledTooltip="the module",
-              tooltip="Use a world marker entry again to pick that marker "
-                      .."back up. Off places the marker again, at the new "
-                      .."position.\n"
-                      .."This does not change the entry that clears all world "
-                      .."markers, or the cycling entry.",
+              tooltip="Using a marker entry again picks that marker back up.",
               getValue=function() return ACfg("worldMarkerToggle") ~= false end,
               setValue=function(v) ASet("worldMarkerToggle", v); Refresh() end })
         y = y - h
@@ -3844,7 +4137,7 @@ initFrame:SetScript("OnEvent", function(self)
             title = "World Marker Entries",
             rows = {
                 { type="toggle", label="Show Placed-Marker Pips",
-                  tooltip="Mark a world marker entry whose marker is on the ground with a small corner square, so you can see whether pressing it places or picks up.",
+                  tooltip="Adds a corner square to entries whose marker is on the ground.",
                   get=function() return ACfg("worldMarkerPip") ~= false end,
                   set=function(v) ASet("worldMarkerPip", v); Refresh() end },
             },

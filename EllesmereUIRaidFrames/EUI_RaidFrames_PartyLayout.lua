@@ -154,7 +154,7 @@ ns._LayoutPartyFrames = function()
             -- Small Raid keeps its group-1 limit in a party too (every party member
             -- is subgroup 1 there), so a party the driver keeps shown as it turns
             -- into a small raid mid-fight shows group 1, not the first five raiders.
-            local fGroup = smallRaidGroup or ((s.partySmallRaid == true and not ns._InArena()) and 1) or nil
+            local fGroup = smallRaidGroup or ((ns._SmallRaidOn() and not ns._InArena()) and 1) or nil
             wantGroupFilter = fGroup and tostring(fGroup) or "1,2,3,4,5,6,7,8"
         end
 
@@ -255,8 +255,7 @@ end
 ns._UpdatePartyVisibility = function()
     if not ns._partyHeader then return end
     if InCombatLockdown() then return end
-    if ns._partyPvActive then return end
-    if previewActive then return end
+    if ns._partyPvActive or ns._raidPvActive then return end
     -- Defensive: re-assert full opacity unless a size preview is dimming the
     -- real frames (see UpdateVisibility). Out of combat only (bails above).
     if not ns._sizePreviewTier and ns._partyContainerFrame then
@@ -391,10 +390,11 @@ end
 -- we write party_ values onto db.profile, call the closures, then restore.
 ns.ReloadPartyFrames = function(skipButtons)
     if not ns._partyHeader then return end
-    -- Re-evaluate UNIT_FLAGS registration before the temp-swap below (which
-    -- overwrites db.profile), so a section sync/unsync that flips the party's
-    -- effective combat-icon state turns the party trackers on/off in step.
-    if ns.UpdateCombatEventRegistration then ns.UpdateCombatEventRegistration() end
+    -- Re-evaluate the opt-in unit events (UNIT_FLAGS, In Other Phase / Party) before the
+    -- temp-swap below (which overwrites db.profile), so a section sync/unsync that flips
+    -- the party's effective state turns the party trackers on/off in step.
+    ns.UpdateCombatEventRegistration()
+    ns.UpdatePhasePartyEventRegistration()
     local p = ns._partyProxy  -- reads party_ keys with fallthrough
     local raw = db.profile
     -- Scaled reads for everything in INDICATOR_SCALE_KEYS (role/leader/marker
@@ -493,6 +493,8 @@ ns.ReloadPartyFrames = function(skipButtons)
             if d.power then
                 d.power:SetStatusBarTexture(texPath)
                 d.power:GetStatusBarTexture():SetHorizTile(false)
+                -- The next power paint paints its Gradient in full (ns.RF_PaintPowerFill).
+                d._pwGrad = nil
             end
             local u = btn:GetAttribute("unit")
             ns.RF_ApplyPartyKit(btn, d, pp, u and UnitExists(u) and u or nil)
@@ -504,6 +506,7 @@ ns.ReloadPartyFrames = function(skipButtons)
                     d.power:SetHeight(powerH)
                     d.power:SetStatusBarTexture(texPath)
                     d.power:GetStatusBarTexture():SetHorizTile(false)
+                    d._pwGrad = nil
                 end
             end
         end
@@ -513,39 +516,14 @@ ns.ReloadPartyFrames = function(skipButtons)
         end
         if d.UpdatePowerBorder then d.UpdatePowerBorder(true) end
 
-        -- Name text
-        if d.nameText then
-            ApplyFont(d.nameText, pp.nameSize or 10)
-            if d.AnchorNameText then d.AnchorNameText() end
-            -- Override width constraint for party button dimensions (the
-            -- kit's name width is its closure's own).
-            if not d.kit then d.nameText:SetWidth(barW * ns.RF_NAME_WIDTH_FRACTION) end
-        end
-
-        -- Health text
-        if d.healthText then
-            ApplyFont(d.healthText, pp.healthTextSize or 9)
-            if d.AnchorHealthText then d.AnchorHealthText() end
-        end
-
-        -- Power text: hidden with the bar above (not under the kit, whose mana bar stays shown)
-        -- until _UpdateAllPartyButtons below shows it again, and restyled.
-        if d.powerText then
-            if not d.kit then d.powerText:Hide(); d._pwtMode = nil end
-            ApplyFont(d.powerText, pp.powerTextSize or 8)
-            ns._RFAnchorPowerText(d)
-        end
-
-        -- Level text: restyled; _UpdateAllPartyButtons below shows or hides it by position.
-        if d.levelText then
-            ApplyFont(d.levelText, pp.levelTextSize or 10)
-            ns._RFAnchorLevelText(d)
-        end
-
-        -- Heal absorb text
-        if d.healAbsorbText then
-            ApplyFont(d.healAbsorbText, pp.healAbsorbTextSize or 9)
-            if d.AnchorHealAbsorbText then d.AnchorHealAbsorbText() end
+        -- The texts: Power Text hidden with the bar above (not under the kit, whose
+        -- mana bar stays shown) until _UpdateAllPartyButtons below shows it again; every
+        -- text restyled and re-anchored, the name on the party bar width (the kit's is
+        -- its own).
+        if d.AnchorTexts then
+            if not d.kit then ns.RF_TextPowerHide(d) end
+            d.AnchorTexts()
+            ns.RF_TextNameWidth(d, barW)
         end
 
         -- Status text
@@ -590,6 +568,7 @@ ns.ReloadPartyFrames = function(skipButtons)
             local rcSz = PixelSnap(pp.readyCheckSize or 20)
             d.readyCheck:SetSize(rcSz, rcSz)
             if d.AnchorReadyCheck then d.AnchorReadyCheck() end
+            if d.ToggleReadyCheckMouseHandlers then d.ToggleReadyCheckMouseHandlers() end
         end
 
         -- Combat icon
@@ -659,7 +638,7 @@ local function RegisterWithUnlockMode()
         EllesmereUI.MakeUnlockElement({
             key   = "RF_RaidFrames",
             label = "Raid Frames",
-            group = "Raid Frames",
+            group = "Raid & Party Frames",
             order = 500,
             noResize = true,
             -- RF positions its own container via _ApplyTierOffset (base 20-man top-left
@@ -707,7 +686,7 @@ local function RegisterWithUnlockMode()
         EllesmereUI.MakeUnlockElement({
             key   = "RF_PartyFrames",
             label = "Party Frames",
-            group = "Raid Frames",
+            group = "Raid & Party Frames",
             order = 501,
             noResize = true,
 
@@ -743,7 +722,7 @@ local function RegisterWithUnlockMode()
         EllesmereUI.MakeUnlockElement({
             key   = "RF_HealerMana",
             label = "Healer Mana Display",
-            group = "Raid Frames",
+            group = "Raid & Party Frames",
             order = 502,
             noResize = true,
             -- Disabled feature = no mover. Gates on the SETTING (mode none),
@@ -781,6 +760,40 @@ local function RegisterWithUnlockMode()
                     c:ClearAllPoints()
                     c:SetPoint(pos.point, UIParent, pos.relPoint or pos.point, pos.x or 0, pos.y or 0)
                 end
+            end,
+        }),
+        EllesmereUI.MakeUnlockElement({
+            key   = "RF_PlayerGroup",
+            label = "Player Group Label",
+            group = "Raid & Party Frames",
+            order = 503,
+            noResize = true,
+            isHidden = function()
+                return not ns._PGSet().enabled
+            end,
+            -- Built only while enabled: the saved-position pass calls this
+            -- for every element.
+            getFrame = function()
+                if ns._PGSet().enabled then return ns._PGEnsureFrame() end
+                return ns._pgFrame
+            end,
+            getSize = function()
+                local f = ns._pgFrame
+                if f then return f:GetWidth(), f:GetHeight() end
+                return 50, 25
+            end,
+            savePos = function(_, point, relPoint, x, y)
+                ns._PGSet().unlockPos = { point = point, relPoint = relPoint,
+                    x = snap(ns._pgFrame, x), y = snap(ns._pgFrame, y) }
+            end,
+            loadPos = function()
+                return ns._PGSet().unlockPos
+            end,
+            clearPos = function()
+                ns._PGSet().unlockPos = nil
+            end,
+            applyPos = function()
+                ns._PGApplyPos()
             end,
         }),
     })

@@ -1,9 +1,10 @@
 if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_ClientGate.lua)
 -------------------------------------------------------------------------------
 --  EUI_Gamepad_Options.lua -- Global Settings > Gamepad. The settings that
---  apply only while a controller is connected and WoW's gamepad mode is on:
---  which action bars hide, and whether our cast bars hide (Blizzard's gamepad
---  interface draws its own cast bar). Every value lives in its module's
+--  apply only while a controller is connected and WoW's gamepad mode is on
+--  (on WoW Forever: while its Gamepad interface style is on, connected or not;
+--  EllesmereUI.PadModeOn): which action bars hide, and whether our cast bars
+--  hide (Blizzard's gamepad interface draws its own cast bar). Every value lives in its module's
 --  profile (Action Bars bars[key].gamepadHideBar, Unit Frames
 --  player.castbarGamepadHide, Resource Bars castBar.gamepadHide); this page
 --  only reads and writes them and calls the module's apply entry. It
@@ -13,6 +14,11 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 local AB_FOLDER = "EllesmereUIActionBars"
 local UF_FOLDER = "EllesmereUIUnitFrames"
 local RB_FOLDER = "EllesmereUIResourceBars"
+
+-- Options page pool (EllesmereUI_FramePool.lua): frames made here on a pool
+-- host are reset and dressed again by the next build instead of made anew;
+-- elsewhere this is CreateFrame.
+local CreateFrame = EllesmereUI._Pool.CreateFrame
 
 -------------------------------------------------------------------------------
 --  Module access (nil while a module is not loaded)
@@ -88,6 +94,8 @@ function _G._EUI_BuildGamepadPage(pageName, parent, yOffset)
     local BLANK = EllesmereUI.BlankRowCfg
     local y = yOffset
     local _, h
+    -- WoW Forever: the page follows its Gamepad interface style, not a connected controller.
+    local FV = EllesmereUI.IS_FOREVER == true
 
     parent._showRowDivider = true
 
@@ -102,8 +110,13 @@ function _G._EUI_BuildGamepadPage(pageName, parent, yOffset)
         intro:SetPoint("TOPRIGHT", introHost, "TOPRIGHT", 0, -2)
         intro:SetJustifyH("CENTER")
         intro:SetWordWrap(true)
-        intro:SetText(EllesmereUI.L("Everything here applies only while a controller is connected and WoW's gamepad mode is on.") .. "\n"
-            .. EllesmereUI.L("Mouse and keyboard play is unaffected."))
+        if FV then
+            intro:SetText(EllesmereUI.L("Everything here applies only while WoW's gamepad interface is turned on in its Gamepad settings.") .. "\n"
+                .. EllesmereUI.L("Keyboard and mouse play is unaffected, even with a controller connected."))
+        else
+            intro:SetText(EllesmereUI.L("Everything here applies only while a controller is connected and WoW's gamepad mode is on.") .. "\n"
+                .. EllesmereUI.L("Mouse and keyboard play is unaffected."))
+        end
     end
     y = y - 48
 
@@ -119,7 +132,8 @@ function _G._EUI_BuildGamepadPage(pageName, parent, yOffset)
     local barRow
     barRow, h = W:DualRow(parent, y,
         { type = "dropdown", text = "Hide Action Bars",
-          tooltip = "Checked bars hide while a controller is connected and gamepad mode is on, the way Visibility set to Never hides them.",
+          tooltip = FV and "Checked bars hide while WoW's gamepad interface is on."
+              or "Checked bars hide while a controller is connected and gamepad mode is on.",
           values = { __placeholder = "..." }, order = { "__placeholder" },
           getValue = function() return "__placeholder" end,
           setValue = function() end,
@@ -132,7 +146,7 @@ function _G._EUI_BuildGamepadPage(pageName, parent, yOffset)
         if rgn._control then rgn._control:Hide() end
         local cbDD, cbDDRefresh = EllesmereUI.BuildVisOptsCBDropdown(
             rgn, 210, rgn:GetFrameLevel() + 2,
-            BarItems(abNS), BarHidden, SetBarHidden)
+            BarItems(abNS), BarHidden, SetBarHidden, nil, nil, nil, nil, nil, { undo = true })
         PP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
         rgn._control = cbDD
         rgn._lastInline = nil
@@ -155,7 +169,8 @@ function _G._EUI_BuildGamepadPage(pageName, parent, yOffset)
 
     _, h = W:DualRow(parent, y,
         { type = "toggle", text = "Hide Unit Frames Cast Bar",
-          tooltip = "Hides the Unit Frames player cast bar while a controller is connected and gamepad mode is on. Blizzard's gamepad interface shows its own.",
+          tooltip = FV and "Blizzard's gamepad interface shows its own cast bar."
+              or "Blizzard's gamepad interface shows its own cast bar.",
           getValue = function()
               local p = UFPlayer()
               return (p and p.castbarGamepadHide == true) or false
@@ -178,7 +193,8 @@ function _G._EUI_BuildGamepadPage(pageName, parent, yOffset)
               return "This option requires the Unit Frames player frame and its cast bar to be enabled"
           end },
         { type = "toggle", text = "Hide Resource Bars Cast Bar",
-          tooltip = "Hides the Resource & Cast Bars cast bar while a controller is connected and gamepad mode is on. Blizzard's gamepad interface shows its own.",
+          tooltip = FV and "Blizzard's gamepad interface shows its own cast bar."
+              or "Blizzard's gamepad interface shows its own cast bar.",
           getValue = function()
               local cb = RBCast()
               return (cb and cb.gamepadHide == true) or false

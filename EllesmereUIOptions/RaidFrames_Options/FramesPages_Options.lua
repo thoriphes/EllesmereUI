@@ -1,12 +1,21 @@
 if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_ClientGate.lua)
 -------------------------------------------------------------------------------
 --  RaidFrames_Options\FramesPages_Options.lua
---  Raid Frames options: the raid Frames page (BuildMainPage), the Party page
+--  Raid & Party Frames options: the Frames page (Raid tab, BuildMainPage), the Party page
 --  (BuildPartyPage) and the Sort By control both use. Definitions only; the
 --  shared helpers come from ns._RFO_OptEnv (filled by EUI_RaidFrames_Options.lua).
 -------------------------------------------------------------------------------
 local ns = EllesmereUI._ModuleNS["EllesmereUIRaidFrames"]
 if not ns then return end  -- module disabled: no options page
+
+-- Options page pool (EllesmereUI_FramePool.lua): frames made here on a pool
+-- host (a kept page wrapper or menu and every frame it hands out) are reset
+-- and dressed again by the next build instead of made anew; elsewhere this is
+-- CreateFrame.
+local CreateFrame = EllesmereUI._Pool.CreateFrame
+local PoolKept = EllesmereUI._Pool.Kept
+-- Deferred work on a pooled frame stops once the frame was dressed again.
+local PoolGen = EllesmereUI._Pool.Gen
 
 ---------------------------------------------------------------------------
 --  Shared "Sort By" control: Group/Role radio + drag-to-reorder role rows, installed into a DualRow half-region
@@ -29,7 +38,7 @@ local function BuildSortByControl(rgn, opts)
     local sBg = sortBtn:CreateTexture(nil, "BACKGROUND")
     sBg:SetAllPoints()
     sBg:SetColorTexture(EllesmereUI.DD_BG_R, EllesmereUI.DD_BG_G, EllesmereUI.DD_BG_B, EllesmereUI.DD_BG_A)
-    local sBrd = EllesmereUI.MakeBorder(sortBtn, 1, 1, 1, EllesmereUI.DD_BRD_A, PP)
+    local sBrd = EllesmereUI.MakeRoundedBorder(sortBtn, 1, 1, 1, EllesmereUI.DD_BRD_A, sBg)
 
     local sLabel = EllesmereUI.MakeFont(sortBtn, 13, nil, 1, 1, 1)
     sLabel:SetAlpha(EllesmereUI.DD_TXT_A)
@@ -65,7 +74,9 @@ local function BuildSortByControl(rgn, opts)
     local DH = 16       -- divider height
     local EG = EllesmereUI.ELLESMERE_GREEN or { r = 0.05, g = 0.82, b = 0.62 }
 
-    local menuFrame = CreateFrame("Frame", nil, UIParent)
+    -- Kept per Sort By button (the options page pool): a page build that
+    -- dresses the same button again dresses the same menu again.
+    local menuFrame = PoolKept(sortBtn, "rfSortMenu", "Frame", UIParent)
     menuFrame:SetFrameStrata("FULLSCREEN_DIALOG")
     menuFrame:SetFrameLevel(200)
     menuFrame:SetClampedToScreen(true)
@@ -75,7 +86,7 @@ local function BuildSortByControl(rgn, opts)
     local mBg = menuFrame:CreateTexture(nil, "BACKGROUND")
     mBg:SetAllPoints()
     mBg:SetColorTexture(EllesmereUI.DD_BG_R, EllesmereUI.DD_BG_G, EllesmereUI.DD_BG_B, 0.98)
-    EllesmereUI.MakeBorder(menuFrame, 1, 1, 1, EllesmereUI.DD_BRD_A, PP)
+    EllesmereUI.MakeRoundedBorder(menuFrame, 1, 1, 1, EllesmereUI.DD_BRD_A, mBg, nil, true)
 
     -- Declared before OnShow: its OnUpdate suppresses click-away dismiss while a row is dragged.
     local dragRow, dsY, isDragging = nil, nil, false
@@ -333,8 +344,229 @@ local function BuildSortByControl(rgn, opts)
 end
 
 ---------------------------------------------------------------------------
+--  Frame border picks: what a Border Style or Border Color pick writes. The
+--  FRAME DISPLAY rows and the Appearance look controls
+--  (EUI_Appearance_Adapters_Frames.lua) both call these, so a pick made on
+--  either writes the same keys. Nothing here repaints.
+---------------------------------------------------------------------------
+-- Border Style through the tab's writer write(key, v) (the Party tab's goes
+-- to party_<key> on a custom section) and getPx() (the exact size the tab
+-- reads): the style, its offsets and shifts cleared, the style's color, its
+-- Show Behind, its default size and a set exact size cleared. Alpha stays.
+function ns.RFO_PickBorderStyle(write, getPx, v)
+    write("borderTexture", v)
+    write("borderTextureOffset", nil)
+    write("borderTextureOffsetY", nil)
+    write("borderTextureShiftX", nil)
+    write("borderTextureShiftY", nil)
+    local col, behind = EllesmereUI.GetBorderStyleSelectDefaults(v)
+    write("borderColor", col)
+    write("borderBehind", behind)
+    local defSz = EllesmereUI.GetBorderDefaultSize("unitframes", v)
+    if defSz then write("borderSize", defSz) end
+    if getPx() then write("borderSizePx", false) end
+end
+
+-- The Raid tab's Border Color picks (profile p), as its Border Size swatches
+-- pick them: Gradient | Custom | Class Colored, another swatch's click turning
+-- a drawn gradient off, a gradient pick writing its Start as the Start stop
+-- does. v = { mode = "custom", r, g, b, a } | { mode = "class" } |
+-- { mode = "gradient", r, g, b, a (Start), dir, er, eg, eb (End), endMode }.
+function ns.RFO_PickBorderColor(p, v)
+    if v.mode == "gradient" then
+        p.borderColor = { r = v.r, g = v.g, b = v.b }
+        if p.borderClassColored then p.borderClassColored = false end
+        p.borderGradientEnabled = true
+        p.borderGradientDir = (v.dir == "VERTICAL") and "VERTICAL" or "HORIZONTAL"
+        p.borderGradientColor = { r = v.er, g = v.eg, b = v.eb }
+        p.borderGradientEndMode = v.endMode
+        return
+    end
+    if p.borderGradientEnabled and ns.RF_BorderGradientPainter(p) then p.borderGradientEnabled = false end
+    if v.mode == "class" then
+        if not p.borderClassColored then p.borderClassColored = true end
+    else
+        if p.borderClassColored then p.borderClassColored = false end
+        p.borderColor = { r = v.r, g = v.g, b = v.b }
+        p.borderAlpha = v.a or 1
+    end
+end
+
+---------------------------------------------------------------------------
 --  Page Builder
 ---------------------------------------------------------------------------
+local BORDER_GRADIENT_STYLE_TIP = EllesmereUI.BORDER_GRADIENT_STYLES_TIP
+
+-- The Border Size slot's inline swatches (Gradient | Custom | Class Colored): the
+-- gradient swatch opens the gradient picker (EllesmereUI_Widgets_Gradient.lua); the
+-- other two pick the mode, a click on the dimmed one switches to it. rgn = the slot.
+local function BorderColorSwatches(rgn)
+    local env = ns._RFO_OptEnv
+    local SGet, SVal, SWrite = env.SGet, env.SVal, env.SWrite
+    -- The gradient is the Raid tab's (the Party tab shows it, greyed), and its writes
+    -- are for the profile this page was built for (a picker can outlive the page).
+    local profile = env.db.profile
+    local function GradientLive()
+        return env.db.profile == profile and not env.optState._partyCtx
+            and ns.RF_BorderGradientPainter(profile) ~= nil
+    end
+    local function IsClassColored()
+        return SVal("borderClassColored", false)
+    end
+    local function SetColorMode(enabled)
+        local snap = EllesmereUI._SOAttribution(rgn)
+        env.SSet("borderClassColored", enabled)
+        EllesmereUI._settingsChanged = true
+        EllesmereUI._NotifySettingWrite(rgn, snap)
+        EllesmereUI:RefreshPage()
+    end
+    local function ClassRGB()
+        local c = EllesmereUI.GetClassColor(EllesmereUI._playerClass)
+        if c then return c.r, c.g, c.b end
+        return 1, 1, 1
+    end
+    -- Compact Mode's shared outlines draw neither stop in a class color (Class
+    -- Colored greys there): the picker's stops show the colors drawn, the Class
+    -- chips show the saved mode and say why it does not draw, and the Start's
+    -- Class chip is locked there as the row's Class Colored swatch is.
+    local function Compact() return ns.RF_CompactOnTab(false) end
+    -- English source text: the picker translates a chip's line itself (a built
+    -- DisabledTooltip sentence is already translated and no catalog key).
+    local function ClassFollows()
+        if Compact() then return "Not drawn while Compact Mode is on" end
+        return "Follows each unit's class color"
+    end
+    local function CustomRGB()
+        local r, g, b = ns.RF_BaseBorderColor(nil, SGet("borderColor"), 1)
+        return r, g, b, 1
+    end
+    local function ApplyBorder()
+        if ns._BumpAbsorbGen then ns._BumpAbsorbGen() end
+        env.ReloadAndUpdate()
+    end
+    -- The End stop's chips: borderGradientEndMode (unset = the picked end color),
+    -- written for the Raid tab and the profile this page was built for.
+    local endModes = EllesmereUI.GradientEndModes(function() return env.db.profile end,
+        "borderGradientEndMode", ApplyBorder, { "class" },
+        function() if GradientLive() then return profile end end, { class = ClassFollows })
+    for i = 1, #endModes do
+        local e = endModes[i]
+        local own = e.color
+        e.color = function()
+            if Compact() then return nil end
+            return own()
+        end
+    end
+    return {
+        { tooltip = "Gradient",
+          disabled = function()
+              return (env.optState._partyCtx and true or false) or not ns.RF_BorderGradientPainter(env.db.profile)
+          end,
+          disabledTooltip = function()
+              if env.optState._partyCtx then return "Configure gradients on the Raid Frames tab." end
+              return BORDER_GRADIENT_STYLE_TIP
+          end,
+          rawTooltip = true,
+          getValue = function() return ns.RF_BorderGradientRGB(env.db.profile) end,
+          setValue = function(r, g, b)
+              if not GradientLive() then return end
+              SWrite("borderGradientColor", { r=r, g=g, b=b })
+              env.ReloadAndUpdate()
+          end,
+          gradientPicker = {
+              enabled = function() return env.db.profile.borderGradientEnabled and true or false end,
+              setEnabled = function(v)
+                  if GradientLive() then env.SSet("borderGradientEnabled", v and true or false) end
+              end,
+              dir = function()
+                  return env.db.profile.borderGradientDir == "VERTICAL" and "VERTICAL" or "HORIZONTAL"
+              end,
+              setDir = function(v)
+                  if GradientLive() then env.SSet("borderGradientDir", v) end
+              end,
+              -- As drawn: Compact Mode's outline is the custom color whatever the mode.
+              start = function()
+                  if IsClassColored() and not Compact() then return ClassRGB() end
+                  local r, g, b = ns.RF_BaseBorderColor(nil, SGet("borderColor"), 1)
+                  return r, g, b
+              end,
+              startModes = {
+                  { id = "class", label = "Class",
+                    on = function() return IsClassColored() and true or false end,
+                    set = function()
+                        if GradientLive() and not Compact() then env.SSet("borderClassColored", true) end
+                    end,
+                    color = ClassRGB, follows = ClassFollows },
+              },
+              startCustom = CustomRGB,
+              endModes = endModes,
+              setStart = function(r, g, b)
+                  if not GradientLive() then return end
+                  SWrite("borderColor", { r=r, g=g, b=b })
+                  if IsClassColored() then
+                      env.SSet("borderClassColored", false)
+                      EllesmereUI:RefreshPage()
+                  else
+                      env.ReloadAndUpdate()
+                  end
+              end,
+              startNote = function()
+                  if IsClassColored() then return "Class Colored. Picking a color switches the border to Custom Color." end
+              end,
+              snapshot = function()
+                  return EllesmereUI.KeySnapshot(profile, function()
+                      if env.db.profile ~= profile then return end
+                      if ns._BumpAbsorbGen then ns._BumpAbsorbGen() end
+                      env.ReloadAndUpdate()
+                  end, "borderGradientEnabled", "borderGradientDir", "borderGradientColor", "borderGradientEndMode",
+                      "borderColor", "borderClassColored")
+              end,
+          } },
+        { tooltip = "Custom Color", hasAlpha = true,
+          getValue = function() return ns.RF_BaseBorderColor(nil, SGet("borderColor"), SVal("borderAlpha", 1)) end,
+          setValue = function(r, g, b, a)
+              SWrite("borderColor", { r=r, g=g, b=b })
+              SWrite("borderAlpha", a)
+              env.ReloadAndUpdate()
+          end,
+          bindPicker = function()
+              local profile = env.db.profile
+              local oldColor, oldAlpha = profile.borderColor, profile.borderAlpha
+              local lastColor, lastAlpha
+              return function(r, g, b, a)
+                  if env.db.profile ~= profile or env.optState._partyCtx then return false end
+                  lastColor, lastAlpha = { r=r, g=g, b=b }, a
+                  SWrite("borderColor", lastColor)
+                  SWrite("borderAlpha", lastAlpha)
+                  env.ReloadAndUpdate()
+              end, function()
+                  if profile.borderColor ~= lastColor or profile.borderAlpha ~= lastAlpha then return false end
+                  profile.borderColor, profile.borderAlpha = oldColor, oldAlpha
+                  if env.db.profile ~= profile then return false end
+                  if ns._BumpAbsorbGen then ns._BumpAbsorbGen() end
+                  env.ReloadAndUpdate()
+              end
+          end,
+          onClick = function(self)
+              if IsClassColored() then
+                  SetColorMode(false)
+              elseif self._eabOrigClick then
+                  self._eabOrigClick(self)
+              end
+          end,
+          refreshAlpha = function() return IsClassColored() and 0.3 or 1 end },
+        { tooltip = "Class Colored", hasAlpha = false,
+          disabled = function() return ns.RF_CompactOnTab(false) end,
+          disabledTooltip = "Compact Mode", requireState = "disabled",
+          getValue = ClassRGB,
+          setValue = function() end,
+          onClick = function()
+              if not IsClassColored() then SetColorMode(true) end
+          end,
+          refreshAlpha = function() return IsClassColored() and 1 or 0.3 end },
+    }
+end
+
 local function BuildMainPage(pageName, parent, yOffset)
     local env = ns._RFO_OptEnv
     local allGrowthOrder, BuildPreviewModeRow, BuildVisualSections, db = env.allGrowthOrder, env.BuildPreviewModeRow, env.BuildVisualSections, env.db
@@ -343,15 +575,52 @@ local function BuildMainPage(pageName, parent, yOffset)
     local SGet, SGetPx, SSet, SVal = env.SGet, env.SGetPx, env.SSet, env.SVal
     local SWrite, optState = env.SWrite, env.optState
     local W = EllesmereUI.Widgets
-    local _, h
+    local _, h, hdr
     local row
 
-    -- Both Group Growth menus grey out the grid flow while groups are merged,
-    -- where it would render as Right (ReadGroupGrowth).
+    -- Both Group Growth menus grey out the grid flows while groups are merged,
+    -- where they would render as Right (ReadGroupGrowth).
     local function GridFlowOff(v)
-        if v == "DOWNRIGHT" and SVal("mergeGroups", false) then
+        if ns._RFIsGridFlow(v) and SVal("mergeGroups", false) then
             return EllesmereUI.DisabledTooltip("Merge Groups", "disabled")
         end
+    end
+
+    -- Center Groups (base and per-tier): the grid flows never center
+    -- (ns._RFGroupCentered), read through the runtime's own self-heal, which
+    -- renders them as Right in merged mode. Locked in combat: the layout pass
+    -- bails there and would not pick the change up afterwards.
+    local CENTER_TIP = "Centers the shown groups instead of starting at one edge."
+    local CENTER_OFF_TIP = "This option is not available with the Down and then Right group growth."
+    local CENTER_OFF_TIP_RD = "This option is not available with the Right and then Down group growth."
+    local function EffectiveGroupGrowth(gg)
+        local _, eg = ns._RFEffectiveGrowth("DOWN", gg, SVal("mergeGroups", false))
+        return eg
+    end
+    local function IsEffectiveGrid(gg)
+        return ns._RFIsGridFlow(EffectiveGroupGrowth(gg))
+    end
+    local function CenterBlocked(gg)
+        if InCombatLockdown() then return true end
+        return IsEffectiveGrid(gg)
+    end
+    -- getGG returns the Group Growth the toggle belongs to (base or tier).
+    local function CenterBlockedTip(getGG)
+        return function()
+            if InCombatLockdown() then return "Unavailable in combat" end
+            return EffectiveGroupGrowth(getGG()) == "RIGHTDOWN" and CENTER_OFF_TIP_RD or CENTER_OFF_TIP
+        end
+    end
+
+    -- Groups Before Wrap (base and per-tier): only the grid flows wrap. Locked
+    -- in combat like Center Groups.
+    local GRID_OFF_TIP = "This option is only available with the Down and then Right or Right and then Down group growth."
+    local function GridSizeBlocked(gg)
+        if InCombatLockdown() then return true end
+        return not IsEffectiveGrid(gg)
+    end
+    local function GridSizeBlockedTip()
+        return InCombatLockdown() and "Unavailable in combat" or GRID_OFF_TIP
     end
 
     parent._showRowDivider = true
@@ -362,7 +631,8 @@ local function BuildMainPage(pageName, parent, yOffset)
     -------------------------------------------------------------------
     --  FRAME SIZES
     -------------------------------------------------------------------
-    _, h = W:SectionHeader(parent, "FRAME SIZES", y); y = y - h
+    hdr, h = W:SectionHeader(parent, "FRAME SIZES", y); y = y - h
+    EllesmereUI.BuildSectionUnlockJump(hdr, { key = "RF_RaidFrames" })
 
     _, h = W:DualRow(parent, y,
         { type="slider", text="20 Man Frame Width", min=40, max=300, step=1,
@@ -448,16 +718,21 @@ local function BuildMainPage(pageName, parent, yOffset)
                     local eyeTex = eyeBtn:CreateTexture(nil, "OVERLAY")
                     eyeTex:SetAllPoints()
 
+                    -- Kept on ns until this tier's next build, which may never come
+                    -- (the tier was removed): once a rebuild dresses this eye again,
+                    -- maybe as another row's, this refresher leaves it alone.
+                    local eyeGen = PoolGen(eyeBtn)
                     local function RefreshSizeEye()
+                        if PoolGen(eyeBtn) ~= eyeGen then return end
                         local active = ns._sizePreviewTier == tier
                         eyeTex:SetTexture(active and EYE_INVISIBLE or EYE_VISIBLE)
-                        eyeBtn:SetAlpha(active and 0.6 or 0.4)
+                        EllesmereUI.SetGlyphAlpha(eyeBtn, active and 0.6 or 0.4)
                     end
                     RefreshSizeEye()
                     ns["_refreshSizeEye" .. tier] = RefreshSizeEye
 
                     eyeBtn:SetScript("OnEnter", function(self)
-                        self:SetAlpha(0.7)
+                        EllesmereUI.SetGlyphAlpha(self, 0.7)
                         local active = ns._sizePreviewTier == tier
                         EllesmereUI.ShowWidgetTooltip(self, active and "Hide " .. tierLabel .. " preview" or "Preview " .. tierLabel .. " frame size")
                     end)
@@ -535,7 +810,7 @@ local function BuildMainPage(pageName, parent, yOffset)
                 end
 
                 -- X/Y offset cog on the width slider.
-                if not EllesmereUI._prebuilding then
+                do
                     local rgn = sizeRow._leftRegion
                     local function EnsureTierOv()
                         local ovs = ns._EnsureRaidSizeOverrides()
@@ -543,6 +818,11 @@ local function BuildMainPage(pageName, parent, yOffset)
                             ovs[tier] = { width = db.profile.frameWidth or 125, height = db.profile.frameHeight or 60 }
                         end
                         return ovs[tier]
+                    end
+                    local function TierGroupGrowth()
+                        local ovs = db.profile.raidSizeOverrides
+                        return ovs and ovs[tier] and ovs[tier].groupGrowth
+                            or db.profile.groupGrowth or "RIGHT"
                     end
                     local function TierGrowthChanged()
                         -- ReloadAndUpdate reloads the live frames (including the growth-corner anchor) AND re-shows the active size preview, so the two never diverge.
@@ -552,20 +832,17 @@ local function BuildMainPage(pageName, parent, yOffset)
                     -- ns._RFResolveTierOverride): lower tiers set the highest
                     -- count they cover, upper tiers the count they engage at.
                     local TIER_BOUNDS = {
-                        [10] = { key = "sizeCap", label = "Covers Up To", def = 10, min = 5,  max = 14,
-                                 tip = "Highest group size that uses this layout." },
-                        [15] = { key = "sizeCap", label = "Covers Up To", def = 15, min = 11, max = 19,
-                                 tip = "Highest group size that uses this layout." },
+                        [10] = { key = "sizeCap", label = "Covers Up To", def = 10, min = 5,  max = 14 },
+                        [15] = { key = "sizeCap", label = "Covers Up To", def = 15, min = 11, max = 19 },
                         [25] = { key = "sizeMin", label = "Switch At", def = 21, min = 21, max = 30,
-                                 tip = "Group size at which this layout takes over from the 20 Man layout." },
+                                 tip = "Group size where this replaces the 20 Man layout." },
                         [30] = { key = "sizeMin", label = "Switch At", def = 26, min = 22, max = 40,
-                                 tip = "Group size at which this layout takes over from the 25 Man layout." },
+                                 tip = "Group size where this replaces the 25 Man layout." },
                         [40] = { key = "sizeMin", label = "Switch At", def = 31, min = 31, max = 40,
-                                 tip = "Group size at which this layout takes over from the 30 Man layout." },
+                                 tip = "Group size where this replaces the 30 Man layout." },
                     }
                     local tb = TIER_BOUNDS[tier]
                     EllesmereUI.BuildInlineCog(rgn, {
-                        icon = EllesmereUI.DIRECTIONS_ICON,
                         title = EllesmereUI.Lf("%1$s Options", EllesmereUI.L(tierLabel)),
                         rows = {
                             { type="slider", label=tb.label, min=tb.min, max=tb.max, step=1,
@@ -602,6 +879,32 @@ local function BuildMainPage(pageName, parent, yOffset)
                                   end
                                   TierGrowthChanged()
                               end },
+                            { type="toggle", label="Center Groups", tooltip=CENTER_TIP,
+                              get=function()
+                                  local ovs = db.profile.raidSizeOverrides
+                                  local o = ovs and ovs[tier]
+                                  if o and o.groupGrowthCentered ~= nil then return o.groupGrowthCentered end
+                                  return db.profile.groupGrowthCentered == true
+                              end,
+                              set=function(v)
+                                  if InCombatLockdown() then return end
+                                  EnsureTierOv().groupGrowthCentered = v
+                                  TierGrowthChanged()
+                              end,
+                              disabled=function() return CenterBlocked(TierGroupGrowth()) end,
+                              disabledTooltip=CenterBlockedTip(TierGroupGrowth), rawTooltip=true },
+                            { type="slider", label="Groups Before Wrap", min=1, max=7, step=1,
+                              get=function()
+                                  local ovs = db.profile.raidSizeOverrides
+                                  return ns._RFGridSize(ovs and ovs[tier])
+                              end,
+                              set=function(v)
+                                  if InCombatLockdown() then return end
+                                  EnsureTierOv().groupGridSize = v
+                                  TierGrowthChanged()
+                              end,
+                              disabled=function() return GridSizeBlocked(TierGroupGrowth()) end,
+                              disabledTooltip=GridSizeBlockedTip, rawTooltip=true },
                             { type="dropdown", label="Unit Growth",
                               values=growthValues, order=allGrowthOrder,
                               get=function()
@@ -672,7 +975,7 @@ local function BuildMainPage(pageName, parent, yOffset)
         if #availableTiers > 0 then
             autoResizeRow, h = W:DualRow(parent, y,
                 { type="dropdown", text="Add Custom Raid Size",
-                  tooltip="This option allows you to set custom frame sizing and positioning to different raid sizes. Note: This does NOT resize/reposition frames while in combat, if players join/leave mid combat it will resize after combat completes.",
+                  tooltip="Sets custom frame sizing for a raid size. Resizes after combat, not during it.",
                   values=availableValues, order=availableOrder,
                   getValue=function() return "_select" end,
                   setValue=function(v)
@@ -711,7 +1014,7 @@ local function BuildMainPage(pageName, parent, yOffset)
                     if k == "trackedBuffs" then return SVal(arKeyMap[k], true) end
                     return SVal(arKeyMap[k], false)
                 end,
-                function(k, v) SSet(arKeyMap[k], v) end)
+                function(k, v) SSet(arKeyMap[k], v) end, nil, nil, nil, nil, nil, { undo = true })
             PP.Point(cbDD, "RIGHT", rightRgn, "RIGHT", -20, 0)
             rightRgn._control = cbDD
         end
@@ -734,17 +1037,17 @@ local function BuildMainPage(pageName, parent, yOffset)
     -- value comes back when it is off.
     local spacingRow
     spacingRow, h = W:DualRow(parent, y,
-        { type="slider", pixel=true, text="Frame Spacing", min=-5, max=15, step=1,
+        { type="slider", pixel=true, text="Frame Spacing", min=-5, max=50, step=1,
           disabled=function() return ns.RF_CompactOn(db.profile, false) end,
           disabledTooltip="Compact Mode", requireState="disabled",
           getValue=function() return SVal("cellSpacing", 2) end,
           setValue=function(v) SSet("cellSpacing", v) end },
-        { type="slider", pixel=true, text="Group Spacing", min=-5, max=15, step=1,
+        { type="slider", pixel=true, text="Group Spacing", min=-5, max=50, step=1,
           disabled=function() return ns.RF_GridOn(db.profile) end,
           disabledTooltip="Grid Mode", requireState="disabled",
           getValue=function() return SVal("groupSpacing", 8) end,
           setValue=function(v) SSet("groupSpacing", v) end });  y = y - h
-    if not EllesmereUI._prebuilding then
+    do
         -- A mode that is on stays reachable, so it can always be turned off.
         local COMPACT_TIP = "This option requires a Pixels or Pixels Textured border above size 0 on the EllesmereUI look."
         local function CompactBlocked()
@@ -779,40 +1082,28 @@ local function BuildMainPage(pageName, parent, yOffset)
         } })
     end
 
-    -- Border Style (+ options cog) | Border Size (+ Border swatch). Mirrors Unit Frames: ONE border recolored by state (hover/target), full SharedMedia support. Hover/Target swatches live on the row below.
+    -- Border Style (+ options cog) | Border Size (+ Border swatches). Mirrors Unit Frames: ONE border recolored by state (hover/target), full SharedMedia support. Hover/Target swatches live on the row below.
     local bdrTexValues, bdrTexOrder = EllesmereUI.GetBorderTextureDropdown()
     local borderStyleRow
     borderStyleRow, h = W:DualRow(parent, y,
         StockGate({ type="dropdown", text="Border Style", values=bdrTexValues, order=bdrTexOrder,
           getValue=function() return SGet("borderTexture") or "solid" end,
           setValue=function(v)
-              SWrite("borderTexture", v)
-              SWrite("borderTextureOffset", nil)
-              SWrite("borderTextureOffsetY", nil)
-              SWrite("borderTextureShiftX", nil)
-              SWrite("borderTextureShiftY", nil)
-              local _bcol, _bbehind = EllesmereUI.GetBorderStyleSelectDefaults(v)
-              SWrite("borderColor", _bcol)
-              SWrite("borderBehind", _bbehind)
-              local defSz = EllesmereUI.GetBorderDefaultSize("unitframes", v)
-              if defSz then SWrite("borderSize", defSz) end
-              -- A style pick returns the size to its step: clear a set exact size.
-              if SGetPx("borderSizePx", "borderSize") then SWrite("borderSizePx", false) end
+              ns.RFO_PickBorderStyle(SWrite, function() return SGetPx("borderSizePx", "borderSize") end, v)
               -- Rebuild: the offset row below exists only for a textured style.
               ReloadAndUpdate(); EllesmereUI:RefreshPage(true)
           end }),
         -- Exact pixel size: borderSize keeps its step, borderSizePx the pixels.
-        StockGate(EllesmereUI.BorderPxSliderCfg({
+        StockGate(EllesmereUI.BorderPxSliderCfg({ trackWidth=120,
           getStep=function() return SVal("borderSize", 1) end,
           setStep=function(v) SWrite("borderSize", v) end,
           getTex=function() return SGet("borderTexture") or "solid" end,
           getPx=function() return SGetPx("borderSizePx", "borderSize") end,
           setPx=function(v) SWrite("borderSizePx", v) end,
           apply=ReloadAndUpdate })));  y = y - h
-    if not EllesmereUI._prebuilding then
+    do
         local rgn = borderStyleRow._leftRegion
         local cogBtn = EllesmereUI.BuildInlineCog(rgn, {
-            icon = EllesmereUI.DIRECTIONS_ICON,
             title = "Border Options",
             rows = {
                 { type="slider", label="Shift X", min=-10, max=10, step=1,
@@ -834,32 +1125,19 @@ local function BuildMainPage(pageName, parent, yOffset)
                   set=function(v) SSet("borderBehind", v) end },
             },
         })
-        local function UpdateCogVis()
-            local tex = SGet("borderTexture") or "solid"
-            if tex == "solid" then cogBtn:Hide() else cogBtn:Show() end
+        if not EllesmereUI._prebuilding then
+            local function UpdateCogVis()
+                local tex = SGet("borderTexture") or "solid"
+                if tex == "solid" then cogBtn:Hide() else cogBtn:Show() end
+            end
+            EllesmereUI.RegisterWidgetRefresh(UpdateCogVis)
+            UpdateCogVis()
         end
-        EllesmereUI.RegisterWidgetRefresh(UpdateCogVis)
-        UpdateCogVis()
     end
-    if not EllesmereUI._prebuilding then
+    do
         local rgn = borderStyleRow._rightRegion
-        local lvl = borderStyleRow:GetFrameLevel() + 3
-        local borderSwatch, updBorder = EllesmereUI.BuildColorSwatch(
-            rgn, lvl,
-            function()
-                local c = SGet("borderColor") or { r = 0, g = 0, b = 0 }
-                return c.r, c.g, c.b, SVal("borderAlpha", 1)
-            end,
-            function(r, g, b, a)
-                SWrite("borderColor", { r=r, g=g, b=b }); SWrite("borderAlpha", a); ReloadAndUpdate()
-            end, true, 20)
-        borderSwatch:SetPoint("RIGHT", rgn._lastInline or rgn._control, "LEFT", -8, 0)
-        rgn._lastInline = borderSwatch
-        borderSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(borderSwatch, "Border") end)
-        borderSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-        EllesmereUI.RegisterWidgetRefresh(function() updBorder() end)
-        -- Corner Radius (EllesmereUI_RoundedCorners.lua): an inline cog left
-        -- of the Border swatch.
+        -- Corner Radius (EllesmereUI_RoundedCorners.lua): an inline cog beside
+        -- the control, the Border swatches left of it.
         EllesmereUI.BuildInlineCog(rgn, {
             title = "Corner Radius", tip = "Corner Radius",
             disabled = function() return not EllesmereUI.RoundedStyleOK(SGet("borderTexture")) end,
@@ -870,6 +1148,7 @@ local function BuildMainPage(pageName, parent, yOffset)
                   set = function(v) SSet("cornerRadius", v) end },
             }, function() return SGet("cornerMask") end, function(v) SSet("cornerMask", v) end),
         })
+        EllesmereUI.BuildInlineSwatches(rgn, BorderColorSwatches(rgn))
     end
 
     -- Width Offset | Height Offset: the textured edge's outward offsets as their
@@ -933,59 +1212,29 @@ local function BuildMainPage(pageName, parent, yOffset)
           values={ __placeholder = "All" }, order={ "__placeholder" },
           getValue=function() return "__placeholder" end,
           setValue=function() end });  y = y - h
-    if not EllesmereUI._prebuilding then
+    do
         local rightRgn = hoverBordersRow._rightRegion
-        if rightRgn._control then rightRgn._control:Hide() end
-        local hbItems = {
-            { key = "hover",  label = "Hover Border" },
-            { key = "target", label = "Target Border" },
-        }
-        local hbKeyMap = { hover = "hoverBorderEnabled", target = "targetBorderEnabled" }
         local UpdateHBSwatchVis  -- forward declare; assigned after swatches
-        local cbDD = EllesmereUI.BuildVisOptsCBDropdown(
-            rightRgn, 170, rightRgn:GetFrameLevel() + 2,
-            hbItems,
-            function(k) return SVal(hbKeyMap[k], true) end,
-            function(k, v)
-                SSet(hbKeyMap[k], v)
-                if UpdateHBSwatchVis then UpdateHBSwatchVis() end
-            end)
-        PP.Point(cbDD, "RIGHT", rightRgn, "RIGHT", -20, 0)
-        rightRgn._control = cbDD
-        rightRgn._lastInline = nil
-
-        -- Hover sits nearest the dropdown, Target to its left.
-        local lvl = hoverBordersRow:GetFrameLevel() + 3
-        local hoverSwatch, updHover = EllesmereUI.BuildColorSwatch(
-            rightRgn, lvl,
-            function()
-                local c = SGet("hoverBorderColor") or { r = 1, g = 1, b = 1 }
-                return c.r, c.g, c.b, SVal("hoverBorderAlpha", 1)
-            end,
-            function(r, g, b, a)
-                SWrite("hoverBorderColor", { r=r, g=g, b=b }); SWrite("hoverBorderAlpha", a); ReloadAndUpdate()
-            end, true, 20)
-        hoverSwatch:SetPoint("RIGHT", rightRgn._lastInline or rightRgn._control, "LEFT", -8, 0)
-        rightRgn._lastInline = hoverSwatch
-        hoverSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(hoverSwatch, "Hover") end)
-        hoverSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-
-        local targetSwatch, updTarget = EllesmereUI.BuildColorSwatch(
-            rightRgn, lvl,
-            function()
-                local c = SGet("targetBorderColor") or { r = 1, g = 1, b = 1 }
-                return c.r, c.g, c.b, SVal("targetBorderAlpha", 1)
-            end,
-            function(r, g, b, a)
-                SWrite("targetBorderColor", { r=r, g=g, b=b }); SWrite("targetBorderAlpha", a); ReloadAndUpdate()
-            end, true, 20)
-        targetSwatch:SetPoint("RIGHT", rightRgn._lastInline, "LEFT", -8, 0)
-        rightRgn._lastInline = targetSwatch
-        targetSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(targetSwatch, "Target") end)
-        targetSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
-        -- Stock styles: the stock selection ring carries its own colour.
-        local targetBlocked = EllesmereUI.BlizzStyle
-            and EllesmereUI.BlizzStyle.BlockInline("raidframes", targetSwatch) or false
+        local cbDD
+        if not EllesmereUI._prebuilding then
+            if rightRgn._control then rightRgn._control:Hide() end
+            local hbItems = {
+                { key = "hover",  label = "Hover Border" },
+                { key = "target", label = "Target Border" },
+            }
+            local hbKeyMap = { hover = "hoverBorderEnabled", target = "targetBorderEnabled" }
+            cbDD = EllesmereUI.BuildVisOptsCBDropdown(
+                rightRgn, 170, rightRgn:GetFrameLevel() + 2,
+                hbItems,
+                function(k) return SVal(hbKeyMap[k], true) end,
+                function(k, v)
+                    SSet(hbKeyMap[k], v)
+                    if UpdateHBSwatchVis then UpdateHBSwatchVis() end
+                end, nil, nil, nil, nil, nil, { undo = true })
+            PP.Point(cbDD, "RIGHT", rightRgn, "RIGHT", -20, 0)
+            rightRgn._control = cbDD
+            rightRgn._lastInline = nil
+        end
 
         -- Highlight thickness when borderless or compact; a drawn individual border is recolored.
         -- Exact pixel sizes (hover/targetBorderSizePx beside the steps) in the frame's
@@ -1011,7 +1260,6 @@ local function BuildMainPage(pageName, parent, yOffset)
             setPx=function(v) SWrite("targetBorderSizePx", v) end,
             apply=ReloadAndUpdate })
         local hlCog = EllesmereUI.BuildInlineCog(rightRgn, {
-            icon = EllesmereUI.DIRECTIONS_ICON,
             title = "Highlight Border",
             rows = {
                 { type="slider", label="Hover Border Size", min=1, max=hoverPx.max, step=1,
@@ -1025,24 +1273,69 @@ local function BuildMainPage(pageName, parent, yOffset)
                   get=targetPx.getValue, set=targetPx.setValue },
             },
         })
-        local function UpdateHLCogVis()
-            -- Under a stock style the EllesmereUI border is stood down, so
-            -- the hover border draws on its own at this size.
-            local bs = (ns.RF_Stock and ns.RF_Stock()) and 0 or SVal("borderSize", 1)
-            if bs > 0 and not ns.RF_CompactOnTab(optState._partyCtx) then
-                hlCog:Hide()
-            else hlCog:Show() end
-        end
-        EllesmereUI.RegisterWidgetRefresh(UpdateHLCogVis)
-        UpdateHLCogVis()
 
-        -- Gray a swatch when its border state is off but keep it clickable so the color can be pre-set (matches the Heal Prediction swatch).
-        UpdateHBSwatchVis = function()
-            hoverSwatch:SetAlpha(SVal("hoverBorderEnabled", true) and 1 or 0.3)
-            targetSwatch:SetAlpha((not targetBlocked and SVal("targetBorderEnabled", true)) and 1 or 0.3)
+        if not EllesmereUI._prebuilding then
+            -- Hover sits nearest the cog (the dropdown while the cog is hidden),
+            -- Target to its left.
+            local lvl = hoverBordersRow:GetFrameLevel() + 3
+            local hoverSwatch, updHover = EllesmereUI.BuildColorSwatch(
+                rightRgn, lvl,
+                function()
+                    local c = SGet("hoverBorderColor") or { r = 1, g = 1, b = 1 }
+                    return c.r, c.g, c.b, SVal("hoverBorderAlpha", 1)
+                end,
+                function(r, g, b, a)
+                    SWrite("hoverBorderColor", { r=r, g=g, b=b }); SWrite("hoverBorderAlpha", a); ReloadAndUpdate()
+                end, true, EllesmereUI.INLINE_SWATCH_SIZE)
+            hoverSwatch:SetPoint("RIGHT", rightRgn._lastInline or rightRgn._control, "LEFT", -8, 0)
+            local hoverAnchor = rightRgn._lastInline or rightRgn._control  -- memo: what Hover hangs from
+            rightRgn._lastInline = hoverSwatch
+            hoverSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(hoverSwatch, "Hover") end)
+            hoverSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
+
+            local targetSwatch, updTarget = EllesmereUI.BuildColorSwatch(
+                rightRgn, lvl,
+                function()
+                    local c = SGet("targetBorderColor") or { r = 1, g = 1, b = 1 }
+                    return c.r, c.g, c.b, SVal("targetBorderAlpha", 1)
+                end,
+                function(r, g, b, a)
+                    SWrite("targetBorderColor", { r=r, g=g, b=b }); SWrite("targetBorderAlpha", a); ReloadAndUpdate()
+                end, true, EllesmereUI.INLINE_SWATCH_SIZE)
+            targetSwatch:SetPoint("RIGHT", rightRgn._lastInline, "LEFT", -8, 0)
+            rightRgn._lastInline = targetSwatch
+            targetSwatch:SetScript("OnEnter", function() EllesmereUI.ShowWidgetTooltip(targetSwatch, "Target") end)
+            targetSwatch:SetScript("OnLeave", function() EllesmereUI.HideWidgetTooltip() end)
+            -- Stock styles: the stock selection ring carries its own color.
+            local targetBlocked = EllesmereUI.BlizzStyle
+                and EllesmereUI.BlizzStyle.BlockInline("raidframes", targetSwatch) or false
+
+            local function UpdateHLCogVis()
+                -- Under a stock style the EllesmereUI border is stood down, so
+                -- the hover border draws on its own at this size.
+                local bs = (ns.RF_Stock and ns.RF_Stock()) and 0 or SVal("borderSize", 1)
+                if bs > 0 and not ns.RF_CompactOnTab(optState._partyCtx) then
+                    hlCog:Hide()
+                else hlCog:Show() end
+                -- The swatches close up on the dropdown while the cog is hidden.
+                local anchor = hlCog:IsShown() and hlCog or cbDD
+                if anchor ~= hoverAnchor then
+                    hoverAnchor = anchor
+                    hoverSwatch:ClearAllPoints()
+                    hoverSwatch:SetPoint("RIGHT", anchor, "LEFT", -8, 0)
+                end
+            end
+            EllesmereUI.RegisterWidgetRefresh(UpdateHLCogVis)
+            UpdateHLCogVis()
+
+            -- Gray a swatch when its border state is off but keep it clickable so the color can be pre-set (matches the Heal Prediction swatch).
+            UpdateHBSwatchVis = function()
+                hoverSwatch:SetAlpha(SVal("hoverBorderEnabled", true) and 1 or 0.3)
+                targetSwatch:SetAlpha((not targetBlocked and SVal("targetBorderEnabled", true)) and 1 or 0.3)
+            end
+            EllesmereUI.RegisterWidgetRefresh(function() updHover(); updTarget(); UpdateHBSwatchVis() end)
+            UpdateHBSwatchVis()
         end
-        EllesmereUI.RegisterWidgetRefresh(function() updHover(); updTarget(); UpdateHBSwatchVis() end)
-        UpdateHBSwatchVis()
     end
 
     -------------------------------------------------------------------
@@ -1051,10 +1344,10 @@ local function BuildMainPage(pageName, parent, yOffset)
     _, h = W:SectionHeader(parent, "LAYOUT", y); y = y - h
 
     -- Group Growth | Unit Growth: separated groups (Merge Groups off) support every
-    -- combination of the two axes (5 Group Growth values x 4 Unit Growth ones), but
+    -- combination of the two axes (6 Group Growth values x 4 Unit Growth ones), but
     -- merged mode's single Blizzard flat header can only make its column direction
     -- perpendicular to Unit Growth, so a same-axis pair -- and the two-axis grid
-    -- flow, which it renders as a plain RIGHT run (see ReadGroupGrowth in
+    -- flows, which it renders as a plain RIGHT run (see ReadGroupGrowth in
     -- EUI_RaidFrames_Options.lua) -- gets silently reinterpreted (see the colAnchor
     -- comment in EUI_RaidFrames_Layout.lua)
     -- -- KeepGrowthPerpendicular bumps the other axis instead. A base edit can also
@@ -1072,7 +1365,8 @@ local function BuildMainPage(pageName, parent, yOffset)
         end
     end
 
-    _, h = W:DualRow(parent, y,
+    local growthRow
+    growthRow, h = W:DualRow(parent, y,
         { type="dropdown", text="Group Growth", values=groupGrowthValues, order=groupGrowthOrder,
           disabledValues=GridFlowOff,
           getValue=function() return ReadGroupGrowth(SVal("groupGrowth", "RIGHT")) end,
@@ -1102,6 +1396,28 @@ local function BuildMainPage(pageName, parent, yOffset)
               if ns._BumpAbsorbGen then ns._BumpAbsorbGen() end
               ReloadAndUpdate()
           end });  y = y - h
+    EllesmereUI.BuildInlineCog(growthRow._leftRegion, { title = "Group Growth",
+        captureRegion = growthRow._leftRegion, rows = {
+        { type="toggle", label="Center Groups", tooltip=CENTER_TIP,
+          get=function() return db.profile.groupGrowthCentered == true end,
+          set=function(v)
+              if InCombatLockdown() then return end
+              db.profile.groupGrowthCentered = v
+              ReloadAndUpdate()
+          end,
+          disabled=function() return CenterBlocked(SVal("groupGrowth", "RIGHT")) end,
+          disabledTooltip=CenterBlockedTip(function() return SVal("groupGrowth", "RIGHT") end),
+          rawTooltip=true },
+        { type="slider", label="Groups Before Wrap", min=1, max=7, step=1,
+          get=function() return ns._RFGridSize(nil, db.profile) end,
+          set=function(v)
+              if InCombatLockdown() then return end
+              db.profile.groupGridSize = v
+              ReloadAndUpdate()
+          end,
+          disabled=function() return GridSizeBlocked(SVal("groupGrowth", "RIGHT")) end,
+          disabledTooltip=GridSizeBlockedTip, rawTooltip=true },
+    } })
 
     -- Row 4: Sort By (custom dropdown with drag-to-reorder roles) | Self Position
     local sortRow
@@ -1163,7 +1479,7 @@ local function BuildMainPage(pageName, parent, yOffset)
             title = "Class Sorting",
             rows = {
                 { type = "toggle", label = "Prioritize Class",
-                  tooltip = "This will not override sorting by role",
+                  tooltip = "Does not override sorting by role.",
                   get = function() return db.profile.prioritizeClass end,
                   set = function(v) db.profile.prioritizeClass = v; ReloadAndUpdate() end,
                   disabled = FsOwns,
@@ -1208,9 +1524,11 @@ local function BuildMainPage(pageName, parent, yOffset)
               end) });  y = y - h
 
         -- Left dropdown becomes a checkbox dropdown for groups 1-8.
-        if not EllesmereUI._prebuilding then
+        do
         local rgn = showGroupsRow._leftRegion
-        if rgn._control then rgn._control:Hide() end
+        if not EllesmereUI._prebuilding then
+            if rgn._control then rgn._control:Hide() end
+        end
 
         -- The order is ignored while groups are merged, so only offer dragging when it applies.
         local useCustomOrder = db.profile.customGroupOrder and not db.profile.mergeGroups
@@ -1239,53 +1557,54 @@ local function BuildMainPage(pageName, parent, yOffset)
             ReloadAndUpdate()
         end
 
-        local cbDD, cbDDRefresh
-        if useCustomOrder then
-            cbDD, cbDDRefresh = EllesmereUI.BuildReorderCBDropdown(
-                rgn, 170, rgn:GetFrameLevel() + 2,
-                groupItems, GroupVisible, SetGroupVisible, {
-                    hint = EllesmereUI.L("Drag to Reorder Groups"),
-                    canReorder = function() return not InCombatLockdown() and not db.profile.mergeGroups end,
-                    setOrder = function(order)
-                        if InCombatLockdown() or db.profile.mergeGroups then return end
-                        db.profile.groupOrder = order
-                        ReloadAndUpdate()
-                    end,
-                    summaryLabel = function(movable, _, getFn)
-                        local visible = {}
-                        for _, item in ipairs(movable) do
-                            if getFn(item.key) then
-                                visible[#visible + 1] = EllesmereUI.L("Group") .. " " .. item.key
+        if not EllesmereUI._prebuilding then
+            local cbDD, cbDDRefresh
+            if useCustomOrder then
+                cbDD, cbDDRefresh = EllesmereUI.BuildReorderCBDropdown(
+                    rgn, 170, rgn:GetFrameLevel() + 2,
+                    groupItems, GroupVisible, SetGroupVisible, { undoDeep = true, undoAfter = function() ReloadAndUpdate() end,
+                        hint = EllesmereUI.L("Drag to Reorder Groups"),
+                        canReorder = function() return not InCombatLockdown() and not db.profile.mergeGroups end,
+                        setOrder = function(order)
+                            if InCombatLockdown() or db.profile.mergeGroups then return end
+                            db.profile.groupOrder = order
+                            ReloadAndUpdate()
+                        end,
+                        summaryLabel = function(movable, _, getFn)
+                            local visible = {}
+                            for _, item in ipairs(movable) do
+                                if getFn(item.key) then
+                                    visible[#visible + 1] = EllesmereUI.L("Group") .. " " .. item.key
+                                end
                             end
-                        end
-                        return #visible > 0 and table.concat(visible, ", ") or EllesmereUI.L("None")
-                    end,
-                })
-        else
-            cbDD, cbDDRefresh = EllesmereUI.BuildVisOptsCBDropdown(
-                rgn, 170, rgn:GetFrameLevel() + 2,
-                groupItems, GroupVisible, SetGroupVisible)
+                            return #visible > 0 and table.concat(visible, ", ") or EllesmereUI.L("None")
+                        end,
+                    })
+            else
+                cbDD, cbDDRefresh = EllesmereUI.BuildVisOptsCBDropdown(
+                    rgn, 170, rgn:GetFrameLevel() + 2,
+                    groupItems, GroupVisible, SetGroupVisible, nil, nil, nil, nil, nil, { undo = true })
+            end
+            PP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
+            rgn._control = cbDD
+            rgn._lastInline = nil
+            EllesmereUI.RegisterWidgetRefresh(cbDDRefresh)
         end
-        PP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
-        rgn._control = cbDD
-        rgn._lastInline = nil
-        EllesmereUI.RegisterWidgetRefresh(cbDDRefresh)
         local cogShow
         local cogRows = {
                 { type="toggle", label="Hide Empty Groups",
-                  tooltip="Collapse subgroups that have no members so the remaining groups close ranks. For example, if only groups 1, 2, 3 and 6 have players, they show with no gaps instead of leaving empty space where groups 4 and 5 would be. Real raid frames only.",
+                  tooltip="Closes the gaps left by empty groups. Real raid frames only.",
                   get=function() return SVal("hideEmptyGroups", true) end,
                   set=function(v) SSet("hideEmptyGroups", v) end },
                 { type="toggle", label="Hide Groups 5-8 in Mythic Raid",
-                  tooltip="Mythic raids allow only 20 players (groups 1-4), so hide groups 5-8 while inside one. Groups 1-4 still follow Show Groups, and Show Groups applies as normal everywhere else.",
+                  tooltip="Hides groups 5-8 inside Mythic raids. Groups 1-4 still follow Show Groups.",
                   get=function() return SVal("mythicRaidHideGroups", false) end,
                   set=function(v) SSet("mythicRaidHideGroups", v) end },
                 { type="toggle", label="Exclude Hidden from Size",
-                  tooltip="When using custom raid sizes, don't count members in hidden groups toward the raid-size breakpoint. For example, if you hide groups 7 and 8, a full 40-man raid is sized as if it were 24-man instead of jumping to the 30-man frame size. Has no effect unless you have custom raid sizes set up.",
+                  tooltip="Members in hidden groups do not count toward custom raid sizes.",
                   get=function() return SVal("excludeHiddenGroupsFromSize", true) end,
                   set=function(v) SSet("excludeHiddenGroupsFromSize", v) end },
                 { type="toggle", label=EllesmereUI.L("Custom Group Order"),
-                  tooltip=EllesmereUI.L("Display separated raid groups in your chosen order."),
                   get=function() return db.profile.customGroupOrder == true end,
                   set=function(v)
                       if InCombatLockdown() then return end
@@ -1361,8 +1680,12 @@ local function BuildPartyPage(pageName, parent, yOffset)
     local BuildPreviewModeRow, BuildVisualSections, db, optState = env.BuildPreviewModeRow, env.BuildVisualSections, env.db, env.optState
     local PP, SVal = env.PP, env.SVal
     local W = EllesmereUI.Widgets
-    local _, h
+    local _, h, hdr
     local row
+    -- The Party Frames' Move in Unlock Mode button goes on the page's first
+    -- section: FRAME STYLE where the stock-style block builds, else RAID
+    -- SYNC AND SOLO.
+    local jumped
 
     parent._showRowDivider = true
     local y = yOffset
@@ -1376,14 +1699,16 @@ local function BuildPartyPage(pageName, parent, yOffset)
     -------------------------------------------------------------------
     local p0 = db.profile
     if ns.RF_Stock and ns.RF_Stock() and (p0.useBlizzardStyle or p0.useClassicStyle) then
-        _, h = W:SectionHeader(parent, "FRAME STYLE", y); y = y - h
+        hdr, h = W:SectionHeader(parent, "FRAME STYLE", y); y = y - h
+        EllesmereUI.BuildSectionUnlockJump(hdr, { key = "RF_PartyFrames" })
+        jumped = true
         local kitOn = ns.RF_PartyKit and ns.RF_PartyKit()
         -- Frame Scale default (nil = this, 120%).
         local scaleDef = math.floor((ns.RF_KIT_SCALE or 1.2) * 100 + 0.5)
         local styleRow
         styleRow, h = W:DualRow(parent, y,
             { type="dropdown", text="Frame Style",
-              tooltip="Party Frames switches the party to the stock portrait party frames.",
+              tooltip="Party Frames uses the stock portrait party frames.",
               values={ raid = "Raid Frames", party = "Party Frames" }, order={ "raid", "party" },
               noCapture=true,
               getValue=function() return (db.profile.partyFrameStyle == "party") and "party" or "raid" end,
@@ -1467,7 +1792,10 @@ local function BuildPartyPage(pageName, parent, yOffset)
     -------------------------------------------------------------------
     --  RAID SYNC AND SOLO
     -------------------------------------------------------------------
-    _, h = W:SectionHeader(parent, "RAID SYNC AND SOLO", y); y = y - h
+    hdr, h = W:SectionHeader(parent, "RAID SYNC AND SOLO", y); y = y - h
+    if not jumped then
+        EllesmereUI.BuildSectionUnlockJump(hdr, { key = "RF_PartyFrames" })
+    end
 
     -- Row 1: Use Raid Settings For (checkbox dropdown) | Show When Solo
     local SECTION_ORDER = ns._PARTY_SECTION_ORDER or {}
@@ -1498,7 +1826,7 @@ local function BuildPartyPage(pageName, parent, yOffset)
               EllesmereUI:RefreshPage()
           end });  y = y - h
 
-    if not EllesmereUI._prebuilding then
+    do
         local rgn = syncRow._rightRegion
         EllesmereUI.BuildInlineCog(rgn, {
             -- Off while only the Raid toggle is on: party never shows solo then (both on = party does show).
@@ -1507,7 +1835,7 @@ local function BuildPartyPage(pageName, parent, yOffset)
             title = "Show When Solo",
             rows = {
                 { type = "toggle", label = "Center When Solo",
-                  tooltip = "When you are solo, center the player frame on the party frame instead of anchoring it at the top.",
+                  tooltip = "Centers your frame when solo instead of anchoring it at the top.",
                   get = function() return db.profile.partyCenterWhenSolo or false end,
                   set = function(v)
                       db.profile.partyCenterWhenSolo = v
@@ -1569,13 +1897,23 @@ local function BuildPartyPage(pageName, parent, yOffset)
                             message = "This will discard your custom party settings for this section and use raid settings instead.",
                             confirmText = "Sync",
                             cancelText = "Cancel",
+                            -- The confirm drops the section's party values: one
+                            -- undo step over the profile (the click itself wrote
+                            -- nothing, so the prompt leaves no barrier).
+                            undoOwnStep = true,
                             onConfirm = function()
+                                local u = syncDD and EllesmereUI._UndoInputBegin(nil, syncDD, nil, function()
+                                    if ns._RefreshProxyModes then ns._RefreshProxyModes() end
+                                    if ns.ReloadPartyFrames then ns.ReloadPartyFrames() end
+                                    if ns._syncDDRefresh then ns._syncDDRefresh() end
+                                end, "diff", nil, true)
                                 for key, section in pairs(ns._PARTY_KEY_SECTION) do
                                     if section == k then
                                         db.profile["party_" .. key] = nil
                                     end
                                 end
                                 ApplySync()
+                                if u then EllesmereUI._UndoInputEnd(u) end
                             end,
                         })
                         return
@@ -1583,7 +1921,7 @@ local function BuildPartyPage(pageName, parent, yOffset)
                 end
 
                 ApplySync()
-            end)
+            end, nil, nil, nil, nil, nil, { undo = true })
         PP.Point(cbDD, "RIGHT", rgn, "RIGHT", -20, 0)
         rgn._control = cbDD
         rgn._lastInline = nil
@@ -1665,7 +2003,7 @@ local function BuildPartyPage(pageName, parent, yOffset)
             title = "Class Sorting",
             rows = {
                 { type = "toggle", label = "Prioritize Class",
-                  tooltip = "This will not override sorting by role",
+                  tooltip = "Does not override sorting by role.",
                   get = function() return db.profile.partyPrioritizeClass end,
                   set = function(v) db.profile.partyPrioritizeClass = v; PartyReloadAndUpdate() end,
                   disabled = FsOwns,
@@ -1678,7 +2016,8 @@ local function BuildPartyPage(pageName, parent, yOffset)
         })
     end
 
-    _, h = W:DualRow(parent, y,
+    local selfRow
+    selfRow, h = W:DualRow(parent, y,
         { type="dropdown", text="Self Position",
           values={ none = "Default", first = "First", last = "Last" },
           order={ "none", "first", "last" },
@@ -1694,7 +2033,22 @@ local function BuildPartyPage(pageName, parent, yOffset)
         { type="toggle", text="Hide Self",
           getValue=function() return db.profile.partyHideSelf or false end,
           -- RefreshPage re-reads Include Own Target's disabled state.
-          setValue=function(v) db.profile.partyHideSelf = v; PartyReloadAndUpdate(); EllesmereUI:RefreshPage() end });  y = y - h
+          setValue=function(v) db.profile.partyHideSelf = v; PartyReloadAndUpdate(); EllesmereUI:RefreshPage() end })
+    -- Hide Your Pet: with Hide Self, your own pet hides too (off keeps it in your empty slot).
+    EllesmereUI.BuildInlineCog(selfRow._rightRegion, { title = "Hide Self",
+        disabled = function() return db.profile.partyHideSelf ~= true end, disabledTooltip = "Hide Self",
+        rows = {
+            { type="toggle", label="Hide Your Pet",
+              tooltip="Also hides your own pet.",
+              get=function() return db.profile.partyHideSelfPet == true end,
+              set=function(v)
+                  db.profile.partyHideSelfPet = v
+                  PartyReloadAndUpdate()
+                  ns.PF_Apply()
+                  ns.PF_ReAnchor()
+              end },
+        } })
+    y = y - h
 
     -- Auto Resize Icons | Frame Spacing. The checkbox dropdown is a pure VIEW (no migration) over partyAutoResizeIndicators ("Indicators & Auras") and partyAutoResizeTrackedBuffs ("Tracked Buffs", defaults on).
     local partyAutoResizeRow
@@ -1706,7 +2060,7 @@ local function BuildPartyPage(pageName, parent, yOffset)
         -- (The Party Frames kit keeps its own spacing, set in its Frame
         -- Scale cog, so the Raid Frames layout's value survives a switch
         -- between the two.)
-        ns.RF_PartyKitGate({ type="slider", pixel=true, text="Frame Spacing", min=-5, max=15, step=1,
+        ns.RF_PartyKitGate({ type="slider", pixel=true, text="Frame Spacing", min=-5, max=50, step=1,
           -- Compact Mode (this slot's cog) uses one pixel instead.
           disabled=function() return ns.RF_CompactOn(db.profile, true) end,
           disabledTooltip="Compact Mode", requireState="disabled",
@@ -1716,7 +2070,7 @@ local function BuildPartyPage(pageName, parent, yOffset)
           end,
           setValue=function(v) PSSet(ns.RF_PartyKit() and "partyKitSpacing" or "partyCellSpacing", v) end }));  y = y - h
     -- Auto Resize Icons sits in the LEFT slot here; same conversion pattern as the Frames tab.
-    if not EllesmereUI._prebuilding then
+    do
         -- Off while the party border is not a Pixels style or Party Targets sit along the
         -- frame stack; a mode that is on stays reachable, so it can always be turned off.
         local function PartyCompactBlocked()
@@ -1735,30 +2089,32 @@ local function BuildPartyPage(pageName, parent, yOffset)
               end,
               disabled=PartyCompactBlocked, disabledTooltip=PARTY_COMPACT_TIP },
         } })
-        local leftRgn = partyAutoResizeRow._leftRegion
-        if leftRgn._control then leftRgn._control:Hide() end
-        local arKeyMap = { indicators = "partyAutoResizeIndicators", trackedBuffs = "partyAutoResizeTrackedBuffs" }
-        local arItems = {
-            { key = "indicators",   label = "Indicators & Auras" },
-            { key = "trackedBuffs", label = "Tracked Buffs" },
-        }
-        local cbDD = EllesmereUI.BuildVisOptsCBDropdown(
-            leftRgn, 170, leftRgn:GetFrameLevel() + 2,
-            arItems,
-            function(k)
-                -- Tracked Buffs defaults on, Indicators & Auras off.
-                if k == "trackedBuffs" then return SVal(arKeyMap[k], true) end
-                return SVal(arKeyMap[k], false)
-            end,
-            function(k, v) PSSet(arKeyMap[k], v) end)
-        PP.Point(cbDD, "RIGHT", leftRgn, "RIGHT", -20, 0)
-        leftRgn._control = cbDD
+        if not EllesmereUI._prebuilding then
+            local leftRgn = partyAutoResizeRow._leftRegion
+            if leftRgn._control then leftRgn._control:Hide() end
+            local arKeyMap = { indicators = "partyAutoResizeIndicators", trackedBuffs = "partyAutoResizeTrackedBuffs" }
+            local arItems = {
+                { key = "indicators",   label = "Indicators & Auras" },
+                { key = "trackedBuffs", label = "Tracked Buffs" },
+            }
+            local cbDD = EllesmereUI.BuildVisOptsCBDropdown(
+                leftRgn, 170, leftRgn:GetFrameLevel() + 2,
+                arItems,
+                function(k)
+                    -- Tracked Buffs defaults on, Indicators & Auras off.
+                    if k == "trackedBuffs" then return SVal(arKeyMap[k], true) end
+                    return SVal(arKeyMap[k], false)
+                end,
+                function(k, v) PSSet(arKeyMap[k], v) end, nil, nil, nil, nil, nil, { undo = true })
+            PP.Point(cbDD, "RIGHT", leftRgn, "RIGHT", -20, 0)
+            leftRgn._control = cbDD
+        end
     end
 
     -- Frame Growth is a VIEW over the tri-state partyFlipGrowth key (false=Default, true=Reversed, "centered"=Centered), the same key the Flip Frame Growth toggle wrote, so profiles, exports and spec-override entries carry over with no migration.
     _, h = W:DualRow(parent, y,
         { type="dropdown", text="Frame Growth",
-          tooltip="Default grows down or right, Reversed grows up or left, and Centered keeps the frames centered as the party size changes.",
+          tooltip="Default grows down or right, Reversed up or left.",
           values={ default="Default", reversed="Reversed", centered="Centered" },
           order={ "default", "reversed", "centered" },
           getValue=function()
@@ -1773,7 +2129,7 @@ local function BuildPartyPage(pageName, parent, yOffset)
               PartyReloadAndUpdate()
           end },
         { type="toggle", text="Party Frames in Small Raids",
-          tooltip="In raid groups under 10 players, show group 1 as party frames and hide everyone else.",
+          tooltip="Raids under 10 players show group 1 as party frames. Not in battlegrounds.",
           getValue=function() return db.profile.partySmallRaid or false end,
           setValue=function(v)
               db.profile.partySmallRaid = v

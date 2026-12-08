@@ -23,31 +23,63 @@ local ApplyItemQualityPip = I.ApplyItemQualityPip
 
 -- ---------------------------------------------------------------------------
 -- Dynamic potion display for every pot preset carrying a displayOrder (Light's
--- Potential, Potion of Recklessness, health). The preset icon resolves to the best
--- variant actually in bags (preset.displayOrder, best first) and shows THAT variant's
--- icon, exact bag count, and tooltip -- 2 Fleeting pots show "2" even with 50 regular
--- ones in the bank of another rank. With the profile-level "Swap Combat Potions
--- When Missing" toggle on, a preset whose own family is fully out of bags resolves the
--- partner families' chains instead. Identity is untouched (frame key, assigned-spell key,
--- saved settings and active states all stay on the preset's primary item; only the
--- DISPLAY resolves, so a running swipe survives the icon swapping variants).
--- Re-resolution is generation-gated: bag events, the options toggle, and profile
--- changes bump/miss the gate; steady-state 10Hz ticks cost one compare.
+-- Potential, Potion of Recklessness, Liquid Luster, health). The preset icon resolves
+-- to the best variant actually in bags (preset.displayOrder, best first) and shows
+-- THAT variant's icon, exact bag count, and tooltip -- 2 Fleeting pots show "2" even
+-- with 50 regular ones in the bank of another rank. A combat potion icon walks its
+-- families in the order its Combat Potion Icon menu saved (customActiveStates[key]
+-- .potOrder, nil = the preset's own order) and, while its Swap Combat Pots When
+-- Missing is on (potSwap; nil reads the old profile-wide switch), a family fully out
+-- of bags falls through to the next. Identity is untouched (frame key, assigned-spell
+-- key, saved settings and active states all stay on the entry's primary item; only
+-- the DISPLAY resolves, so a running swipe survives the icon swapping variants).
+-- Re-resolution is generation-gated: bag events, the menu's writes, and profile
+-- changes bump/miss the gate; steady-state 10Hz ticks cost a few compares.
 local PotSwap = {}
 do
-    local byKey, byPrimary, chains
+    local byPrimary, chains, chainByItem
+    local famByKey = {}
+    for _, fam in ipairs(ns.COMBAT_POTION_FAMILIES or {}) do famByKey[fam.key] = fam end
 
-    function PotSwap.Enabled()
+    -- The profile-wide switch the Extras section used to hold: the default of an
+    -- icon whose own Swap Combat Pots When Missing was never set.
+    function PotSwap.LegacySwap()
         local p = ECME and ECME.db and ECME.db.profile
         return (p and p.cdmBars and p.cdmBars.swapPotionsWhenMissing) == true
     end
 
-    local function PresetByKey(key)
-        if not byKey then
-            byKey = {}
-            for _, pr in ipairs(ns.CDM_ITEM_PRESETS or {}) do byKey[pr.key] = pr end
+    -- An icon's two Combat Potion Icon settings, from its customActiveStates entry
+    -- (the per-icon menu's store, keyed by the entry key): swap on or off, and the
+    -- family order as saved ("light,reck,luster") or nil. Plain reads, no allocation.
+    function PotSwap.Settings(itemID)
+        local cas = ns.GetCustomActiveState(-itemID)
+        local swap = cas and cas.potSwap
+        if swap == nil then swap = PotSwap.LegacySwap() end
+        local order = cas and cas.potOrder
+        if type(order) ~= "string" then order = nil end
+        return swap == true, order
+    end
+
+    -- The family keys in the order an icon walks them: the saved order's valid keys,
+    -- then every family it leaves out, in the preset's own order. Allocates: the
+    -- chain memo below and the options menu are its callers.
+    function PotSwap.Order(preset, orderStr)
+        local out, seen = {}, {}
+        if orderStr then
+            for k in string.gmatch(orderStr, "[^,]+") do
+                if famByKey[k] and not seen[k] then
+                    seen[k] = true
+                    out[#out + 1] = k
+                end
+            end
         end
-        return byKey[key]
+        for _, k in ipairs(preset.potDefaultOrder or {}) do
+            if famByKey[k] and not seen[k] then
+                seen[k] = true
+                out[#out + 1] = k
+            end
+        end
+        return out
     end
 
     -- Preset for a pot's PRIMARY item id (nil for every non-pot preset).
@@ -61,38 +93,41 @@ do
         return byPrimary[itemID]
     end
 
-    -- Ordered id list to walk for a preset: own displayOrder, with the partner
-    -- families' appended IN swapWith ORDER while the swap toggle is on (list of
-    -- keys; a plain string still works). Static data, built once per preset;
-    -- the live toggle read just picks which cached list to return.
-    function PotSwap.Chain(preset)
-        if not chains then chains = {} end
-        local c = chains[preset]
-        if not c then
-            c = { own = preset.displayOrder }
-            local sw = preset.swapWith
-            if sw then
-                local keys = (type(sw) == "table") and sw or { sw }
-                local both
-                for k = 1, #keys do
-                    local partner = PresetByKey(keys[k])
-                    if partner and partner.displayOrder then
-                        if not both then
-                            both = {}
-                            for i = 1, #preset.displayOrder do both[#both + 1] = preset.displayOrder[i] end
-                        end
-                        for i = 1, #partner.displayOrder do both[#both + 1] = partner.displayOrder[i] end
-                    end
-                end
-                c.both = both
-            end
-            chains[preset] = c
-        end
-        return (c.both and PotSwap.Enabled()) and c.both or c.own
-    end
-
     PotSwap.gen = 1
     function PotSwap.Bump() PotSwap.gen = PotSwap.gen + 1 end
+
+    -- Ordered item ids an icon walks: for a combat potion, the first family's
+    -- displayOrder with every later family's appended while the icon swaps; for
+    -- any other pot preset its own displayOrder. One table per distinct answer,
+    -- shared by every icon that resolves to it, memoized per item key against the
+    -- generation and the two settings, so the polls (FakeActive) never rebuild it.
+    function PotSwap.Chain(preset, itemID)
+        if not preset.potFamily then return preset.displayOrder end
+        local swap, orderStr = PotSwap.Settings(itemID)
+        if not chainByItem then chainByItem = {} end
+        local m = chainByItem[itemID]
+        if m and m.gen == PotSwap.gen and m.swap == swap and m.order == orderStr then
+            return m.chain
+        end
+        local keys = PotSwap.Order(preset, orderStr)
+        local sig = (swap and "1" or "0") .. table.concat(keys, ",")
+        if not chains then chains = {} end
+        local chain = chains[sig]
+        if not chain then
+            chain = {}
+            for i = 1, (swap and #keys or math.min(1, #keys)) do
+                local fam = famByKey[keys[i]]
+                local list = fam and fam.preset.displayOrder
+                if list then
+                    for j = 1, #list do chain[#chain + 1] = list[j] end
+                end
+            end
+            chains[sig] = chain
+        end
+        if not m then m = {}; chainByItem[itemID] = m end
+        m.gen, m.swap, m.order, m.chain = PotSwap.gen, swap, orderStr, chain
+        return chain
+    end
 
     -- Resolve + stamp a pot-preset frame's display variant. Returns the display
     -- item id, or nil when the frame is not a resolving pot preset (every other
@@ -104,12 +139,13 @@ do
     function PotSwap.Ensure(f)
         local preset = f._presetData
         if not (preset and preset.displayOrder and f._presetItemID == preset.itemID) then return nil end
-        local en = PotSwap.Enabled()
-        if f._potResolveGen == PotSwap.gen and f._potResolveSwap == en then
+        local swap, orderStr = PotSwap.Settings(f._presetItemID)
+        if f._potResolveGen == PotSwap.gen and f._potResolveSwap == swap
+           and f._potResolveOrder == orderStr then
             return f._displayItemID
         end
-        f._potResolveGen, f._potResolveSwap = PotSwap.gen, en
-        local chain = PotSwap.Chain(preset)
+        f._potResolveGen, f._potResolveSwap, f._potResolveOrder = PotSwap.gen, swap, orderStr
+        local chain = PotSwap.Chain(preset, f._presetItemID)
         local id, count
         for i = 1, #chain do
             local c = C_Item.GetItemCount(chain[i], false, true) or 0
@@ -129,30 +165,84 @@ do
         return id
     end
 end
--- FakeActive (cooldown-state poll + cast-trigger mapping) reads the swap-aware
--- chain for a pot preset's primary item id; nil for anything else.
+-- FakeActive (cooldown-state poll + cast-trigger mapping) reads the chain for a
+-- pot preset's primary item id; nil for anything else.
 ns.GetPresetPotChain = function(itemID)
     local pr = PotSwap.ByPrimary(itemID)
-    return pr and PotSwap.Chain(pr) or nil
+    return pr and PotSwap.Chain(pr, itemID) or nil
 end
--- Options toggle: force every pot frame to re-resolve on the next pass.
+-- The per-icon menu: a Combat Potion Icon write forces every pot frame to
+-- re-resolve on the next pass.
 ns._BumpPotResolveGen = PotSwap.Bump
+-- The per-icon menu's reads: the old profile-wide swap switch (the default of an
+-- icon whose own is unset) and an icon's family order from its saved string.
+ns.PotSwapLegacyDefault = PotSwap.LegacySwap
+ns.PotOrderFor = PotSwap.Order
 
--- True when this frame IS the preset rather than one specific variant of it.
--- The picker only ever stores -(preset.itemID), so a frame sitting on an ALT id
--- can only have come from the user typing that exact item id into Custom Item
--- ID -- they asked for that rank, not for the family.
+-- The options preview: the art an item entry's icon shows in game and the item
+-- its tooltip names, so the preview slot matches the live bar. A frame under the
+-- key on that bar answers first (the preset's own frame with its resolved
+-- variant painted, or Blizzard's own row with Blizzard's art); with none up, the
+-- variant PotSwap would resolve from the bags; else the primary item.
+-- Options-time only.
+function ns.ItemEntryPreview(barKey, key)
+    local itemID = -key
+    local icons = barKey and ns.cdmBarIcons and ns.cdmBarIcons[barKey]
+    if icons then
+        for i = 1, #icons do
+            local f = icons[i]
+            local fc = f and _ecmeFC[f]
+            -- 12.2 ACCESS [CooldownViewer items]: a refusing Blizzard row's art is
+            -- not read (ns.CdmSkip); the bag answer below stands in.
+            if fc and fc.spellID == key and (EllesmereUI.IS_122 ~= true or not ns.CdmSkip(f)) then
+                local tex = f._tex or f.Icon
+                local art = tex and tex.GetTexture and tex:GetTexture()
+                if art then return art, f._displayItemID or itemID end
+                break
+            end
+        end
+    end
+    local pr = PotSwap.ByPrimary(itemID)
+    if pr then
+        local chain = PotSwap.Chain(pr, itemID)
+        for i = 1, #chain do
+            if (C_Item.GetItemCount(chain[i], false, true) or 0) > 0 then
+                return C_Item.GetItemIconByID(chain[i]) or C_Item.GetItemIconByID(itemID), chain[i]
+            end
+        end
+    end
+    return C_Item.GetItemIconByID(itemID), itemID
+end
+
+-- Count (charges included) of an item preset's item: its own count, else, for the
+-- preset's PRIMARY item only, the sum of the family alts. Returns total and the
+-- first owned id. The picker only ever stores -(preset.itemID), so a frame
+-- sitting on an ALT id can only have come from the user typing that exact item id
+-- into Custom Item ID -- they asked for that rank, not for the family.
 -- Frames still carry _presetData either way: the preset icon and the keybind
--- fallback (which deliberately answers across ranks) want it. Only the
--- family-wide reads below are primary-only -- summing the family's bag counts
--- made a hand-added rank-2 pot report its rank-1 siblings as its own count,
--- point _itemCdSource at a sibling's cooldown and, with Hide Items if Missing
--- on, stay on the bar while the user owned none of it. Two such entries then
--- showed the same count off the same art (ranks share an icon), which reads as
--- one pot tracked twice. Mirrors PotSwap.Ensure's own primary check.
-local function IsPresetFamilyFrame(f)
-    local pd = f and f._presetData
-    return (pd and pd.altItemIDs and f._presetItemID == pd.itemID) and true or false
+-- fallback (which deliberately answers across ranks) want it. Only this
+-- family-wide read is primary-only -- summing the family's bag counts made a
+-- hand-added rank-2 pot report its rank-1 siblings as its own count, point
+-- _itemCdSource at a sibling's cooldown and, with Hide Items if Missing on, stay
+-- on the bar while the user owned none of it. Two such entries then showed the
+-- same count off the same art (ranks share an icon), which reads as one pot
+-- tracked twice. Mirrors PotSwap.Ensure's own primary check. On ns: 200-local cap.
+function ns._ItemPresetCount(pd, itemID)
+    local total = C_Item.GetItemCount(itemID, false, true) or 0
+    local owned = total > 0 and itemID or nil
+    if total == 0 and pd and pd.altItemIDs and itemID == pd.itemID then
+        for _, altID in ipairs(pd.altItemIDs) do
+            local c = C_Item.GetItemCount(altID, false, true) or 0
+            total = total + c
+            if not owned and c > 0 then owned = altID end
+        end
+    end
+    return total, owned
+end
+
+-- That count for a non-pot item preset frame. On ns: 200-local cap.
+function ns._ReadItemPresetCount(f)
+    return ns._ItemPresetCount(f._presetData, f._presetItemID)
 end
 
 -- Pact of Gluttony (386689) decides which stone the player conjures: with it only
@@ -166,19 +256,69 @@ function ns._HealthstoneHiddenByPact(itemID)
     return not pact
 end
 
--- Count (charges included) of a non-pot item preset frame: the primary id, else the
--- sum of the family alts. Returns total and first owned id. On ns: 200-local cap.
-function ns._ReadItemPresetCount(f)
-    local total = C_Item.GetItemCount(f._presetItemID, false, true) or 0
-    local owned = total > 0 and f._presetItemID or nil
-    if total == 0 and IsPresetFamilyFrame(f) then
-        for _, altID in ipairs(f._presetData.altItemIDs) do
-            local c = C_Item.GetItemCount(altID, false, true) or 0
-            total = total + c
-            if not owned and c > 0 then owned = altID end
+-- Blizzard's native Healthstone and Demonic Healthstone rows show no count of
+-- their own: each shows its preset's count, read as the preset icon reads it.
+-- On ns: 200-local cap.
+do
+    local hooked = setmetatable({}, { __mode = "k" })
+    local inCombat = false
+    local CI = ns._internals
+    CI.inCombatSetters[#CI.inCombatSetters + 1] = function(v) inCombat = v end
+
+    -- The stone preset an entry key stands for, else nil.
+    local function StonePreset(key)
+        local p = key and ns.ItemPresetForKey(key)
+        if p and (p.key == "healthstone" or p.key == "demonic_healthstone") then return p end
+    end
+
+    local function Apply(frame)
+        -- 12.2 ACCESS [CooldownViewer items]: a refusing row keeps Blizzard's
+        -- count until its next refresh after the lift (ns.CdmSkip).
+        if EllesmereUI.IS_122 == true and ns.CdmSkip(frame) then return end
+        local fc = _ecmeFC[frame]
+        local cc = frame.ChargeCount
+        local fs = cc and cc.Current
+        -- Pooled frames: the cdID check drops a frame Blizzard re-used before the next reanchor.
+        local p = fc and fs and fc.healthstoneCdID and frame.cooldownID == fc.healthstoneCdID
+            and StonePreset(fc.spellID)
+        if not p then return end
+        local bd = fc.barKey and barDataByKey[fc.barKey]
+        local show = not bd or bd.showItemCount ~= false
+        if show and bd and bd.itemCountOOC and inCombat then show = false end
+        local count = show and ns._ItemPresetCount(p, p.itemID) or 0
+        if count > 0 then
+            fs:SetText(count)
+            cc:Show()
+        else
+            fs:SetText("")
+            cc:Hide()
         end
     end
-    return total, owned
+
+    function ns._ClaimNativeHealthstone(frame, cdID)
+        local fc = _ecmeFC[frame]
+        if not (fc and StonePreset(fc.spellID)) then return end
+        fc.healthstoneCdID = cdID
+        ns._nativeHealthstoneClaimed = true
+        if not hooked[frame] and frame.RefreshSpellChargeInfo then
+            hooked[frame] = true
+            hooksecurefunc(frame, "RefreshSpellChargeInfo", Apply)
+        end
+        Apply(frame)
+    end
+
+    function ns._RefreshNativeHealthstoneCounts()
+        if not ns._nativeHealthstoneClaimed then return end
+        for vi = 1, 2 do
+            local viewer = I.GetViewerFrame(vi)
+            local pool = viewer and viewer.itemFramePool
+            if pool and pool.EnumerateActive then
+                for frame in pool:EnumerateActive() do
+                    Apply(frame)
+                end
+            end
+        end
+    end
 end
 
 -- Guard: after ENCOUNTER_END clears item-preset caches, subsequent events
@@ -199,6 +339,13 @@ _racialCdListener:RegisterEvent("ENCOUNTER_END")
 _racialCdListener:RegisterEvent("CHALLENGE_MODE_START")
 _racialCdListener:RegisterUnitEvent("UNIT_SPELLCAST_SUCCEEDED", "player")
 _racialCdListener:RegisterEvent("PLAYER_REGEN_ENABLED")
+-- Use counts for custom spell count texts: registered once the first custom
+-- spell icon shows (EUI_CDM_HookPresetFrames.lua), so nothing listens without one.
+ns.CdmCustomUsesArm = function()
+    if ns._pcUsesArmed then return end
+    ns._pcUsesArmed = true
+    _racialCdListener:RegisterEvent("SPELL_UPDATE_USES")
+end
 
 -- Combat lockout spellID -> itemID map (built once from presets)
 local _combatLockoutSpells = {}
@@ -213,9 +360,9 @@ end
 --
 --  The setting is implemented as a hooksecurefunc on the cooldown's
 --  SetSwipeColor (see DecorateFrame), which reaches BLIZZARD-owned CDM icons
---  only: Blizzard repaints their swipe colour as the cooldown state changes, so
+--  only: Blizzard repaints their swipe color as the cooldown state changes, so
 --  the hook gets a chance to alpha-0 it. Preset frames (racials and user-added
---  custom spells) are painted by US -- swipe colour is written once at decorate
+--  custom spells) are painted by US -- swipe color is written once at decorate
 --  time and only GEOMETRY is driven afterwards -- so the hook never fires for
 --  them and the GCD swipe stayed full alpha while the rest of the bar
 --  suppressed it. EVERY place that drives a preset frame's SPELL cooldown must
@@ -265,7 +412,7 @@ local function ApplyPresetGCDSwipe(f, sid, cdInfo, barKey)
     -- appearance refresh repaints the swipe from bar data and would otherwise
     -- un-hide it until the next state change. The restore arm fires on the
     -- falling edge alone, so a frame we never suppressed keeps its own paint
-    -- and nothing else is fought for ownership of the colour.
+    -- and nothing else is fought for ownership of the color.
     local fd = FD(f)
     if hide then
         f._gcdSwipeHidden = true
@@ -280,6 +427,113 @@ local function ApplyPresetGCDSwipe(f, sid, cdInfo, barKey)
     end
 end
 ns.ApplyPresetGCDSwipe = ApplyPresetGCDSwipe
+
+-- Push a spell preset's cooldown (racial or custom spell) onto its widget. A
+-- charge spell's own cooldown runs only once every charge is spent, so while a
+-- charge is in hand and the next one recharges, a custom spell shows that
+-- recharge instead, as Blizzard's viewer and a tracked charge spell do (the
+-- charge source wins until the charges are spent): its swipe, countdown and the
+-- charge edge. maxCharges and isActive are never secret. A custom spell found
+-- to have charges is marked (_customCharge) for the settled charge lane below.
+-- On ns: 200-local cap.
+ns.PushPresetSpellCooldown = function(f, sid, onRealCD)
+    local cdW = f._cooldown
+    local recharge = false
+    if not onRealCD and f._isCustomSpellFrame and C_Spell.GetSpellChargeDuration then
+        local ci = C_Spell.GetSpellCharges and C_Spell.GetSpellCharges(sid)
+        if ci and (ci.maxCharges or 0) > 1 then
+            f._customCharge = true
+            ns._cdmAnyCustomCharge = true
+            recharge = ci.isActive and true or false
+        end
+    end
+    local durObj = recharge and C_Spell.GetSpellChargeDuration(sid) or nil
+    if not durObj then
+        recharge = false
+        durObj = C_Spell.GetSpellCooldownDuration and C_Spell.GetSpellCooldownDuration(sid)
+    end
+    if durObj and cdW and cdW.SetCooldownFromDurationObject then
+        cdW:SetCooldownFromDurationObject(durObj, true)
+    end
+    -- The charge edge, as a tracked charge spell draws it (none while Only
+    -- Show Numbers hides the art). Taken off again when the recharge ends,
+    -- unless the bar's Show Cooldown Edge keeps one on every icon.
+    if cdW and cdW.SetDrawEdge and (recharge or f._chargeEdgeOn) then
+        local fdE = FD(f)
+        fdE._isProcessingOverride = true
+        if recharge and not fdE._osnOn then
+            local fcE = _ecmeFC[f]
+            I.ApplyCdmEdge(cdW, fcE and fcE.barKey)
+            f._chargeEdgeOn = true
+        else
+            f._chargeEdgeOn = nil
+            if not fdE._edgeFeatureOn then cdW:SetDrawEdge(false) end
+        end
+        fdE._isProcessingOverride = false
+    end
+end
+
+-- A custom spell's count text, by Blizzard's own viewer's rule for a tracked
+-- spell (CacheChargeValues), with no opt-in: a spell with more than one charge
+-- shows its charges, 0 included (maxCharges never secret; SetText takes a
+-- secret count), and the bar's Hide Text at 0 Stacks hides the 0 as on a
+-- tracked spell: the count is the alpha (clamped by the engine, a secret count
+-- allowed), never compared. Any other spell shows its cast (use) count only
+-- above 0: a plain count is compared, a secret one (cooldowns restricted) goes
+-- through TruncateWhenZero, a display string that is empty at 0 and is never
+-- tested (pcall: it can throw; a failure hides the text). The fontstring is
+-- made the first time a count can show, styled like the bar's stack and charge
+-- text (RefreshCDMIconAppearance keeps it so), and kept. On ns: 200-local cap.
+do
+local function CustomCountText(f)
+    local fs = f._castCountText
+    if not fs then
+        fs = f:CreateFontString(nil, "OVERLAY")
+        f._castCountText = fs
+        local fc = _ecmeFC[f]
+        ns.StyleCustomChargeText(f, fc and fc.barKey)
+        ns._cdmAnyCustomCount = true
+    end
+    return fs
+end
+ns.PaintCustomSpellCount = function(f, sid)
+    local ci = C_Spell.GetSpellCharges and C_Spell.GetSpellCharges(sid)
+    if ci and (ci.maxCharges or 0) > 1 then
+        local fs = CustomCountText(f)
+        fs:SetText(ci.currentCharges)
+        local fc = _ecmeFC[f]
+        local bd = fc and fc.barKey and barDataByKey[fc.barKey]
+        if bd and bd.hideZeroChargeText then
+            fs:SetAlpha(ci.currentCharges)
+        else
+            fs:SetAlpha(1)
+        end
+        if not fs:IsShown() then fs:Show() end
+        return
+    end
+    local n = C_Spell.GetSpellCastCount and C_Spell.GetSpellCastCount(sid)
+    -- has: a plain flag, since the text itself may be secret (never tested).
+    local text, has
+    if issecretvalue and issecretvalue(n) then
+        if C_StringUtil and C_StringUtil.TruncateWhenZero then
+            local ok, str = pcall(C_StringUtil.TruncateWhenZero, n)
+            if ok then text, has = str, true end
+        end
+    elseif type(n) == "number" and n > 0 then
+        text, has = n, true
+    end
+    local fs = f._castCountText
+    if has then
+        fs = CustomCountText(f)
+        fs:SetAlpha(1)
+        fs:SetText(text)
+        if not fs:IsShown() then fs:Show() end
+    elseif fs and fs:IsShown() then
+        fs:SetText("")
+        fs:Hide()
+    end
+end
+end
 
 -- Dirty flag: high-frequency events (SPELL_UPDATE_COOLDOWN, BAG_UPDATE_COOLDOWN)
 -- just set this flag; the BuffTicker (10Hz) processes it, coalescing dozens of
@@ -346,10 +600,7 @@ local function ProcessPresetCooldowns()
                     end
                     if f._cdPushArm then
                         f._cdPushArm = false
-                        local durObj = C_Spell.GetSpellCooldownDuration and C_Spell.GetSpellCooldownDuration(sid)
-                        if durObj and f._cooldown and f._cooldown.SetCooldownFromDurationObject then
-                            f._cooldown:SetCooldownFromDurationObject(durObj, true)
-                        end
+                        ns.PushPresetSpellCooldown(f, sid, onRealCD)
                     end
                     if onRealCD then anyUnsettled = true end
                     -- Binary desat from the SAME readable bools this pass already
@@ -372,57 +623,20 @@ local function ProcessPresetCooldowns()
                     if f._isCustomSpellFrame and f._tex then
                         ns.PaintCustomSpellTint(f, sid, onRealCD)
                     end
+                    -- Proc Glow: an icon that just showed reads the proc state
+                    -- it missed while hidden (EUI_CDM_HookPresetFrames.lua).
+                    if f._procSyncArm then
+                        f._procSyncArm = nil
+                        ns.CdmCustomProcSync(f)
+                    end
                     if f._lastVertexDim then anyUnsettled = true end
-                    -- "Show Charges" (opt-in, CD/utility custom spells only):
-                    -- Blizzard reports no charge frame for a manually-added spell,
-                    -- so on request show its count -- the display charge count when
-                    -- the spell actually has charges, else the cast/usable count.
-                    -- Gated by ns._cdmAnyCustomForceCount + a lazy fontstring, so it
-                    -- costs nothing unless a custom spell opts in. Rides this same
-                    -- 10Hz-when-dirty pass -- no extra OnUpdate.
-                    if ns._cdmAnyCustomForceCount and f._isCustomSpellFrame then
-                        local fcF = _ecmeFC[f]
-                        local bkF = fcF and fcF.barKey
-                        local sdF = bkF and ns.GetBarSpellData and ns.GetBarSpellData(bkF)
-                        local forceCount = sdF and sdF.customSpellForceCount and sdF.customSpellForceCount[sid]
-                        if forceCount then
-                            -- Render only on ARMED passes: the count moves only
-                            -- on edges that arm (gate comment above). An armed
-                            -- pass re-reads; an unarmed pass keeps the text --
-                            -- and no longer blocks the drain from settling.
-                            if textArm then
-                                if not f._castCountText then
-                                    f._castCountText = f:CreateFontString(nil, "OVERLAY")
-                                    -- Match the bar's native stack/charge text styling
-                                    -- (font, size, color, anchor, X/Y offset);
-                                    -- RefreshCDMIconAppearance keeps it in sync afterwards.
-                                    ns.StyleCustomChargeText(f, bkF)
-                                end
-                                local chargeInfo = C_Spell.GetSpellCharges and C_Spell.GetSpellCharges(sid)
-                                local n = (chargeInfo and C_Spell.GetSpellDisplayCount and C_Spell.GetSpellDisplayCount(sid))
-                                    or (C_Spell.GetSpellCastCount and C_Spell.GetSpellCastCount(sid))
-                                -- The count is a SECRET value in Midnight (cannot be read or
-                                -- compared -- issecretvalue was making the old code bail), so
-                                -- render it Blizzard's way: TruncateWhenZero turns it into a
-                                -- display-safe string and drops it at zero, without reading
-                                -- the value. pcall because it can throw; failure -> hide.
-                                local ok, str
-                                if C_StringUtil and C_StringUtil.TruncateWhenZero then
-                                    ok, str = pcall(C_StringUtil.TruncateWhenZero, n)
-                                end
-                                if ok and str then
-                                    f._castCountText:SetText(str)
-                                    if not f._castCountText:IsShown() then f._castCountText:Show() end
-                                elseif f._castCountText:IsShown() then
-                                    f._castCountText:SetText("")
-                                    f._castCountText:Hide()
-                                end
-                            end
-                        elseif f._castCountText and f._castCountText:IsShown() then
-                            f._castCountText:SetText("")
-                            f._castCountText:Hide()
-                            f._lastCastCount = nil
-                        end
+                    -- Count text (CD/utility custom spells), as on a tracked spell:
+                    -- read on ARMED passes only. The count moves only on edges that
+                    -- arm (the gate comment above, the settled charge lane and
+                    -- SPELL_UPDATE_USES); an unarmed pass keeps the text and never
+                    -- blocks the drain from settling. Rides this pass, no OnUpdate.
+                    if textArm and f._isCustomSpellFrame then
+                        ns.PaintCustomSpellCount(f, sid)
                     end
                 end
             elseif f._isItemPresetFrame and f._presetItemID and now >= _encounterResetUntil
@@ -481,7 +695,7 @@ local function ProcessPresetCooldowns()
                     if not f._cdSeeded then
                         f._cdSeeded = true
                         if not (start and dur and dur > 1.5) then
-                            local list = dispID and PotSwap.Chain(f._presetData)
+                            local list = dispID and PotSwap.Chain(f._presetData, f._presetItemID)
                                 or (f._presetData and f._presetData.altItemIDs)
                             if list then
                                 for i = 1, #list do
@@ -581,7 +795,6 @@ local function ProcessPresetCooldowns()
         end
     end
     _pcAllSettled = not anyUnsettled
-    if QueueCustomBuffUpdate then QueueCustomBuffUpdate() end
 end
 ns._ProcessPresetCooldowns = ProcessPresetCooldowns
 ns._isPresetCdDirty = function() return _presetCdDirty end
@@ -667,6 +880,7 @@ _racialCdListener:SetScript("OnEvent", function(_, event, a1, a2, a3, a4)
     end
     -- Infrequent events: handle immediately and return
     if event == "BAG_UPDATE_DELAYED" then
+        ns._RefreshNativeHealthstoneCounts()
         -- Loot-storm cap (probe-proven capture #12: mob-farming loot fires
         -- this in bursts, and each fire re-armed variant re-resolves + chain
         -- walks + bag-count scans -- the drain's dominant real cost). At
@@ -688,16 +902,20 @@ _racialCdListener:SetScript("OnEvent", function(_, event, a1, a2, a3, a4)
         return
     end
     if event == "BAG_UPDATE_COOLDOWN" then
+        ns._RefreshNativeHealthstoneCounts()
         -- Charge-only item count changes (a used Healthstone charge, a Soulwell
         -- refill) move no bag contents, so no BAG_UPDATE fires; a used charge
         -- lands with this event, after the cast arm already read the old count.
         -- Re-read the shown non-pot item counts and arm only on a real change.
         -- A count crossing zero also re-runs the Hide Items if Missing check,
-        -- which otherwise only bag-content edges drive.
+        -- which otherwise only bag-content edges drive. Only items held now:
+        -- nothing held has no charges to change (gaining one is a bag-content
+        -- edge), and this event fires on nearly every ability press, where an
+        -- unheld family preset would count every one of its ranks.
         local hit, crossed
         for f in pairs(_pcActive) do
             if f._isItemPresetFrame and f._presetItemID and not f._displayItemID
-               and f._cachedTotal and f._countArm == false then
+               and f._cachedTotal and f._cachedTotal > 0 and f._countArm == false then
                 local old, n = f._cachedTotal, ns._ReadItemPresetCount(f)
                 if n ~= old then
                     f._countArm = true
@@ -815,6 +1033,31 @@ _racialCdListener:SetScript("OnEvent", function(_, event, a1, a2, a3, a4)
         end
         return
     end
+    if event == "SPELL_UPDATE_USES" then
+        -- A spell's use count moved (Blizzard's viewer re-reads a tracked
+        -- spell's count on this event): re-read the matching custom spell's
+        -- count text (spellID, or baseSpellID for an override); an unreadable
+        -- id wakes every custom spell. Not settled-gated: a use count can move
+        -- with nothing else in flight. Registered once the first custom spell
+        -- icon shows (ns.CdmCustomUsesArm).
+        local named = _PlainNum(a1)
+        local baseOk = named and _PlainNum(a2)
+        local hit
+        for f in pairs(_pcActive) do
+            if f._isCustomSpellFrame and not f._isCustomBuffFrame then
+                local fsid = f._cachedPresetSID
+                if not named or not fsid or fsid == a1 or (baseOk and fsid == a2) then
+                    f._cdEvalArm = true
+                    hit = true
+                end
+            end
+        end
+        if hit then
+            _presetCdDirty = true
+            if ns.ArmBuffTicker then ns.ArmBuffTicker() end
+        end
+        return
+    end
     -- High-frequency events: arm the drain ONLY while something is in flight.
     -- When the last pass found every preset frame settled, this noise
     -- (SPELL_UPDATE_COOLDOWN/CHARGES fire steadily even at idle) would only
@@ -855,36 +1098,51 @@ _racialCdListener:SetScript("OnEvent", function(_, event, a1, a2, a3, a4)
         end
         _presetCdDirty = true
         if ns.ArmBuffTicker then ns.ArmBuffTicker() end
-    elseif event == "SPELL_UPDATE_CHARGES" and ns._cdmAnyCustomForceCount then
-        -- Settled-state charge wake, shown charge texts ONLY: a charge regen
-        -- completing is the one count edge that arrives with no cast and no
-        -- unsettled state (a SPEND always rides a cast, which unsettles and
-        -- lets the named lane above arm precisely). Named ids wake just the
-        -- matching text; unreadable ids (instanced secrecy) wake every shown
-        -- text, capped at one arm per 0.2s so charge chatter can never hold
-        -- the settled drain awake.
+    elseif event == "SPELL_UPDATE_CHARGES"
+       and (ns._cdmAnyCustomCount or ns._cdmAnyCustomCharge) then
+        -- Settled-state charge wake: a charge regen completing (or a reset) is
+        -- the one charge edge that arrives with no cast and no unsettled state
+        -- (a SPEND always rides a cast, which unsettles and lets the named lane
+        -- above arm precisely). The event names no spell (12.1.5 docs), so it
+        -- wakes every custom charge spell (a fresh cooldown push: the next
+        -- recharge, or none at max) and every shown charge text, capped at one
+        -- wake per 0.2s so charge chatter can never hold the settled drain
+        -- awake; an event inside the cap queues one wake at the window's end,
+        -- so the last edge is never lost.
         local nowC = GetTime()
         if nowC >= (ns._pcChargeNext or 0) then
-            local sid = a1
-            local named = _PlainNum(sid)
-            local hit
-            for f in pairs(_pcActive) do
-                if f._isCustomSpellFrame and f._castCountText
-                   and f._castCountText:IsShown()
-                   and (not named or not f._cachedPresetSID
-                        or f._cachedPresetSID == sid) then
-                    f._cdEvalArm = true
-                    hit = true
-                end
-            end
-            if hit then
-                ns._pcChargeNext = nowC + 0.2
-                _presetCdDirty = true
-                if ns.ArmBuffTicker then ns.ArmBuffTicker() end
-            end
+            ns._pcChargeWake()
+        elseif not ns._pcChargeQueued then
+            ns._pcChargeQueued = true
+            C_Timer.After(ns._pcChargeNext - nowC, ns._pcChargeWakeTimerFn)
         end
     end
 end)
+
+-- The settled charge lane's wake (above). On ns: 200-local cap.
+ns._pcChargeWake = function()
+    local hit
+    for f in pairs(_pcActive) do
+        if f._isCustomSpellFrame and not f._isCustomBuffFrame then
+            if f._customCharge then
+                f._cdPushArm = true
+                hit = true
+            elseif f._castCountText and f._castCountText:IsShown() then
+                f._cdEvalArm = true
+                hit = true
+            end
+        end
+    end
+    if hit then
+        ns._pcChargeNext = GetTime() + 0.2
+        _presetCdDirty = true
+        if ns.ArmBuffTicker then ns.ArmBuffTicker() end
+    end
+end
+ns._pcChargeWakeTimerFn = function()
+    ns._pcChargeQueued = nil
+    ns._pcChargeWake()
+end
 
 -- Custom aura bar cast detection
 local _pendingCastIDs = {}
@@ -913,7 +1171,7 @@ end
 ns.QueueCustomBuffUpdate = QueueCustomBuffUpdate
 
 -- Bloodlust on a Custom Auras (icon) bar reuses the potion-preset machinery:
--- the Sated-debuff rising edge (detected in CdmBuffBars) emulates a "cast" of
+-- the Sated-debuff rising edge (detected in EUI_CDM_BuffBarPresets.lua) emulates a "cast" of
 -- the lust buff, so the existing self-timed icon + reverse swipe renders it with
 -- no duplicate display code. Both faction IDs are flagged so a profile shared
 -- across factions still resolves (only the bar's own ID is actually tracked).
@@ -948,7 +1206,7 @@ function ns.AnyCustomAuraLust()
 end
 
 -- Time Spiral "Free Move" preset: same emulated-cast trick as Bloodlust. The
--- glow-armed rising edge (CdmBuffBars _ensureTimeSpiralListener) calls this to
+-- glow-armed rising edge (EUI_CDM_BuffBarPresets.lua _ensureTimeSpiralListener) calls this to
 -- mark spell 374968 as "just cast" so the existing self-timed-icon path renders
 -- a 10s Custom Auras (icon) display. A no-op for any bar not tracking it.
 function ns.SignalTimeSpiralCast()

@@ -19,8 +19,9 @@ EUI_NS = EUI_NS.__euiCoreNS or EUI_NS  -- standalone builds: the core's own tabl
 -------------------------------------------------------------------------------
 do
     -- Modules that should NOT get a sync icon (no per-profile settings; Loadout
-    -- Manager keeps a per-character store of its own)
-    local SYNC_EXEMPT = { EllesmereUIPartyMode = true, EllesmereUILoadoutManager = true }
+    -- Manager and Simple Loot Council keep stores of their own)
+    local SYNC_EXEMPT = { EllesmereUIPartyMode = true,
+        EllesmereUISimpleLootCouncil = true }
     EllesmereUI._syncExempt = SYNC_EXEMPT
 
     -- Modules with a sync icon but no per-profile data (always "synced"). BlizzardSkin hosts
@@ -142,10 +143,12 @@ do
                         for ck, cv in pairs(v) do
                             if type(cv) == "table" then
                                 local subCopy = {}
+                                local subPath = fullKey .. "." .. tostring(ck)
                                 for sk, sv in pairs(cv) do
-                                    if not childExclusions[tostring(sk)] then
+                                    local leafPath = subPath .. "." .. tostring(sk)
+                                    if not childExclusions[tostring(sk)] and not exclusions[leafPath] then
                                         if type(sv) == "table" then
-                                            subCopy[sk] = SelectiveCopy(sv, {})
+                                            subCopy[sk] = SelectiveCopy(sv, exclusions, leafPath)
                                         else
                                             subCopy[sk] = sv
                                         end
@@ -169,10 +172,30 @@ do
     end
     EllesmereUI._SelectiveCopy = SelectiveCopy
 
+    -- True when an exclusion is fullKey itself or a path below it, by string prefix; a
+    -- wildcard only counts above its '*', so a removed list entry goes with its
+    -- wildcard-excluded leaves.
+    local function HoldsExclusion(exclusions, fullKey)
+        if exclusions[fullKey] then return true end
+        local pre = fullKey .. "."
+        for exKey in pairs(exclusions) do
+            if exKey:sub(1, #pre) == pre then return true end
+        end
+        return false
+    end
+
     -- Exclusion-aware deep overlay for destinations with existing data: writes src into dst
     -- leaf-by-leaf wherever an exclusion path (flat/dotted/wildcard) touches the subtree, so
     -- excluded keys keep dest values (replacing a parent whole would delete them).
     function EllesmereUI._SelectiveOverlay(src, dst, exclusions, deepCopy, parentPath)
+        -- Mirror deletions, as the full copy does: drop dest keys the source no
+        -- longer has, unless they hold excluded data.
+        for k in pairs(dst) do
+            if src[k] == nil then
+                local fullKey = parentPath and (parentPath .. "." .. tostring(k)) or tostring(k)
+                if not HoldsExclusion(exclusions, fullKey) then dst[k] = nil end
+            end
+        end
         for k, v in pairs(src) do
             local keyStr = tostring(k)
             local fullKey = parentPath and (parentPath .. "." .. keyStr) or keyStr
@@ -195,13 +218,34 @@ do
                         -- Merge each sub-table, preserving excluded child keys
                         if type(dst[k]) ~= "table" then dst[k] = {} end
                         local dstContainer = dst[k]
+                        for ck in pairs(dstContainer) do
+                            if v[ck] == nil
+                               and not HoldsExclusion(exclusions, fullKey .. "." .. tostring(ck)) then
+                                dstContainer[ck] = nil
+                            end
+                        end
                         for ck, cv in pairs(v) do
                             if type(cv) == "table" then
                                 if type(dstContainer[ck]) ~= "table" then dstContainer[ck] = {} end
                                 local dstSub = dstContainer[ck]
+                                local subPath = fullKey .. "." .. tostring(ck)
+                                -- Exact paths below the wildcard (override-owned keys) are
+                                -- excluded too, not only the wildcard child names.
+                                for sk in pairs(dstSub) do
+                                    if cv[sk] == nil and not childExclusions[tostring(sk)]
+                                       and not HoldsExclusion(exclusions, subPath .. "." .. tostring(sk)) then
+                                        dstSub[sk] = nil
+                                    end
+                                end
                                 for sk, sv in pairs(cv) do
-                                    if not childExclusions[tostring(sk)] then
-                                        dstSub[sk] = type(sv) == "table" and deepCopy(sv) or sv
+                                    local leafPath = subPath .. "." .. tostring(sk)
+                                    if not childExclusions[tostring(sk)] and not exclusions[leafPath] then
+                                        if type(sv) == "table" and HoldsExclusion(exclusions, leafPath) then
+                                            if type(dstSub[sk]) ~= "table" then dstSub[sk] = {} end
+                                            EllesmereUI._SelectiveOverlay(sv, dstSub[sk], exclusions, deepCopy, leafPath)
+                                        else
+                                            dstSub[sk] = type(sv) == "table" and deepCopy(sv) or sv
+                                        end
                                     end
                                 end
                             else
@@ -469,16 +513,23 @@ EllesmereUI.RegisterSyncExclusions("EllesmereUIDragonRiding", {
     "unlockPos",
 })
 
--- QoL Secondary Stats/FPS positions, the cursor slice (GCD ring, cast circle, at
--- profile.cursor) and the Battle Res and Bloodlust positions stay per-profile on
+-- QoL Secondary Stats/FPS/Target Distance/alert positions, the cursor slice (GCD ring, cast circle, at
+-- profile.cursor) and the Battle Res, Bloodlust, Loot Roll Frame and Waypoint Arrow positions stay per-profile on
 -- sync: exported intact, never push-overwritten.
 EllesmereUI.RegisterSyncExclusions("EllesmereUIQoL", {
     "secondaryStatsPos",
     "fpsPos",
+    "targetDistancePos",
+    "alertsPos",
+    "combatAlertPos",
+    "groupDeathAlertPos",
+    "durWarnPos",
     "cursor.gcd.pos",
     "cursor.castCircle.pos",
     "battleRes.pos",
     "bloodlust.pos",
+    "lootRolls.pos",
+    "waypointArrow.pos",
 })
 
 -- Minimap settings nest under profile.minimap.
@@ -490,6 +541,7 @@ EllesmereUI.RegisterSyncExclusions("EllesmereUIMinimap", {
 -- Chat settings nest under profile.chat.
 EllesmereUI.RegisterSyncExclusions("EllesmereUIChat", {
     "chat.chatPosition",   -- unlock drag position
+    "chat.chatScreenPoint", -- the screen point that position is measured from
     "chat.chatWidth",      -- unlock resize-handle width
     "chat.chatHeight",     -- unlock resize-handle height
     "chat.toastPosition",  -- BNet toast unlock position
@@ -559,6 +611,13 @@ do
             dimTex:SetAllPoints(); dimTex:SetColorTexture(0, 0, 0, 0.55)
             nf._dimmer = dim
             nf:SetScript("OnHide", function(self) self._dimmer:Hide() end)
+            -- Escape backs out like Cancel (consumes Escape only).
+            EllesmereUI.PopupTakeKeys(nf, nf)
+            nf:SetScript("OnKeyDown", function(self, key)
+                if InCombatLockdown() then return end
+                self:SetPropagateKeyboardInput(key ~= "ESCAPE")
+                if key == "ESCAPE" and self._ui then self._ui.cancelBtn:Click() end
+            end)
             EllesmereUI._syncConfirmFrame = nf
             -- Controller cursor: the dimmer and the panel block what is under
             -- them without being stops.
@@ -628,7 +687,7 @@ do
         if not ui then
             ui = { ddValues = ddValues, ddOrder = ddOrder }
             f._ui = ui
-            if PP then EllesmereUI.MakeBorder(f, 1, 1, 1, 0.15, PP) end
+            if PP then EllesmereUI.MakeRoundedBorder(f, 1, 1, 1, 0.15, f._bg) end
             ui.title = MakeFont(f, 14, 1, 1, 1, 0.9)
             ui.msg = MakeFont(f, 11, 1, 1, 1, 0.6)
             ui.msg:SetWidth(W - PAD * 2)
@@ -660,6 +719,19 @@ do
 
             ui.cancelBtn = MakeBtn(EllesmereUI.L("Cancel"), 0.172, 0.164, 0.156, 0.9, 0.231, 0.222, 0.215)
             ui.confirmBtn = MakeBtn(EllesmereUI.L("Sync"), 0.05, 0.52, 0.39, 0.8, 0.07, 0.62, 0.49)
+
+            -- X close (standard popup chrome), backs out like Cancel.
+            local closeBtn = CreateFrame("Button", nil, f)
+            closeBtn:SetSize(16, 16)
+            closeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -8, -8)
+            closeBtn:SetFrameLevel(f:GetFrameLevel() + 1)
+            local closeTex = closeBtn:CreateTexture(nil, "OVERLAY")
+            closeTex:SetAllPoints()
+            closeTex:SetTexture("Interface\\AddOns\\EllesmereUI\\media\\icons\\eui-close.png")
+            closeBtn:SetAlpha(0.5)
+            closeBtn:SetScript("OnEnter", function(self) self:SetAlpha(0.9) end)
+            closeBtn:SetScript("OnLeave", function(self) self:SetAlpha(0.5) end)
+            closeBtn:SetScript("OnClick", function() ui.cancelBtn:Click() end)
         else
             ui.seedChoice = opts.defaultSeed
             if sameMembers then
@@ -725,8 +797,25 @@ do
         confirmBtn:SetScript("OnClick", function()
             f:Hide()
             if not EllesmereUIDB.syncedModules then EllesmereUIDB.syncedModules = {} end
-            EllesmereUIDB.syncedModules[opts.folder] = opts.targets
             local seedChoice = ui.seedChoice
+            -- Automatic backup of this module in every profile the seed
+            -- overwrites; members already match a seed that is a member.
+            if seedChoice then
+                local members = EllesmereUIDB.syncedModules[opts.folder]
+                if type(members) ~= "table" or not members[seedChoice] then members = {} end
+                -- Profile order first, then targets missing from it.
+                local names, seen = {}, {}
+                local function Add(n)
+                    if not seen[n] and n ~= seedChoice and not members[n] then names[#names + 1] = n end
+                    seen[n] = true
+                end
+                for _, n in ipairs(EllesmereUI.GetProfileList()) do
+                    if opts.targets[n] then Add(n) end
+                end
+                for n in pairs(opts.targets) do Add(n) end
+                EllesmereUI.ProfileBackup_TakeSync(opts.folder, names)
+            end
+            EllesmereUIDB.syncedModules[opts.folder] = opts.targets
             if seedChoice then
                 EllesmereUI.SyncModuleFromProfile(opts.folder, seedChoice, opts.targets)
             end
@@ -815,6 +904,28 @@ do
             _syncPopup:Hide()
             EllesmereUI.TrackOverlay(_syncPopup)
             EllesmereUI.PadHint(_syncPopup, "nodepass")
+            -- Click-off to close (OnUpdate poll like CC popups) while it shows; a
+            -- click on the sync icon that opened it (_anchorBtn, set per open)
+            -- toggles it instead.
+            local function ClickOff(self)
+                if IsMouseButtonDown("LeftButton") then
+                    local anchor = self._anchorBtn
+                    if not self:IsMouseOver() and not (anchor and anchor:IsMouseOver()) then
+                        self:Hide()
+                    end
+                end
+            end
+            _syncPopup:SetScript("OnShow", function(self) self:SetScript("OnUpdate", ClickOff) end)
+            _syncPopup:SetScript("OnHide", function(self) self:SetScript("OnUpdate", nil) end)
+            -- Escape closes (consumes Escape only): the keyboard is taken on each
+            -- show and let go on each hide (after the two SetScripts above, which
+            -- would drop its hooks).
+            EllesmereUI.PopupTakeKeys(_syncPopup, _syncPopup)
+            _syncPopup:SetScript("OnKeyDown", function(self, key)
+                if InCombatLockdown() then return end
+                self:SetPropagateKeyboardInput(key ~= "ESCAPE")
+                if key == "ESCAPE" then self:Hide() end
+            end)
         end
         local popup = _syncPopup
         popup._folder = folder
@@ -822,14 +933,14 @@ do
 
         popup:SetSize(POPUP_W, popupH)
         -- The popup's border, header, profile rows (pooled by position) and action
-        -- button are built once; every open re-applies their fonts, texts, colours,
+        -- button are built once; every open re-applies their fonts, texts, colors,
         -- positions and actions.
         local ui = popup._ui
         if not ui then
             ui = { rows = {} }
             popup._ui = ui
             if PP then
-                EllesmereUI.MakeBorder(popup, 1, 1, 1, 0.15, PP)
+                EllesmereUI.MakeRoundedBorder(popup, 1, 1, 1, 0.15, popup._bg)
             end
         end
 
@@ -875,6 +986,18 @@ do
             subtitle:SetJustifyH("CENTER")
             subtitle:SetText(EllesmereUI.L("Syncing allows you to auto update all profiles whenever you change settings. This can be enabled per module."))
             ui.subtitle = subtitle
+            local closeBtn = CreateFrame("Button", nil, popup)
+            closeBtn:SetSize(16, 16)
+            -- Header right, level with the sync icon.
+            closeBtn:SetPoint("TOPRIGHT", popup, "TOPRIGHT", -PAD, -PAD - 1)
+            local closeTex = closeBtn:CreateTexture(nil, "OVERLAY")
+            closeTex:SetAllPoints()
+            closeTex:SetTexture(MEDIA_PATH .. "icons\\eui-close.png")
+            closeBtn:SetAlpha(0.5)
+            closeBtn:SetScript("OnEnter", function(self) self:SetAlpha(0.9) end)
+            closeBtn:SetScript("OnLeave", function(self) self:SetAlpha(0.5) end)
+            closeBtn:SetScript("OnClick", function() popup:Hide() end)
+            ui.closeBtn = closeBtn
         end
         local iconTex = ui.iconTex
         iconTex:ClearAllPoints()
@@ -989,7 +1112,7 @@ do
             sBg:SetAllPoints()
             local sBrd
             if PP then
-                sBrd = EllesmereUI.MakeBorder(syncBtn, accentColor.r, accentColor.g, accentColor.b, 0.7, PP)
+                sBrd = EllesmereUI.MakeRoundedBorder(syncBtn, accentColor.r, accentColor.g, accentColor.b, 0.7, sBg)
             end
             local sLbl = syncBtn:CreateFontString(nil, "OVERLAY")
             if EllesmereUI and EllesmereUI.PrimeFontShadow then EllesmereUI.PrimeFontShadow(sLbl, false) end
@@ -1128,19 +1251,8 @@ do
             })
         end)
 
-        -- Click-off to close (OnUpdate poll like CC popups)
-        popup:SetScript("OnShow", function(self)
-            self:SetScript("OnUpdate", function(self2)
-                if IsMouseButtonDown("LeftButton") then
-                    if not self2:IsMouseOver() and not (anchorBtn and anchorBtn:IsMouseOver()) then
-                        self2:Hide()
-                    end
-                end
-            end)
-        end)
-        popup:SetScript("OnHide", function(self)
-            self:SetScript("OnUpdate", nil)
-        end)
+        -- The click-off's exception (set up at build).
+        popup._anchorBtn = anchorBtn
 
         -- Controller cursor: its cancel press clicks the sync icon, which
         -- toggles this popup off.

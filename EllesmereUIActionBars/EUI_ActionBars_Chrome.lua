@@ -3,9 +3,14 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 --  EUI_ActionBars_Chrome.lua
 --
 --  Bar chrome and end caps for the action bars and the extra bars. Loads
---  right after the main file and reads it through ns only.
+--  right after EUI_ActionBars_Events.lua and reads the main file through ns
+--  only.
 -------------------------------------------------------------------------------
 local _, ns = ...
+-- The options page pool's table (EllesmereUI_PixelPerfect.lua makes it; the
+-- options addon fills it in place): read through this file local, never the
+-- public slot.
+local POOL = EllesmereUI._Pool
 
 local _G = _G
 local pairs = pairs
@@ -22,12 +27,12 @@ local _fadeAlpha, extraBarHolders = I._fadeAlpha, I.extraBarHolders
 --  carry end caps, left, right or both (the End Caps checklist), in the
 --  current look's art (the EllesmereUI style: the art the player picks), with
 --  its own size and offsets. WoW Forever: the metal frame round a bar and the
---  dividers between its buttons (Show Bar Background, on by default on Action
+--  dividers between its buttons (Bar Frame, on by default on Action
 --  Bar 1 only) and the faction end caps (both sides on by default on Action
 --  Bar 1 only), from Blizzard's own atlases (they draw the Forever art on
 --  that client). Built per bar the first time a piece is on (LayoutBar's
 --  tail, out of combat, stamp-gated); off, nothing is built and a built
---  piece hides. All on ns: the main chunk is at the 200-local cap.
+--  piece hides. All on ns.
 -------------------------------------------------------------------------------
 ns.AB_FV_ART = {
     frame = "UI-HUD-ActionBar-Frame",
@@ -118,9 +123,10 @@ function ns.AB_CapsVal(key, k)
 end
 
 -- Whether Action Bar 1's unset sides show caps under the current look: WoW
--- Forever while foreverHideEndCaps is off; Blizzard Style and Classic WoW UI
--- while showEndCaps; the EllesmereUI style while euiEndCaps names art this
--- client draws.
+-- Forever while foreverHideEndCaps is off (the setup wizard sets it for every
+-- layout pick but Forever Classic); Blizzard Style and Classic WoW UI while
+-- showEndCaps; the EllesmereUI style while euiEndCaps names art this client
+-- draws.
 function ns.AB_CapsMainDefault(p)
     if ns.AB_Forever() then return p.foreverHideEndCaps ~= true end
     if ns.AB_Style() == "eui" then return ns.AB_CapsArtOK(p.euiEndCaps) end
@@ -282,7 +288,10 @@ function ns.AB_PaintCaps(st, owner, ox, oy, w, h, btnW, look, multi, pxK, key, s
         return
     end
     if not host then
-        host = CreateFrame("Frame", nil, owner)
+        -- Through the options page pool: the options preview builds its chrome on a
+        -- frame of that pool, which hands it to the preview's next build; on a
+        -- live bar this is CreateFrame.
+        host = POOL.CreateFrame("Frame", nil, owner)
         st.capL = host:CreateTexture(nil, "OVERLAY", nil, 5)
         st.capR = host:CreateTexture(nil, "OVERLAY", nil, 5)
         st.capHost = host
@@ -333,7 +342,8 @@ function ns.AB_PaintForeverChrome(st, owner, ox, oy, w, h, k, vertical, n, step,
     -- Under the buttons, in 45px-button units.
     local under = st.under
     if not under then
-        under = CreateFrame("Frame", nil, owner)
+        -- Through the options page pool, as the caps' host (AB_PaintCaps).
+        under = POOL.CreateFrame("Frame", nil, owner)
         st.under = under
         st.divs = {}
     end
@@ -457,7 +467,7 @@ function ns.AB_CapsEvSync()
 end
 
 -- A bar's chrome, from LayoutBar's tail: WoW Forever's frame and dividers
--- (Show Bar Background), and the bar's end caps on a horizontal bar. Each
+-- (Bar Frame), and the bar's end caps on a horizontal bar. Each
 -- bar keeps its own state (ns._abChrome[key]), built the first time it shows
 -- either piece.
 function ns.AB_ApplyBarChrome(key, frame, w, h, btnW, vertical, multi, n, step, extra, onePx)

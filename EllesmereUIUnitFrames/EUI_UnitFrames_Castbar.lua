@@ -7,8 +7,16 @@ if EUI_CLIENT_BLOCKED then return end -- pre-12.1 client failsafe (EllesmereUI_C
 --  Builders, which re-imports from it. db is set through I.dbSetters.
 -------------------------------------------------------------------------------
 local _, ns = ...
+-- The options page pool's table (EllesmereUI_PixelPerfect.lua makes it; the
+-- options addon fills it in place): read through this file local, never the
+-- public slot.
+local POOL = EllesmereUI._Pool
 
 local issecretvalue = issecretvalue
+-- 12.2 UNTAGGED [cast / spell cooldown DurationObject times]: the kick marker
+-- takes its values from EllesmereUI.KickMarkerValues. The sites in
+-- UpdateUnitFrameKickTick and RefreshUnitFrameKickTick are tagged the same.
+local IS_122 = EllesmereUI.IS_122 == true
 local PP = EllesmereUI.PP
 
 local I = ns._internals
@@ -16,6 +24,9 @@ local frames, GetSettingsForUnit = I.frames, I.GetSettingsForUnit
 local GetCastbarColor, SetFSFont = I.GetCastbarColor, I.SetFSFont
 local db
 I.dbSetters[#I.dbSetters + 1] = function(v) db = v end
+-- Relaxed Animations (EllesmereUI_Motion.lua); nil while the feature is off.
+local M
+EllesmereUI.Motion.setters[#EllesmereUI.Motion.setters + 1] = function(v) M = v end
 
 -- Cast-bar icon "part of the bar" resolver. True = icon counts inside the cast bar's
 -- width (icon inside footprint, fill inset to its right, like Resource Bars). False =
@@ -64,6 +75,7 @@ function ns.UF_CastIconOnPortrait(unit, s)
     if s[key] ~= true or ns.UF_Blizz() or not CastIconShown(unit, s) then return false end
     local p = db.profile
     if (s.portraitStyle or p.portraitStyle or "attached") == "none" or s.showPortrait == false then return false end
+    if ns.UF_IsPortraitBarOverlay(s, unit) then return false end
     return (s.portraitMode or p.portraitMode or "2d") ~= "none"
 end
 
@@ -216,7 +228,9 @@ function ns.UF_ApplyCastBorder(castbar, s, stock, unit, icon, preview)
         return
     end
     if not host then
-        host = CreateFrame("Frame", nil, castbar)
+        -- Through the options frame pool: a real frame for a live bar, handed
+        -- back by the pool on the options preview's next build.
+        host = POOL.CreateFrame("Frame", nil, castbar)
         castbar._cbBorder = host
     end
     host:ClearAllPoints()
@@ -251,6 +265,18 @@ function ns.UF_ApplyCastBorder(castbar, s, stock, unit, icon, preview)
     EllesmereUI.ApplyBorderStyle(host, size, c and c.r or 0, c and c.g or 0, c and c.b or 0,
         s.castBorderAlpha or 1, tex, s.castBorderOffsetX, s.castBorderOffsetY,
         s.castBorderShiftX, s.castBorderShiftY, "unitframes", size, nil, px)
+    -- Border Gradient (castBorderGradientEnabled / Dir / Color; unset = off):
+    -- from the border color to its own color through the style's painter, over
+    -- the flat color the apply just wrote (a rounded ring follows the painter).
+    -- A style without a painter, or Border Size 0, stays flat.
+    if s.castBorderGradientEnabled and size > 0 then
+        local paint = EllesmereUI.GetBorderGradientPainter(tex)
+        if paint then
+            local e = s.castBorderGradientColor or ns.UF_BorderGradientDefault
+            paint(host, c and c.r or 0, c and c.g or 0, c and c.b or 0, e.r, e.g, e.b,
+                s.castBorderAlpha or 1, s.castBorderGradientDir == "VERTICAL" and "VERTICAL" or "HORIZONTAL")
+        end
+    end
     castbar._cbSolid = (tex == "solid" or tex == "") and size > 0
     castbar._cbSize = px or size
     ns.UF_ApplyCastIconBorder(castbar, s, stock, unit, icon, preview)
@@ -278,7 +304,8 @@ function ns.UF_ApplyCastIconBorder(castbar, s, stock, unit, icon, preview)
     local px = custom and EllesmereUI.BorderPx(s.castBorderSizePx, size, tex) or nil
     if styled then
         if not host then
-            host = CreateFrame("Frame", nil, icon)
+            -- Options frame pool: a real frame for a live bar (as above).
+            host = POOL.CreateFrame("Frame", nil, icon)
             host:SetAllPoints(icon)
             icon._castBorder = host
         end
@@ -331,7 +358,8 @@ function ns.UF_ApplyCastIconBorder(castbar, s, stock, unit, icon, preview)
         return
     end
     if not seam then
-        seam = CreateFrame("Frame", nil, castbar)
+        -- Options frame pool: a real frame for a live bar (as above).
+        seam = POOL.CreateFrame("Frame", nil, castbar)
         seam:SetAllPoints(castbar)
         seam._tex = seam:CreateTexture(nil, "OVERLAY")
         castbar._iconSeam = seam
@@ -373,6 +401,176 @@ function ns.UF_LayoutCastIconSeam(seam)
     t:Show()
 end
 
+-- Cast bar Corner Radius (castbarCornerRadius on the unit's settings, 0..16;
+-- unset = square; boss1-5 share one table), through the shared kit
+-- (EllesmereUI_RoundedCorners.lua). The bar rounds with the border it draws:
+-- its own 1px border, or the Custom Border Style's when Solid, Glow or Shadow
+-- (any other style stays square). The cast icon rounds on its own frame with
+-- the same radius, with its own border or its Icon Border. Flush beside the
+-- bar (shown, not on the portrait, no offset) the two read as one shape: the
+-- bar keeps its far corners round, the icon its outer ones, and the side
+-- each drops for the other (ns.UF_ApplyCastIconBorder) draws no ring. Under
+-- Border Wraps Icon the custom border wraps both and the bar rounds on it.
+-- The body is the fill, the cast tint (its own mask rides the fill), the
+-- Interrupt Ready fill, the shield tint, the kick tick, the Vertical Separator
+-- and the empower pips, so none of them pass a round corner; the background
+-- sits on the holder, which takes the bar's shape on a mask of its own. Never
+-- under a stock look. Settings passes only (CreateCastBar, the end of
+-- ReloadFrames, the options preview, preview = true); a pip made mid-cast
+-- joins through the stored pass (UF_RoundCastBody). Nothing exists until a
+-- radius is set. On ns: the local cap.
+local CAST_RND_NONE = {}
+
+-- A side a flush icon and bar drop for each other (_hideLeft / _hideRight)
+-- keeps its strip's last geometry while hidden, and the rounded ring and the
+-- body mask sit on the side strips' inner edges: laid at zero width on its
+-- edge, that side draws no ring and the body reaches the edge, as it does
+-- square. The PP pass lays the strip again whenever it shows.
+local function CastRndDropSides(frame)
+    local c = PP.GetBorders(frame)
+    local top, bot = c and c._snapTop, c and c._snapBot
+    if not (top and bot) then return end
+    local f = c._snapFrame or frame
+    if c._hideLeft and c._left then
+        c._left:ClearAllPoints()
+        c._left:SetPoint("TOPLEFT", f, "TOPLEFT", 0, top)
+        c._left:SetPoint("BOTTOMRIGHT", f, "BOTTOMLEFT", 0, bot)
+    end
+    if c._hideRight and c._right then
+        c._right:ClearAllPoints()
+        c._right:SetPoint("TOPRIGHT", f, "TOPRIGHT", 0, top)
+        c._right:SetPoint("BOTTOMLEFT", f, "BOTTOMRIGHT", 0, bot)
+    end
+end
+
+-- The bar's own pass, from the opts the last settings pass left (a pip made
+-- mid-cast joins here): its body textures and frames, then the kit.
+function ns.UF_RoundCastBody(castbar)
+    local rnd = castbar._rnd
+    if not (rnd and rnd.on) then return end
+    local o = rnd.opts
+    local tex, roots = o.textures, o.roots
+    for i = 1, 9 do tex[i] = nil end
+    tex[1] = castbar.GetStatusBarTexture and castbar:GetStatusBarTexture() or castbar._pvFill
+    tex[2] = castbar.castTintLayer
+    tex[3] = castbar.kickReadyFill
+    local n, pips = 3, castbar.Pips
+    -- The options preview's background sits on its bar.
+    if castbar._previewBgTex then n = 4; tex[4] = castbar._previewBgTex end
+    if pips then
+        for i = 1, #pips do
+            local p = pips[i]
+            if n < 9 and p and p.BasePip then n = n + 1; tex[n] = p.BasePip end
+        end
+    end
+    roots[1], roots[2], roots[3] = castbar._shieldHost, castbar.kickClip, castbar._iconSeam
+    CastRndDropSides(o.border)
+    EllesmereUI.RoundCorners(castbar, rnd.r, o)
+end
+
+function ns.UF_RoundCastBar(castbar, s, unit, stock, icon, preview)
+    if not castbar then return end
+    icon = icon or castbar._iconFrame
+    if stock == nil then stock = ns.UF_Blizz() end
+    local rnd = castbar._rnd
+    -- An options preview bar the page pool dressed again starts over.
+    if rnd and rnd.gen ~= (POOL.Gen and POOL.Gen(castbar)) then
+        rnd = nil
+        castbar._rnd = nil
+    end
+    local host = castbar._cbHost
+    local style = host and s and (s.castBorderStyle or "solid") or "solid"
+    local radius = (s and not stock) and tonumber(s.castbarCornerRadius) or 0
+    if radius > 0 and not EllesmereUI.RoundedStyleOK(style) then radius = 0 end
+    if radius > 0 then
+        -- At most (height - 1) / 2, the kit's own cap, from the configured
+        -- height: a bar between casts may not be laid out yet.
+        local h = (unit == "player") and (s.playerCastbarHeight or 14) or (s.castbarHeight or 14)
+        if h <= 0 then h = 14 end
+        local cap = math.floor((h - 1) / 2)
+        if radius > cap then radius = cap end
+    end
+    if radius <= 0 then
+        if rnd and rnd.on then
+            rnd.on, rnd.r = nil, nil
+            EllesmereUI.RoundCorners(castbar, 0)
+            if rnd.bgOwner then EllesmereUI.RoundCorners(rnd.bgOwner, 0) end
+            if rnd.icon then EllesmereUI.RoundCorners(rnd.icon, 0) end
+            rnd.bgOwner, rnd.icon = nil, nil
+        end
+        return
+    end
+    if not rnd then
+        rnd = { gen = POOL.Gen and POOL.Gen(castbar),
+            opts = { textures = {}, roots = {} },
+            bgOpts = { textures = {}, roots = CAST_RND_NONE },
+            iconOpts = { textures = {}, roots = CAST_RND_NONE } }
+        castbar._rnd = rnd
+    end
+    rnd.on, rnd.r = true, radius
+    -- Where the icon sits: near = its outer corners, far = the bar's, by side
+    -- (bits: 1 top left, 2 top right, 4 bottom left, 8 bottom right).
+    local shown = icon and CastIconShown(unit, s) and not ns.UF_CastIconOnPortrait(unit, s)
+    local offX, offY = CastIconOffsets(unit, s)
+    local joined = shown and offX == 0 and offY == 0
+    local wraps = host and ns.UF_CastBorderWrapsIcon(unit, s)
+    local near, far = 5, 10
+    if CastIconOnRight(unit, s) then near, far = 10, 5 end
+
+    -- The bar, on the border it draws (the custom border is the shape, around
+    -- the icon too under Border Wraps Icon).
+    local border = host or castbar
+    local o = rnd.opts
+    o.style, o.border, o.rect = style, border, border
+    o.corners = (joined and not wraps) and far or 15
+    ns.UF_RoundCastBody(castbar)
+
+    -- The background on the holder (live bars), on the holder's own mask:
+    -- under the ring, which covers its outer band. An icon inside the bar's
+    -- width shares the holder with the bar, so the background keeps the
+    -- holder's whole rect, every corner round (the joined pair's outer
+    -- corners; the icon slot stays covered between casts and around an offset
+    -- icon); else it takes the bar's shape.
+    local holder = not preview and castbar:GetParent()
+    local bg = holder and holder._bgTex
+    if bg then
+        local b = rnd.bgOpts
+        if CastIconInWidth(unit, s) and not ns.UF_CastIconOnPortrait(unit, s) then
+            b.style, b.rect, b.corners = style, holder, 15
+        else
+            b.style, b.rect, b.corners = style, border, o.corners
+        end
+        b.textures[1] = bg
+        EllesmereUI.RoundCorners(holder, radius, b)
+        rnd.bgOwner = holder
+    end
+
+    -- The icon, on its Icon Border when it has one (the custom style), else
+    -- its own 1px border.
+    local iconBorder, iconStyle = icon, "solid"
+    if shown and s.castIconBorder == true and icon._castBorder then
+        iconBorder = icon._castBorder
+        if s.castBorderCustom == true then iconStyle = s.castBorderStyle or "solid" end
+    end
+    if shown and EllesmereUI.RoundedStyleOK(iconStyle) then
+        local io = rnd.iconOpts
+        io.style, io.border = iconStyle, iconBorder
+        io.corners = joined and near or 15
+        io.textures[1] = icon._bg
+        io.textures[2] = castbar.Icon or icon._iconTex
+        -- The spell icon is game icon art: a sliced mask blanks it, so the
+        -- icon's own body gives it caps on the corners it rounds (one whole
+        -- mask when all four do), never that mask.
+        EllesmereUI.RoundedIcon(io.textures[2])
+        if iconBorder == icon then CastRndDropSides(icon) end
+        EllesmereUI.RoundCorners(icon, radius, io)
+        rnd.icon = icon
+    elseif rnd.icon then
+        EllesmereUI.RoundCorners(rnd.icon, 0)
+        rnd.icon = nil
+    end
+end
+
 -- Size matching: the width and height a Custom Border Style cast border
 -- draws OUTSIDE the cast bar holder (the unlock element's frame), from the
 -- same arguments ns.UF_ApplyCastBorder passes; nil while the opt-in is off,
@@ -400,6 +598,36 @@ function ns.UF_CastBorderPad(unit, s)
     return w, h
 end
 
+-- While the cast icon shows on the portrait (backdrop +2), the backdrop's shape
+-- border, inner shadow and Outer Ring move onto an overlay at backdrop +3, so
+-- the icon sits under them; when it hides they go back to the backdrop, the
+-- shape border to its rest over a 3D model (bd._ringHome, from
+-- ns.UF_PortraitShapeModel). The overlay is a child of the backdrop, so the
+-- backdrop's shape mask still clips them. Built through the options page pool
+-- (the preview shares this), which also hands a pooled texture back to its
+-- own frame on reset.
+local function MoveDecoration(tex, parent)
+    if tex and tex:GetParent() ~= parent then tex:SetParent(parent) end
+end
+local function CastIconPortraitOverlay(bd, on)
+    local overlay = bd._castIconOverlay
+    if on then
+        if not overlay then
+            overlay = POOL.CreateFrame("Frame", nil, bd)
+            overlay:SetAllPoints(bd)
+            bd._castIconOverlay = overlay
+        end
+        overlay:SetFrameStrata(bd:GetFrameStrata())
+        overlay:SetFrameLevel(bd:GetFrameLevel() + 3)
+    elseif not overlay then
+        return
+    end
+    local parent = on and overlay or bd
+    MoveDecoration(bd._shapeBorderTex, on and overlay or bd._ringHome or bd)
+    MoveDecoration(bd._innerShadow, parent)
+    MoveDecoration(bd._outerRing, parent)
+end
+
 -- Show Icon on Portrait: lays the cast icon over the portrait backdrop bd, or
 -- (bd nil) hands it back to the bar layout. ico = the cast icon frame, tex =
 -- its texture, s = the unit's settings. Our own frames only (the options
@@ -412,6 +640,7 @@ end
 -- view round the icon. Levelled over the backdrop and its 3D model.
 -- ico._pbd = the backdrop it sits on.
 function ns.UF_CastIconPortraitLayout(ico, tex, bd, s)
+    if ico._pbd and ico._pbd ~= bd then CastIconPortraitOverlay(ico._pbd, false) end
     if not bd then
         if not ico._pbd then return end
         ico._pbd = nil
@@ -439,6 +668,16 @@ function ns.UF_CastIconPortraitLayout(ico, tex, bd, s)
     -- (frame +10) still closes an attached portrait's edges over the icon.
     ico:SetFrameStrata(bd:GetFrameStrata())
     ico:SetFrameLevel(bd:GetFrameLevel() + 2)
+    if not ico._pOverlayHooked then
+        ico:HookScript("OnShow", function(self)
+            if self._pbd then CastIconPortraitOverlay(self._pbd, true) end
+        end)
+        ico:HookScript("OnHide", function(self)
+            if self._pbd then CastIconPortraitOverlay(self._pbd, false) end
+        end)
+        ico._pOverlayHooked = true
+    end
+    CastIconPortraitOverlay(bd, ico:IsShown())
     if not tex then return end
     tex:ClearAllPoints()
     tex:SetAllPoints(ico)
@@ -493,6 +732,33 @@ function ns.UF_CastIconPortraitLayout(ico, tex, bd, s)
     end
 end
 
+-- Resource Bars' Embed in Player Portrait lays its cast icon out with the same geometry:
+-- the player portrait's backdrop and settings, or nil plus why. "uf": the Unit Frames
+-- player cast bar already shows its icon there (two icons would stack); else there is no
+-- EllesmereUI player portrait to embed in (the stock styles own the icon, as for ours).
+function ns.UF_GetPlayerCastPortrait()
+    local p = db and db.profile
+    if not p or ns.GetUnitFrameSource("player") ~= "eui" or ns.UF_Blizz() then return nil end
+    local s = GetSettingsForUnit("player")
+    if s.showPortrait == false or (s.portraitStyle or p.portraitStyle or "attached") == "none"
+        or (s.portraitMode or p.portraitMode or "2d") == "none"
+        or ns.UF_IsPortraitBarOverlay(s, "player") then return nil end
+    if s.showPlayerCastbar and ns.UF_CastIconOnPortrait("player", s) then return nil, nil, "uf" end
+    local pt = frames.player and frames.player.Portrait
+    return pt and pt.backdrop, s
+end
+
+-- A module that lays something over the player portrait asks to be called back after
+-- each frame reload, which can move, reshape or remove the portrait: one callback per
+-- key, nil drops it. The reload pays one table walk, empty unless a module asked.
+local portraitWatchers = {}
+function ns.UF_WatchPlayerPortrait(key, fn)
+    portraitWatchers[key] = fn
+end
+function ns.UF_PlayerPortraitChanged()
+    for _, fn in pairs(portraitWatchers) do fn() end
+end
+
 -- The live cast bar's side of Show Icon on Portrait, run as LayoutCastbarIcon's
 -- portraitBd argument: returns the backdrop the icon now sits on, or nil. One
 -- settings test while off; the layout runs only while on or on the pass that
@@ -511,6 +777,7 @@ local function CastbarUnlockKey(unit)
     if unit == "player" then return "playerCastbar"
     elseif unit == "target" then return "targetCastbar"
     elseif unit == "focus" then return "focusCastbar"
+    elseif unit == "pet" then return "petCastbar"
     end
 end
 
@@ -565,6 +832,8 @@ local function ApplyUnitFrameCastColor(castbar)
     -- Zero-alloc: values flow as scalars instead of building up to three throwaway
     -- color tables per call (two default literals + the blended kick tint).
     local r, g, b
+    -- Base fill color (what ReloadFrames gives the StatusBar), before the kick blend.
+    local br, bg, bb
     if settings and settings.castbarClassColored and ownerUnit == "player" then
         local _, classToken = UnitClass(ownerUnit)
         if issecretvalue(classToken) then classToken = nil end
@@ -572,22 +841,60 @@ local function ApplyUnitFrameCastColor(castbar)
             local cc = EllesmereUI.GetClassColor(classToken)
             if cc then r, g, b = cc.r, cc.g, cc.b end
         end
+        br, bg, bb = r, g, b
     end
     if not r then
         local baseTint = (settings and settings.castbarFillColor) or GetCastbarColor()
+        br, bg, bb = baseTint.r, baseTint.g, baseTint.b
         if IsKickCastbarUnit(ownerUnit) then
             local readyTint = (settings and settings.castbarInterruptReadyColor) or UF_KICK_READY_TINT
             r, g, b = ComputeCastBarTint(readyTint, baseTint)
         else
-            r, g, b = baseTint.r, baseTint.g, baseTint.b
+            r, g, b = br, bg, bb
         end
     end
+    local uc = (settings and settings.castbarUninterruptibleColor) or UF_UNINTERRUPT_GREY
+    if not castbar._blizzCast then
+        -- Uninterruptible color folded into the textured tint layer and the base
+        -- fill under it (the nameplates' approach): the texture stays visible and
+        -- its transparent pixels cannot show the interruptible color. The flat
+        -- shield wash below would cover the texture. The fold is secret-safe.
+        local ev = C_CurveUtil.EvaluateColorValueFromBoolean
+        local uninterruptible = GetCastbarUninterruptible(castbar)
+        -- Vertex alpha is the texture's alpha: keep Fill Opacity (and idle 0), not 1.
+        local tintA = castbar._castTintOn and (castbar._fillOp or 1) or 0
+        -- Player frame Gradient (castbarGradientEnabled; unset = off): the tint
+        -- layer (the whole bar, cut to the fill by its mask) runs from the fill
+        -- color to castbarGradientColor while the cast is plainly interruptible.
+        -- An uninterruptible cast, or a flag the game keeps secret, takes the
+        -- folded flat color below. Painted once per cast start or flag change.
+        if ownerUnit == "player" and settings and settings.castbarGradientEnabled
+            and not issecretvalue(uninterruptible) and not uninterruptible then
+            local gc = settings.castbarGradientColor
+            EllesmereUI.Gradient.Repaint(castbar.castTintLayer, settings.castbarGradientDir, r, g, b, tintA,
+                (gc and gc.r) or 0.20, (gc and gc.g) or 0.20, (gc and gc.b) or 0.80, tintA)
+        else
+            castbar.castTintLayer:SetVertexColor(ev(uninterruptible, uc.r, r),
+                ev(uninterruptible, uc.g, g), ev(uninterruptible, uc.b, b), tintA)
+        end
+        -- Same alpha as the ReloadFrames SetStatusBarColor sites.
+        local baseA = ((settings and settings.castFillOpacity or 100) < 100) and 0
+            or (db and db.profile.castbarOpacity or 1)
+        castbar:SetStatusBarColor(ev(uninterruptible, uc.r, br),
+            ev(uninterruptible, uc.g, bg), ev(uninterruptible, uc.b, bb), baseA)
+        if castbar._shieldHost and not castbar._shieldOff then
+            castbar._shieldHost:SetAlpha(0)
+            castbar._shieldOff = true
+        end
+        return
+    end
+    castbar._shieldOff = nil
     castbar.castTintLayer:SetVertexColor(r, g, b)
     if castbar._shieldedTint then
-        -- Uninterruptible overlay colour (defaults to grey). Its alpha is toggled
-        -- from the secret "not interruptible" flag, so the colour is always set and
-        -- only becomes visible on uninterruptible casts.
-        local uc = (settings and settings.castbarUninterruptibleColor) or UF_UNINTERRUPT_GREY
+        -- Uninterruptible overlay color (defaults to grey). Its alpha is toggled
+        -- from the secret "not interruptible" flag, so the color is always set and
+        -- only becomes visible on uninterruptible casts. Only Blizzard Style
+        -- (tint layer hidden) still uses this wash.
         -- Explicit vertex alpha: Midnight's 3-arg SetVertexColor leaves the
         -- vertex alpha at an unexpected value (measured 0.5 with the gray
         -- default -- GetVertexColor returned a=r), and the composite with the
@@ -672,14 +979,32 @@ local function UpdateUnitFrameKickTick(castbar)
         -- Transient zero-width during resize: skip, do not hide.
         return
     end
-    castbar.kickPositioner:SetSize(barW, barH)
-    castbar.kickPositioner:SetMinMaxValues(0, totalDur)
-    castbar.kickMarker:SetMinMaxValues(0, totalDur)
-    castbar.kickMarker:SetSize(barW, barH)
-    castbar.kickPositioner:SetValue(castDuration:GetElapsedDuration())
-    castbar.kickMarker:SetValue(interruptCD:GetRemainingDuration())
+    -- 12.2 UNTAGGED [cast / spell cooldown DurationObject times]: once tagged, drop this branch.
+    if IS_122 then
+        local total, elapsed, remain = EllesmereUI.KickMarkerValues(castDuration, interruptCD, GetActiveKickSpell())
+        if not total then
+            HideUnitFrameKickTick(castbar)
+            return
+        end
+        castbar.kickPositioner:SetSize(barW, barH)
+        castbar.kickPositioner:SetMinMaxValues(0, total)
+        castbar.kickMarker:SetMinMaxValues(0, total)
+        castbar.kickMarker:SetSize(barW, barH)
+        castbar.kickPositioner:SetValue(elapsed)
+        castbar.kickMarker:SetValue(remain)
+    else
+        castbar.kickPositioner:SetSize(barW, barH)
+        castbar.kickPositioner:SetMinMaxValues(0, totalDur)
+        castbar.kickMarker:SetMinMaxValues(0, totalDur)
+        castbar.kickMarker:SetSize(barW, barH)
+        castbar.kickPositioner:SetValue(castDuration:GetElapsedDuration())
+        castbar.kickMarker:SetValue(interruptCD:GetRemainingDuration())
+    end
     castbar.kickTick:SetColorTexture(1, 1, 1, 1)
-    if isChannel and not isEmpowered then
+    -- Time runs right to left for a draining channel; Reverse Fill mirrors the
+    -- bar, so there a cast runs right to left and a channel left to right.
+    local timeRunsLeft = (isChannel and not isEmpowered) ~= (castbar:GetReverseFill() and true or false)
+    if timeRunsLeft then
         castbar.kickPositioner:SetFillStyle(Enum.StatusBarFillStyle.Reverse)
         castbar.kickMarker:SetFillStyle(Enum.StatusBarFillStyle.Reverse)
         -- LOAD-BEARING: SetFillStyle resets the inner fill to snap-ON and the global
@@ -695,8 +1020,9 @@ local function UpdateUnitFrameKickTick(castbar)
         castbar.kickTick:SetPoint("TOP", castbar.kickMarker, "TOP", 0, 0)
         castbar.kickTick:SetPoint("BOTTOM", castbar.kickMarker, "BOTTOM", 0, 0)
         castbar.kickTick:SetPoint("RIGHT", castbar.kickMarker:GetStatusBarTexture(), "LEFT")
-        -- Reverse fill (draining channel): kick-ready point is the marker texture LEFT
-        -- edge; the available window runs from the channel end (bar left) to it.
+        -- Time runs right to left (a draining channel, or a cast on a reversed bar):
+        -- kick-ready point is the marker texture LEFT edge; the available window
+        -- runs from the cast's end (bar left) to it.
         -- Not-in-time pushes that edge past the left edge, crossing anchors to zero width.
         castbar.kickReadyFill:ClearAllPoints()
         castbar.kickReadyFill:SetPoint("TOP", castbar, "TOP", 0, 0)
@@ -718,8 +1044,9 @@ local function UpdateUnitFrameKickTick(castbar)
         castbar.kickTick:SetPoint("TOP", castbar.kickMarker, "TOP", 0, 0)
         castbar.kickTick:SetPoint("BOTTOM", castbar.kickMarker, "BOTTOM", 0, 0)
         castbar.kickTick:SetPoint("LEFT", castbar.kickMarker:GetStatusBarTexture(), "RIGHT")
-        -- Standard fill (cast/empowered channel): kick-ready point is the marker
-        -- texture RIGHT edge; the window runs from it to the cast end (bar right).
+        -- Time runs left to right (a cast or empowered cast, or a channel on a
+        -- reversed bar): kick-ready point is the marker texture RIGHT edge; the
+        -- window runs from it to the cast's end (bar right).
         -- Not-in-time pushes that edge past the right edge, crossing anchors to zero width.
         castbar.kickReadyFill:ClearAllPoints()
         castbar.kickReadyFill:SetPoint("TOP", castbar, "TOP", 0, 0)
@@ -800,8 +1127,19 @@ local function RefreshUnitFrameKickTick(castbar)
         -- Transient read miss (see above): skip, do not hide.
         return
     end
-    castbar.kickPositioner:SetValue(castDuration:GetElapsedDuration())
-    castbar.kickMarker:SetValue(interruptCD:GetRemainingDuration())
+    -- 12.2 UNTAGGED [cast / spell cooldown DurationObject times]: once tagged, drop this branch.
+    if IS_122 then
+        local total, elapsed, remain = EllesmereUI.KickMarkerValues(castDuration, interruptCD, GetActiveKickSpell())
+        if not total then
+            HideUnitFrameKickTick(castbar)
+            return
+        end
+        castbar.kickPositioner:SetValue(elapsed)
+        castbar.kickMarker:SetValue(remain)
+    else
+        castbar.kickPositioner:SetValue(castDuration:GetElapsedDuration())
+        castbar.kickMarker:SetValue(interruptCD:GetRemainingDuration())
+    end
     if interruptCD.IsZero and C_CurveUtil and C_CurveUtil.EvaluateColorValueFromBoolean then
         local interruptible = C_CurveUtil.EvaluateColorValueFromBoolean(castbar._kickProtected, 0, 1)
         local alpha = C_CurveUtil.EvaluateColorValueFromBoolean(interruptCD:IsZero(), 0, interruptible)
@@ -974,6 +1312,16 @@ local function CreateCastBar(frame, unit, settings)
         -- shows a target (boss frames: showCastTarget false with no UI to enable it)
         -- the name owns the row and gets 80% before truncating.
         local nameW = (cb._showTarget == false) and (barW * 0.80) or textW
+        -- Show Full Spell Name: the name gets the whole row less the duration's
+        -- slot (both sides when centered) and a shown target's slot, and
+        -- shrinks to fit it (cb:_fitSpellName after each cast start).
+        if cb._fitName then
+            nameW = barW - 8 - (showDur and timerW * (nameSide == "center" and 2 or 1) or 0)
+            if not cb._combineNT and cb.Target:IsShown() and tgtSide ~= nameSide then
+                nameW = nameW - textW
+            end
+            if nameW < 20 then nameW = 20 end
+        end
         -- Combine Spell Name and Target suppresses the target element, so the combined
         -- name owns the row and gets the wide budget.
         cb.Text:ClearAllPoints()
@@ -981,7 +1329,7 @@ local function CreateCastBar(frame, unit, settings)
             cb.Text:Hide()
         else
             local pt, xb, jh = ns.GetCastTextAnchor(nameSide, showDur and durSide == nameSide, timerW, false)
-            cb.Text:SetWidth(cb._combineNT and (barW * 0.80) or nameW)
+            cb.Text:SetWidth((cb._combineNT and not cb._fitName) and (barW * 0.80) or nameW)
             cb.Text:SetJustifyH(jh)
             cb.Text:SetPoint(pt, cb, pt, xb + (cb._nameOX or 0), 1 + (cb._nameOY or 0))
             cb.Text:Show()
@@ -995,12 +1343,17 @@ local function CreateCastBar(frame, unit, settings)
             cb.Target:SetPoint(pt, cb, pt, xb + (cb._tgtOX or 0), (cb._tgtOY or 0))
         end
         -- Duration/timer: side is only "left"/"right"; visibility via _showDuration.
+        -- Its box is wider than the room it reserves (timerW), up to half the
+        -- bar: the countdown sits justified at the anchored edge, and a
+        -- pushback's added time ("1.5+0.50") still fits in a wide font instead
+        -- of being cut off.
         do
             local pt, xb, jh = ns.GetCastTextAnchor(durSide, false, timerW, true)
             cb.Time:ClearAllPoints()
-            cb.Time:SetWidth(timerW)
+            cb.Time:SetWidth(math.max(timerW * 2.5, barW * 0.5))
             cb.Time:SetJustifyH(jh)
-            cb.Time:SetPoint(pt, cb, pt, xb + (cb._durOX or 0), (cb._durOY or 0))
+            local _, _, _, _, timerY = ns.UF_CastChromeGeom()
+            cb.Time:SetPoint(pt, cb, pt, xb + (cb._durOX or 0), (cb._durOY or 0) + timerY)
         end
         -- Re-flow so a live JustifyH change takes effect on already-rendered text.
         ns.ReflowFontString(cb.Text)
@@ -1018,6 +1371,9 @@ local function CreateCastBar(frame, unit, settings)
     castbar._tgtSide  = settings.castSpellTargetSide or "right"
     castbar._durSide  = settings.castDurationSide or "right"
     castbar._showDuration = settings.showCastDuration ~= false
+    castbar._fullCraft = settings.castFullCraftTime == true
+    castbar._fitName = settings.castFitSpellName == true or nil
+    castbar._nameSize = settings.castSpellNameSize or 11
     castbar._showTarget = settings.showCastTarget ~= false
     castbar._layoutTextZones = LayoutCastTextZones
     LayoutCastTextZones(castbar)
@@ -1036,13 +1392,34 @@ local function CreateCastBar(frame, unit, settings)
         self._tgtSide  = s.castSpellTargetSide or "right"
         self._durSide  = s.castDurationSide or "right"
         self._showDuration = s.showCastDuration ~= false
+        self._fullCraft = s.castFullCraftTime == true
+        self._fitName = s.castFitSpellName == true or nil
+        self._nameSize = s.castSpellNameSize or 11
         if self._layoutTextZones then self:_layoutTextZones() end
+        -- Settings refresh resets the name to its configured size; re-fit a
+        -- cast in flight.
+        if self._fitName and self.spellName then self:_fitSpellName() end
     end
 
+    -- Show Full Spell Name: shrink the shown name (spell, craft count or
+    -- "Spell - Target") to the width LayoutCastTextZones gave it. _fitStr is
+    -- the clean copy built at cast start; nil (secret) keeps the size.
+    castbar._fitSpellName = function(self)
+        EllesmereUI.FitCastName(self.Text, self._fitStr, self._nameSize or 11)
+    end
+
+    -- Full bar width, masked to the fill: the art keeps its size and is cut
+    -- like the fill's, not squeezed into the filled width.
     local castTintLayer = castbar:CreateTexture(nil, "ARTWORK", nil, 1)
-    castTintLayer:SetPoint("TOPLEFT", castbar:GetStatusBarTexture(), "TOPLEFT")
-    castTintLayer:SetPoint("BOTTOMRIGHT", castbar:GetStatusBarTexture(), "BOTTOMRIGHT")
+    castTintLayer:SetAllPoints(castbar)
     castTintLayer:SetTexture("Interface\\Buttons\\WHITE8X8")
+    local tintMask = castbar:CreateMaskTexture()
+    tintMask:SetPoint("TOPLEFT", castbar:GetStatusBarTexture(), "TOPLEFT")
+    tintMask:SetPoint("BOTTOMRIGHT", castbar:GetStatusBarTexture(), "BOTTOMRIGHT")
+    -- NEAREST: a bilinear 8x8 mask fades its outer 1/16 into a dark band (soft ends on the fill).
+    tintMask:SetTexture("Interface\\Buttons\\WHITE8X8", "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE", "NEAREST")
+    PP.DisablePixelSnap(tintMask)
+    castTintLayer:AddMaskTexture(tintMask)
     local c = GetCastbarColor()
     castTintLayer:SetVertexColor(c.r, c.g, c.b)
     castTintLayer:SetAlpha(0)
@@ -1076,7 +1453,7 @@ local function CreateCastBar(frame, unit, settings)
             self.castTintLayer:SetAlpha(self._fillOp or 1)
             self._castTintOn = true
             ApplyUnitFrameCastColor(self)
-            -- Blizzard Style: the fill art is its own colour, per cast kind.
+            -- Blizzard Style: the fill art is its own color, per cast kind.
             if self._blizzCast then
                 self.castTintLayer:SetAlpha(0)
                 self._castTintOn = nil
@@ -1138,7 +1515,7 @@ local function CreateCastBar(frame, unit, settings)
         -- two-secret test resolves by where the marker texture edge lands -- when the
         -- kick will NOT be ready in time the fill anchors cross to zero width and it
         -- self-hides with no Lua branch on a secret. ARTWORK sublevel 1 (created after
-        -- castTintLayer so it draws above the fill colour) sits below the cast text
+        -- castTintLayer so it draws above the fill color) sits below the cast text
         -- (OVERLAY) and the uninterruptible grey (sublevel 2). Anchors are (re)applied
         -- per cast in UpdateUnitFrameKickTick.
         local kickReadyFill = castbar:CreateTexture(nil, "ARTWORK", nil, 1)
@@ -1149,33 +1526,28 @@ local function CreateCastBar(frame, unit, settings)
     end
 
     castbar.CustomTimeText = function(self, durationObject)
+        local time = self.Time
         if self._showDuration == false then
-            self.Time:SetText("")
-            self.Time:Hide()
-            self._timeBucket = nil
+            if time:IsShown() then
+                time:SetText("")
+                time:Hide()
+            end
             return
         end
-        self.Time:Show()
+        time:Show()
+        if self._craftExtra and durationObject then
+            EllesmereUI.SetCraftTimerText(self, time, durationObject:GetRemainingDuration(), false)
+            return
+        end
         if durationObject then
-            -- oUF calls this per RENDER FRAME, but the displayed value has %.1f
-            -- precision -- format + SetText only when the displayed tenth actually
-            -- changes (~6x fewer at 60fps, more uncapped). Secret durations (other
-            -- units' casts in combat) can't be floored: fail open to formatting every
-            -- call (SetFormattedText accepts secrets). The delay branch is rare
-            -- (pushback) and stays unmemoized.
+            -- The engine calls this only when the shown tenth can have changed
+            -- (CastOnUpdate paces it), so every call formats. SetFormattedText
+            -- accepts the secret durations of other units' casts in combat.
             local duration = durationObject:GetRemainingDuration()
             if self.delay and self.delay ~= 0 then
-                self._timeBucket = nil
-                self.Time:SetFormattedText('%.1f|cffff0000%s%.2f|r', duration, self.channeling and '-' or '+', self.delay)
-            elseif issecretvalue and issecretvalue(duration) then
-                self._timeBucket = nil
-                self.Time:SetFormattedText('%.1f', duration)
+                time:SetFormattedText('%.1f|cffff0000%s%.2f|r', duration, self.channeling and '-' or '+', self.delay)
             else
-                local bucket = math.floor(duration * 10)
-                if bucket ~= self._timeBucket then
-                    self._timeBucket = bucket
-                    self.Time:SetFormattedText('%.1f', duration)
-                end
+                time:SetFormattedText('%.1f', duration)
             end
         end
     end
@@ -1209,6 +1581,8 @@ local function CreateCastBar(frame, unit, settings)
         LayoutCastbarIcon(castbar, CastIconInWidth(unit, settings), cbHeight, CastIconOnRight(unit, settings), offX, offY, CastIconShown(unit, settings), settings and settings[ns.UF_CastClassicKey(unit)],
             ns.UF_CastIconPortrait(castbar, frame, settings, unit))
         ns.UF_ApplyCastBorder(castbar, settings, nil, unit)
+        -- Corner Radius (nothing while unset); ReloadFrames repeats it.
+        ns.UF_RoundCastBar(castbar, settings, unit)
     end
 
     return castbar
@@ -1321,6 +1695,10 @@ local function SetupShowOnCastBar(frame, unit)
     local savedInterruptHook = castbar.PostCastInterruptible
 
     castbar.PostCastStart = function(self, ...)
+        -- Relaxed Animations: a bar that was hidden fades in at the end of this
+        -- start (a re-derive of a cast already on screen does not; nor the
+        -- stock looks, whose chrome sits on the holder).
+        local fadeIn = M and not self:IsShown() and not ns.UF_Blizz()
         local bg = self:GetParent()
         if bg then
             -- Boss: re-assert the configured width (castbarWidth>0=custom, 0=match
@@ -1376,6 +1754,22 @@ local function SetupShowOnCastBar(frame, unit)
             local combine = sOwn and sOwn.castCombineNameTarget == true
                 and (ownerUnit == "target" or ownerUnit == "focus")
             self._combineNT = combine or nil
+            -- Show Full Spell Name: the clean string the name element shows,
+            -- for measuring. Secret parts are never concatenated (nil = skip).
+            if self._fitName then
+                local n = self.spellName
+                if n and not issecretvalue(n) then
+                    if self._craftExtra and self._craftCountSuffix then
+                        n = n .. self._craftCountSuffix
+                    end
+                    if combine and hasTarget then
+                        n = (not issecretvalue(spellTarget)) and (n .. " - " .. spellTarget) or nil
+                    end
+                else
+                    n = nil
+                end
+                self._fitStr = n
+            end
             if combine then
                 -- The separate target element is fully suppressed; the target
                 -- rides appended to the spell NAME element instead.
@@ -1417,11 +1811,13 @@ local function SetupShowOnCastBar(frame, unit)
                 end
             end
             if self._layoutTextZones then self:_layoutTextZones() end
+            if self._fitName then self:_fitSpellName() end
         end
         if savedCastHook then savedCastHook(self, ...) end
         UpdateUnitFrameKickTick(self)
         if impGlowUnit then ns.UpdateUnitFrameImportantGlow(self) end
         NotifyCastbarStarted(self)
+        if fadeIn then M.Arrive(self, "element"); if self._iconFrame then M.Arrive(self._iconFrame, "element") end end
     end
     castbar.PostChannelStart = castbar.PostCastStart
     castbar.PostCastInterruptible = function(self, ...)
@@ -1449,6 +1845,10 @@ local function SetupShowOnCastBar(frame, unit)
         if not stages then return end
         local isHoriz = element:GetOrientation() == "HORIZONTAL"
         local elementSize = isHoriz and element:GetWidth() or element:GetHeight()
+        -- The stages run with the fill: from the far end on a Reverse Fill bar.
+        local fromEnd = element:GetReverseFill() and true or false
+        local edge = isHoriz and (fromEnd and "RIGHT" or "LEFT") or (fromEnd and "TOP" or "BOTTOM")
+        local sign = fromEnd and -1 or 1
         local lastOffset = 0
         for stage, stageSection in next, stages do
             local offset = lastOffset + (elementSize * stageSection)
@@ -1459,12 +1859,14 @@ local function SetupShowOnCastBar(frame, unit)
                     return CreateFrame("Frame", nil, e, "CastingBarFrameStagePipTemplate")
                 end)(element, stage)
                 element.Pips[stage] = pip
+                -- A rounded bar (Corner Radius) takes the new pip into its body.
+                if element._rnd and element._rnd.on then ns.UF_RoundCastBody(element) end
             end
             pip:ClearAllPoints()
             if isHoriz then
-                pip:SetPoint("CENTER", element, "LEFT", offset, 0)
+                pip:SetPoint("CENTER", element, edge, sign * offset, 0)
             else
-                pip:SetPoint("CENTER", element, "BOTTOM", 0, offset)
+                pip:SetPoint("CENTER", element, edge, 0, sign * offset)
             end
             pip:Show()
         end
@@ -1518,21 +1920,27 @@ local function ApplyBlizzCastbarState()
         -- there is no EUI cast bar, so leave Blizzard's alone. Visibility "never"
         -- counts as no replacement too: our cast bar is built now but hides with the
         -- frame, and taking Blizzard's away would leave no player cast bar at all.
+        -- Nor while ours stands down for the controller under WoW Forever's
+        -- Gamepad interface style, whose cast bar is Blizzard's own.
         local suppress = (db.profile.player.showPlayerCastbar
             and ns.VisEffective(db.profile.player) ~= "never"
-            and ns.GetUnitFrameSource("player") == "eui") or false
+            and ns.GetUnitFrameSource("player") == "eui"
+            and not (ns._ufCastPadHidden and EllesmereUI.PadGamepadUI())) or false
         EllesmereUI.SetPlayerCastBarSuppressed("UnitFrames", suppress)
     end
 end
 
 -- Hide While Using Gamepad (Global Settings > Gamepad): Blizzard's gamepad UI
--- draws its own player cast bar, so ours stands down while a controller is
--- connected. It rides the same element switch "Show Player Cast Bar" off uses,
+-- draws its own player cast bar, so ours stands down while EllesmereUI.PadModeOn
+-- says gamepad mode is on (WoW Forever's Gamepad interface style, elsewhere a
+-- connected controller). It rides the same element switch "Show Player Cast Bar" off uses,
 -- keyed on a runtime flag the reload and visibility passes also read
--- (ns._ufCastPadHidden); the saved toggle is never written and Blizzard's bar
--- stays suppressed. The pad edges are watched only while the option is on and
--- our player cast bar is on screen. padOn is the watcher's verdict; the login,
--- reload and options callers pass nothing and it is read live.
+-- (ns._ufCastPadHidden); the saved toggle is never written. Blizzard's bar
+-- stays suppressed, except under WoW Forever's Gamepad interface style: from
+-- build 70425 that style draws the cast on Blizzard's player bar itself, so it
+-- is handed back meanwhile. The pad edges are watched only while the option is
+-- on and our player cast bar is on screen. padOn is the watcher's verdict; the
+-- login, reload and options callers pass nothing and it is read live.
 function ns.UF_ApplyGamepadCastbar(padOn)
     local s = db and db.profile and db.profile.player
     local frame = frames.player
@@ -1550,11 +1958,12 @@ function ns.UF_ApplyGamepadCastbar(padOn)
     end
     local hide = false
     if want then
-        if padOn == nil then padOn = EllesmereUI.PadConnected() end
+        if padOn == nil then padOn = EllesmereUI.PadModeOn() end
         hide = padOn and true or false
     end
     if hide == (ns._ufCastPadHidden == true) then return end
     ns._ufCastPadHidden = hide
+    ApplyBlizzCastbarState()
     if not cb then return end
     local castbarBg = cb:GetParent()
     if hide then
