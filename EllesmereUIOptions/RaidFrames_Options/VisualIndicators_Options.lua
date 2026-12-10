@@ -149,7 +149,7 @@ local function BuildVisualIndicators(parent, y, W, onSection, EYE, CustomBorderO
         local mbRow
         mbRow, h = W:DualRow(parent, y,
             { type="dropdown", text="Missing Buffs", values=mbPositionValues, order=mbPositionOrder,
-              tooltip="Marks members missing a buff you can cast. Choose which in the cog.",
+              tooltip="Marks members missing a buff you can cast. Choose which in the cog. Left-click an icon to cast it on that member (out of combat).",
               getValue=function()
                   if not SVal("showMissingBuffs", true) then return "none" end
                   return SVal("missingBuffsPosition", "top")
