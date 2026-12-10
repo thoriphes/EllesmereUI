@@ -2366,7 +2366,9 @@ end
 function EllesmereUI.UnitEffectiveRole(unit)
     local isPlayer = UnitIsUnit(unit, "player")
     if not issecretvalue(isPlayer) and isPlayer then
-        local spec = GetSpecialization and GetSpecialization()
+        -- Never on Forever (no specs): a compatibility addon can define GetSpecialization there,
+        -- and the class's one spec would answer over the assigned role.
+        local spec = not EllesmereUI.IS_FOREVER and GetSpecialization and GetSpecialization()
         local role = spec and GetSpecializationRole and GetSpecializationRole(spec)
         if role then return role end
     end
