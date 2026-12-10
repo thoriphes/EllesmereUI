@@ -57,7 +57,6 @@ function ns.ComputeOffTankFold(unit, br, bg, bb, otr, otg, otb)
         elseif IsInGroup() then prefix, count = "party", GetNumGroupMembers() - 1 end
         if prefix then
             for i = 1, count do
-                if n >= 3 then break end
                 local tok = prefix .. i
                 if not UnitIsUnit(tok, "player")
                     and UnitGroupRolesAssigned(tok) == "TANK" then
@@ -1102,6 +1101,12 @@ local function GetReactionColor(unit, castSeen)
                 end
                 -- Default: tank has aggro falls through to caster/miniboss colors
             end
+        elseif _isTankRole and ns.GetThreatColorHealth() then
+            -- A tank not on the mob's threat table: a co-tank may still hold it, so the
+            -- plain color below goes through the off-tank fold too.
+            local otE = db.offTankAggroEnabled
+            if otE == nil then otE = defaults.offTankAggroEnabled end
+            if otE then ns._reactionOffTankFold = true end
         end
     end
     -- 4. Target color (if enabled)
